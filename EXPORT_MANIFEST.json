@@ -3,9 +3,9 @@
  "inventory_stage": "final",
  "target": "cloud-ce",
  "github_repo": "JustFixIt-AI/justfixit-cloud-ce",
- "source_commit": "7566fd562d3969eef6df083022b5a21d291daa51",
+ "source_commit": "3a2a632cccfc2069b88f28c6687580df3d9e329e",
  "exporter": {
-  "commit": "7566fd562d3969eef6df083022b5a21d291daa51",
+  "commit": "3a2a632cccfc2069b88f28c6687580df3d9e329e",
   "dirty": false,
   "inputs_sha256": {
    "allow-refs.json": "253c0cca187e1a035dc930c4701c0a3131ae3d1dead2329777c044e9bdd13774",
@@ -52,7 +52,7 @@
   "CONTRIBUTING.md": "64ad9a22c9245950d29759ef2adce5b8e30685b4d54186a799649bcf94331770",
   "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
   "NOTICE": "25139c8090eeda73ff35108ba55cf10d81c762d199b54c32f708dd9a49836cb5",
-  "README.md": "a2f9c977b7203cbae5054bee772fd11c477ea9bcd01a2c211f24add29cb3b653",
+  "README.md": "a859e58ac3005f8dc831756a46e9cf579867b33e4aedbf3f6e73d0204412d86e",
   "THIRD_PARTY_NOTICES.md": "33dcba066e343edf3972f766f4996eb83caa183004763995d07812488cf206be",
   "TRADEMARKS.md": "fc5856ce1cba5c06e8a6871a745cafe902f2f692f2074ecdd485af19a2e28522",
   "docs/public/CONTRIBUTING.md": "128e9064760a0b7abf7b5a8e3494a2c83f40f88cdb80b75b649b41d32332f632",
@@ -221,7 +221,7 @@
   "packages/shared-types/tsconfig.json": "e89e8505cc8524155edad41d1aa87f12e9d935fcb6ac093fea496dd7fa8fadab",
   "pnpm-lock.yaml": "be56a68b8ca9bfb92caf234bbe9196f0b65732a701a3f3d178127fbd1c9f79a4",
   "pnpm-workspace.yaml": "f9319e4a3596bcce79bd68820316db34cea4350cb33ffc06756cf06765c1daaa",
-  "sbom.cdx.json": "c92dcb34e646adfc8622b8ee097f252cdff7de537155ba5efdd98cdb5414b83f",
+  "sbom.cdx.json": "eb027810074c2531b5cd2832c7af0a34214547776826be6ad5e71f49984f6d43",
   "tsconfig.base.json": "0bc9378adc8ee5c9f0974e77ae073b53ae1330e28c7b81901bd845655d95f2a4"
  },
  "checks": {
@@ -231,7 +231,7 @@
   "gitleaks": "pass"
  },
  "finalizer": {
-  "commit": "7566fd562d3969eef6df083022b5a21d291daa51",
+  "commit": "3a2a632cccfc2069b88f28c6687580df3d9e329e",
   "dirty": false,
   "inputs_sha256": {
    "allow-refs.json": "253c0cca187e1a035dc930c4701c0a3131ae3d1dead2329777c044e9bdd13774",
