@@ -1,0 +1,263 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://justfixit.ai/schemas/jfx-package.schema.json",
+  "title": "JFX Package",
+  "description": "Schema for justfixit.AI JFX repair packages",
+  "type": "object",
+  "required": [
+    "jfx_version",
+    "package_id",
+    "version",
+    "metadata",
+    "signatures",
+    "diagnostics",
+    "prerequisites",
+    "execution",
+    "rollback",
+    "verification"
+  ],
+  "properties": {
+    "jfx_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$",
+      "description": "JFX specification version (e.g., '1.0')"
+    },
+    "package_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9./-]+$",
+      "description": "Unique package identifier (e.g., com.vendor.fix-name or vendor/fix-name)"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "Semantic version of the package"
+    },
+    "metadata": {
+      "$ref": "#/definitions/Metadata"
+    },
+    "signatures": {
+      "$ref": "#/definitions/Signatures"
+    },
+    "diagnostics": {
+      "$ref": "#/definitions/Diagnostics"
+    },
+    "prerequisites": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "JFX operations to check before execution"
+    },
+    "execution": {
+      "$ref": "#/definitions/Execution"
+    },
+    "rollback": {
+      "$ref": "#/definitions/Rollback"
+    },
+    "verification": {
+      "$ref": "#/definitions/Verification"
+    },
+    "provenance": {
+      "$ref": "#/definitions/Provenance"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Metadata": {
+      "type": "object",
+      "required": [
+        "name",
+        "description",
+        "author",
+        "platform",
+        "category",
+        "risk_level",
+        "estimated_time_minutes",
+        "requires_reboot",
+        "tags"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "author": { "type": "string", "minLength": 1 },
+        "platform": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["windows", "macos", "linux"]
+          },
+          "minItems": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "software-repair",
+            "system-update",
+            "network",
+            "disk",
+            "performance",
+            "driver",
+            "security",
+            "printer",
+            "browser",
+            "other"
+          ]
+        },
+        "risk_level": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "critical"]
+        },
+        "estimated_time_minutes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "requires_reboot": { "type": "boolean" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["vendor", "community", "experimental"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Signature": {
+      "type": "object",
+      "required": ["signer", "signature"],
+      "properties": {
+        "signer": { "type": "string", "minLength": 1 },
+        "signature": { "type": "string", "minLength": 1 },
+        "certificate": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "Signatures": {
+      "type": "object",
+      "required": ["content_hash"],
+      "properties": {
+        "vendor": { "$ref": "#/definitions/Signature" },
+        "platform": { "$ref": "#/definitions/Signature" },
+        "content_hash": { "type": "string", "minLength": 1 },
+        "signature_format": { "type": "string", "enum": ["ed25519", "rsa-sha256"] }
+      },
+      "additionalProperties": false
+    },
+    "Diagnostics": {
+      "type": "object",
+      "required": ["detection_rules", "applies_when"],
+      "properties": {
+        "detection_rules": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "applies_when": {
+          "type": "string",
+          "enum": ["ALL", "ANY"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Step": {
+      "type": "object",
+      "required": ["step", "op", "on_fail"],
+      "properties": {
+        "step": { "type": "integer", "minimum": 1 },
+        "op": { "type": "string", "minLength": 1 },
+        "args": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "capture": { "type": "string" },
+        "on_fail": {
+          "type": "string",
+          "enum": ["CONTINUE", "ABORT", "ROLLBACK", "LOG_WARNING", "RETRY"]
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 3600
+        }
+      },
+      "additionalProperties": false
+    },
+    "Execution": {
+      "type": "object",
+      "required": ["steps"],
+      "properties": {
+        "pre_flight": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Step" }
+        },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Step" },
+          "minItems": 1
+        },
+        "post_flight": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Step" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Rollback": {
+      "type": "object",
+      "required": ["steps"],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Step" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Verification": {
+      "type": "object",
+      "required": ["success_criteria"],
+      "properties": {
+        "success_criteria": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "verification_steps": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Step" }
+        },
+        "timeout_minutes": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Provenance": {
+      "description": "Optional provenance metadata. ABSENT = hand-authored (valid). PRESENT = must be well-formed. See docs/architecture/PROVENANCE_CONTRACT.md.",
+      "type": "object",
+      "required": ["generated_by"],
+      "properties": {
+        "generated_by": {
+          "type": "string",
+          "enum": ["worker-farm", "human"],
+          "description": "Origin of the package: pipeline-generated or human-authored."
+        },
+        "model": {
+          "type": "string",
+          "description": "LLM model that generated the package (e.g. 'claude-opus-4')."
+        },
+        "worker_host": {
+          "type": "string",
+          "description": "Hostname of the worker-farm node that generated the package."
+        },
+        "task_id": {
+          "type": "string",
+          "description": "Worker-farm task ID for this generation job."
+        },
+        "generated_at": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp of generation (e.g. '2026-06-13T12:00:00Z')."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

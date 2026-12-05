@@ -1,0 +1,23 @@
+{
+  "name": "@justfixit/cloud-ce",
+  "version": "0.1.0",
+  "description": "Self-hostable Apache-2.0 Community Edition management server, catalog signer, and BYO-GCP starter for JustFixIt.AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@justfixit/jfx-lang": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.0.0"
+  }
+}

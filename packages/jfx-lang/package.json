@@ -1,0 +1,32 @@
+{
+  "name": "@justfixit/jfx-lang",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "build:rust": "cd rust && cargo build --release",
+    "test": "vitest run",
+    "test:rust": "cd rust && cargo test",
+    "test:watch": "vitest",
+    "clean": "rm -rf dist",
+    "cli": "node --import tsx/esm src/cli.ts",
+    "justfix": "node --import tsx/esm src/justfix.ts",
+    "lint": "eslint src/ tests/ --max-warnings 0",
+    "lint:rust": "cd rust && cargo clippy -- -D warnings"
+  },
+  "dependencies": {
+    "@justfixit/shared-types": "workspace:*",
+    "canonicalize": "^2.0.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@justfixit/ai-providers": "workspace:*",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.0.0"
+  }
+}

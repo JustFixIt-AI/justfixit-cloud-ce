@@ -1,0 +1,95 @@
+# Contribute to the community source
+
+Thank you for contributing to the open-source components of justfixit.AI!
+Contributors never need a maintainer credential, signing key, or private QA
+infrastructure to open an issue or submit a pull request.
+
+## Start with an issue
+
+Before implementation, find the GitHub Issue covering the problem or open one
+with reproduction steps, impact, intended scope, and acceptance criteria. Keep
+proposals and unresolved architectural choices separate from implemented fixes.
+Every merge requires an approving review from a human maintainer at the exact
+head commit being merged. Automated agents run a dual review (best-practice
+review plus an independent challenge review) at that head commit as required
+input, but agent and bot reviews are advisory only and never count as the
+approval. Agents never approve or merge pull requests.
+
+## Per-File Human-Contributor Quality Bar
+
+This codebase is built to be read, audited, and maintained by human
+contributors:
+
+- **Module & public API documentation:** Begin every source file with a concise
+  module doc comment (`//!` in Rust, JSDoc header in TypeScript/JavaScript)
+  explaining its purpose and boundaries, and document every public/exported
+  type, trait, and function (purpose, parameters, return values, error modes,
+  and side effects).
+- **Explain the *why* in comments:** Add concise comments on non-obvious
+  invariants, OS quirks, workarounds, `unsafe` safety proofs (`// SAFETY:`),
+  and security fail-closed paths — do not narrate obvious code.
+- **Small, explicit files & validated config:** Keep functions focused and
+  readable. Place limits, timeouts, and thresholds in typed, validated
+  configuration structs/objects that fail closed on missing or unsafe values.
+- **Co-located or paired deterministic unit tests in every file:** Every new or
+  substantially modified source file must ship with deterministic unit tests
+  (`#[cfg(test)] mod tests` in Rust, `*.test.ts` / `*.test.mjs` in
+  TypeScript/JavaScript) covering happy paths, boundary/empty/invalid inputs,
+  error and rollback paths, and fail-closed security invariants.
+
+## Choose a contribution path
+
+| Contribution | Include in the patch |
+| --- | --- |
+| Bug fix | Minimal reproducer, regression test that fails without the fix, relevant tests/build/lint, the affected `CHANGELOG.md` (where present), and affected docs |
+| JFX package | [Authoring workflow](DEVELOP_JFX.md), 52-op typed vocabulary (zero shell/`RUN_COMMAND`), applicability/risk/recovery design, `--dry-run` preview, and provenance; signing remains a maintainer gate |
+| Agent/MCP/SDK adapter | Versioned request/response contract, auth/origin/error handling, signature/consent/restore invariants, and deterministic unit/protocol tests |
+| AI provider | Explicit endpoint/model/credential ownership, streaming/timeouts/cancellation/usage behavior, payer/egress policy, and no-paid-account tests |
+| Documentation | Commands checked against a clean source revision/toolchain, links/examples that run, and explicit implemented/unverified labels |
+| Platform support | Evidence for diagnosis, execution, snapshot, and restoration on the actual platform; do not claim support from translation tests alone |
+
+## Work and submit
+
+1. Follow [source setup](SETUP.md). Use an isolated branch or worktree.
+2. Make one coherent change. Never commit real credentials, tokens, private
+   data, or a development private key. Use deterministic test fixtures with
+   clear provenance/redistribution rights.
+3. Run local checks (see [source setup](SETUP.md)):
+   - Rust: `cargo fmt --all -- --check`, crate-scoped `cargo clippy -p <crate> --all-targets -- -D warnings` (use `--no-default-features` for `justfixit-agent` when `local-ml` prerequisites are not installed), and `cargo test -p <crate>`.
+   - TypeScript/Node: strict typecheck, linter, and Vitest (`--pool=forks`) or `node --test`, cleaning up any spawned test servers/processes. No paid AI account is required for contribution tests.
+4. Update the affected `CHANGELOG.md` (where present) and affected docs. Record
+   exact commands, observed pass/fail counts, limitations, and any untested
+   platforms/behaviors.
+5. Open a GitHub Pull Request referencing the issue. Explain the trigger,
+   changed behavior, tests, and material risks.
+
+## Developer Certificate of Origin (DCO)
+
+Every commit in a pull request requires a [DCO 1.1](https://developercertificate.org/)
+sign-off. By signing off, you certify that you wrote the change or otherwise
+have the right to submit it under the project's open-source license.
+
+This is a rights-to-submit certification in the commit message, not a
+cryptographic package signature. It requires no maintainer signing key.
+
+Use your real name and an email address where you can be reached. Add your
+sign-off when committing with `git commit -s` (or `--signoff`):
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+Keep existing contributors' sign-offs when submitting their work and add your
+own. Maintainers verify every commit for this certification during review, and
+automated pull-request CI enforces valid `Signed-off-by:` trailers on
+repositories where PR CI is enabled (public OSS-repo PR CI and `CODEOWNERS`
+remain planned — see [RELEASE_STATUS.md](RELEASE_STATUS.md)). Never add someone
+else's certification without their authorization.
+
+## Keep review reproducible
+
+Put substantive analysis, architectural decisions, and resumable progress in
+the repository or linked issue/PR review record. Chat and temporary files alone
+are not a handoff. Record the implementation commit, exact commands run, and
+reviewer findings. Do not assume source visibility, signature validity, or an
+LLM opinion establishes package certification.

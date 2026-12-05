@@ -1,0 +1,90 @@
+/**
+ * File operations — DELETE_FILE, COPY_FILE, MOVE_FILE, CREATE_DIRECTORY, SET_PERMISSIONS,
+ * BACKUP_FILE, RESTORE_FILE, MODIFY_CONFIG, SET_PERMISSION
+ */
+
+import type { OperationDefinition } from "./index.js";
+
+export const fileOperations: Record<string, OperationDefinition> = {
+  DELETE_FILE: {
+    name: "DELETE_FILE",
+    category: "file",
+    riskLevel: "high",
+    platforms: ["windows", "macos", "linux"],
+    description: "Delete a file (wildcards are NOT allowed)",
+    argSchema: { minArgs: 1, maxArgs: 1, pattern: /^(.+)$/ },
+    producesVariable: false,
+  },
+  COPY_FILE: {
+    name: "COPY_FILE",
+    category: "file",
+    riskLevel: "medium",
+    platforms: ["windows", "macos", "linux"],
+    description: "Copy a file from source to destination",
+    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(.+?)\s+(.+)$/ },
+    producesVariable: false,
+  },
+  MOVE_FILE: {
+    name: "MOVE_FILE",
+    category: "file",
+    riskLevel: "medium",
+    platforms: ["windows", "macos", "linux"],
+    description: "Move a file from source to destination",
+    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(.+?)\s+(.+)$/ },
+    producesVariable: false,
+  },
+  CREATE_DIRECTORY: {
+    name: "CREATE_DIRECTORY",
+    category: "file",
+    riskLevel: "low",
+    platforms: ["windows", "macos", "linux"],
+    description: "Create a directory (including parents)",
+    argSchema: { minArgs: 1, maxArgs: 1, pattern: /^(.+)$/ },
+    producesVariable: false,
+  },
+  SET_PERMISSIONS: {
+    name: "SET_PERMISSIONS",
+    category: "file",
+    riskLevel: "medium",
+    platforms: ["windows", "macos", "linux"],
+    description: "Set permissions on a file or directory",
+    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(.+?)\s+(.+)$/ },
+    producesVariable: false,
+  },
+  BACKUP_FILE: {
+    name: "BACKUP_FILE",
+    category: "file",
+    riskLevel: "low",
+    platforms: ["windows", "macos", "linux"],
+    description: "Create a backup copy of a file before modifying",
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(.+?)(?:\s+(.+))?$/ },
+    producesVariable: false,
+  },
+  RESTORE_FILE: {
+    name: "RESTORE_FILE",
+    category: "file",
+    riskLevel: "medium",
+    platforms: ["windows", "macos", "linux"],
+    description: "Restore a file from a backup copy",
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(.+?)(?:\s+(.+))?$/ },
+    producesVariable: false,
+  },
+  MODIFY_CONFIG: {
+    name: "MODIFY_CONFIG",
+    category: "file",
+    riskLevel: "medium",
+    platforms: ["windows", "macos", "linux"],
+    description: "Modify a configuration file key-value pair",
+    argSchema: { minArgs: 3, maxArgs: 3, pattern: /^(.+?)\s+(.+?)\s+(.+)$/ },
+    producesVariable: false,
+  },
+  SET_PERMISSION: {
+    name: "SET_PERMISSION",
+    category: "file",
+    riskLevel: "medium",
+    platforms: ["windows", "macos", "linux"],
+    description: "Set a single permission on a file or directory",
+    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(.+?)\s+(.+)$/ },
+    producesVariable: false,
+  },
+};
