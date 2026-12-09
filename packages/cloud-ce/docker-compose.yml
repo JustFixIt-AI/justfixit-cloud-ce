@@ -1,8 +1,14 @@
 # Self-hosted homelab starter for JustFixIt Cloud Community Edition (Apache-2.0)
-# Usage:
-#   CLOUD_CE_API_KEY="replace-with-strong-key" docker compose up -d
-#   # Optional local Ollama profile:
-#   CLOUD_CE_API_KEY="replace-with-strong-key" docker compose --profile ollama up -d
+# Usage (catalog-only default — Ollama disabled):
+#   CLOUD_CE_API_KEY="replace-with-strong-key" \
+#   CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)" \
+#   docker compose up -d
+#
+# Optional local Ollama profile:
+#   CLOUD_CE_API_KEY="replace-with-strong-key" \
+#   CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)" \
+#   OLLAMA_BASE_URL="http://ollama:11434" \
+#   docker compose --profile ollama up -d
 services:
   cloud-ce:
     build:
@@ -12,9 +18,11 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
+      CLOUD_CE_HOST: "${CLOUD_CE_HOST:-0.0.0.0}"
       CLOUD_CE_API_KEY: "${CLOUD_CE_API_KEY:?Set CLOUD_CE_API_KEY before starting}"
+      CLOUD_CE_CONFIRMATION_SECRET: "${CLOUD_CE_CONFIRMATION_SECRET:?Set CLOUD_CE_CONFIRMATION_SECRET (>= 32 bytes) before starting}"
       CLOUD_CE_CATALOG_DIR: "/data/catalog"
-      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://ollama:11434}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen3-coder:30b}"
     volumes:
       - ./catalog:/data/catalog:ro

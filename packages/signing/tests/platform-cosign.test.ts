@@ -140,29 +140,145 @@ describe("Platform co-signing", () => {
   });
 
   describe("loadKmsConfig", () => {
-    it("loads defaults when env vars not set (defaulting to sha384 per ADR-019)", () => {
-      const config = loadKmsConfig();
-      expect(config.keyring).toBe("justfixit-signing");
-      expect(config.key).toBe("platform-cosign");
-      expect(config.location).toBe("us-central1");
-      expect(config.hashAlgorithm).toBe("sha384");
+    const KMS_ENV_KEYS = [
+      "GCP_PROJECT_ID",
+      "KMS_LOCATION",
+      "KMS_KEYRING",
+      "KMS_KEY",
+      "KMS_KEY_VERSION",
+      "KMS_HASH_ALGORITHM",
+    ] as const;
+
+    function withEnv(overrides: Record<string, string | undefined>, fn: () => void | Promise<void>) {
+      const saved: Record<string, string | undefined> = {};
+      for (const key of KMS_ENV_KEYS) {
+        saved[key] = process.env[key];
+        delete process.env[key];
+      }
+      for (const [key, val] of Object.entries(overrides)) {
+        if (val !== undefined) process.env[key] = val;
+      }
+      const restore = () => {
+        for (const key of KMS_ENV_KEYS) {
+          if (saved[key] === undefined) delete process.env[key];
+          else process.env[key] = saved[key];
+        }
+      };
+      try {
+        const result = fn();
+        if (result && typeof (result as Promise<void>).finally === "function") {
+          return (result as Promise<void>).finally(restore);
+        }
+        restore();
+        return result;
+      } catch (err) {
+        restore();
+        throw err;
+      }
+    }
+
+    it("fails closed listing all missing required env vars when none are set", () => {
+      let message = "";
+      try {
+        loadKmsConfig({});
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).toContain("Missing required Cloud KMS environment variable(s)");
+      expect(message).toContain("GCP_PROJECT_ID");
+      expect(message).toContain("KMS_LOCATION");
+      expect(message).toContain("KMS_KEYRING");
+      expect(message).toContain("KMS_KEY");
+      expect(message).toContain("KMS_KEY_VERSION");
+    });
+
+    it("fails closed listing only the unset or blank required env vars", () => {
+      let message = "";
+      try {
+        loadKmsConfig({
+          GCP_PROJECT_ID: "my-gcp-project",
+          KMS_LOCATION: "europe-west1",
+          KMS_KEYRING: "   ",
+          KMS_KEY: "my-cosign-key",
+        });
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).toContain("KMS_KEYRING");
+      expect(message).toContain("KMS_KEY_VERSION");
+      expect(message).not.toContain("GCP_PROJECT_ID");
+      expect(message).not.toContain("KMS_LOCATION");
+      expect(message).not.toContain("KMS_KEY,");
+    });
+
+    it("returns exact trimmed config with default sha384 when all required env vars are set", () => {
+      const config = loadKmsConfig({
+        GCP_PROJECT_ID: "  example-project  ",
+        KMS_LOCATION: "us-east1",
+        KMS_KEYRING: "org-signing-ring",
+        KMS_KEY: "org-cosign-key",
+        KMS_KEY_VERSION: "3",
+      });
+      expect(config).toEqual({
+        projectId: "example-project",
+        location: "us-east1",
+        keyring: "org-signing-ring",
+        key: "org-cosign-key",
+        keyVersion: "3",
+        hashAlgorithm: "sha384",
+      });
+    });
+
+    it("supports explicit KMS_HASH_ALGORITHM override alongside required KMS env vars", () => {
+      const config = loadKmsConfig({
+        GCP_PROJECT_ID: "example-project",
+        KMS_LOCATION: "us-east1",
+        KMS_KEYRING: "org-signing-ring",
+        KMS_KEY: "org-cosign-key",
+        KMS_KEY_VERSION: "2",
+        KMS_HASH_ALGORITHM: "SHA512",
+      });
+      expect(config.hashAlgorithm).toBe("sha512");
+    });
+
+    it("returns structured failure from platformCoSign when KMS env vars are unset", async () => {
+      await withEnv({}, async () => {
+        const res = await platformCoSign(SAMPLE_PACKAGE);
+        expect(res.success).toBe(false);
+        expect(res.error).toContain("GCP_PROJECT_ID");
+        expect(res.error).toContain("KMS_KEYRING");
+      });
     });
 
     it("returns structured failure from platformCoSign when KMS_HASH_ALGORITHM env is invalid", async () => {
-      const prevHash = process.env.KMS_HASH_ALGORITHM;
-      const prevProj = process.env.GCP_PROJECT_ID;
-      process.env.GCP_PROJECT_ID = "test-project";
-      process.env.KMS_HASH_ALGORITHM = "md5";
-      try {
-        const res = await platformCoSign(SAMPLE_PACKAGE);
-        expect(res.success).toBe(false);
-        expect(res.error).toContain("Unsupported KMS hash algorithm");
-      } finally {
-        if (prevHash === undefined) delete process.env.KMS_HASH_ALGORITHM;
-        else process.env.KMS_HASH_ALGORITHM = prevHash;
-        if (prevProj === undefined) delete process.env.GCP_PROJECT_ID;
-        else process.env.GCP_PROJECT_ID = prevProj;
-      }
+      await withEnv(
+        {
+          GCP_PROJECT_ID: "test-project",
+          KMS_LOCATION: "us-east1",
+          KMS_KEYRING: "test-ring",
+          KMS_KEY: "test-key",
+          KMS_KEY_VERSION: "1",
+          KMS_HASH_ALGORITHM: "md5",
+        },
+        async () => {
+          const res = await platformCoSign(SAMPLE_PACKAGE);
+          expect(res.success).toBe(false);
+          expect(res.error).toContain("Unsupported KMS hash algorithm");
+        },
+      );
+    });
+
+    it("returns structured failure from platformCoSign when direct kmsConfig has empty required fields", async () => {
+      const res = await platformCoSign(SAMPLE_PACKAGE, {
+        projectId: "test-project",
+        location: "",
+        keyring: "test-ring",
+        key: "",
+        keyVersion: "1",
+      });
+      expect(res.success).toBe(false);
+      expect(res.error).toContain("location");
+      expect(res.error).toContain("key");
     });
   });
 });

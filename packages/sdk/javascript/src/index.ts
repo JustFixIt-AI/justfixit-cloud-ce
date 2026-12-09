@@ -7,7 +7,7 @@
  *   const diagnosis = await client.diagnose(systemState);
  */
 
-export { JustFixItClient } from "./client.js";
+export { JustFixItClient, HOSTED_DEFAULT_BASE_URL } from "./client.js";
 
 // Error types
 export {
@@ -72,6 +72,15 @@ export {
   IoTAgentError,
   BaseIoTExecutionAgent,
   MIN_CONSENT_TOKEN_LENGTH,
+  CONSENT_SECRET_MIN_BYTES,
+  DEFAULT_CONSENT_TTL_MS,
+  createConsentTokenIssuer,
+  FileSnapshotStore,
+  InMemorySnapshotStore,
+  isStrictPrivateLanIp,
+  defaultLanHostResolver,
+  formatIpForUrl,
+  resolveAndPinLanHost,
   hasControlCharacters,
   assertSafeIdentifier,
   isValidIpv4Address,
@@ -110,6 +119,13 @@ export type {
   IoTAgentErrorCode,
   BaseIoTAgentOptions,
   AgentDescriptorConfig,
+  ConsentTokenIssueParams,
+  ConsentTokenIssuer,
+  ConsentTokenIssuerOptions,
+  ConsentVerificationContext,
+  FileSnapshotStoreOptions,
+  SnapshotStore,
+  LanHostResolver,
   NetworkDeviceHealth,
   NetworkConfigSnapshot,
   NetworkSshSnmpTransport,

@@ -57,20 +57,70 @@ function resolveKmsHashAlgorithm(raw?: string): KmsHashAlgorithm {
   return normalized;
 }
 
+const REQUIRED_KMS_ENV_VARS = [
+  ["GCP_PROJECT_ID", "projectId"],
+  ["KMS_LOCATION", "location"],
+  ["KMS_KEYRING", "keyring"],
+  ["KMS_KEY", "key"],
+  ["KMS_KEY_VERSION", "keyVersion"],
+] as const;
+
+function validateKmsConfigFields(config: KmsConfig): void {
+  const missingFields: string[] = [];
+  if (!config.projectId?.trim()) missingFields.push("projectId");
+  if (!config.location?.trim()) missingFields.push("location");
+  if (!config.keyring?.trim()) missingFields.push("keyring");
+  if (!config.key?.trim()) missingFields.push("key");
+  if (!config.keyVersion?.trim()) missingFields.push("keyVersion");
+  if (missingFields.length > 0) {
+    throw new Error(
+      `Invalid Cloud KMS configuration: missing required field(s): ${missingFields.join(", ")}`,
+    );
+  }
+}
+
 /**
- * Load KMS config from environment variables.
+ * Load Cloud KMS co-signing configuration from environment variables.
+ *
+ * Fails closed when any required KMS resource identifier (`GCP_PROJECT_ID`,
+ * `KMS_LOCATION`, `KMS_KEYRING`, `KMS_KEY`, `KMS_KEY_VERSION`) is unset or
+ * blank so self-hosted and community builds never silently target maintainer
+ * KMS resources.
  *
  * Defaults `hashAlgorithm` to `"sha384"` (`EC_SIGN_P384_SHA384` per `ADR-019`)
  * unless overridden via `KMS_HASH_ALGORITHM`.
+ *
+ * @param env Environment variable map (defaults to `process.env`).
+ * @returns Validated {@link KmsConfig}.
+ * @throws Error listing every missing required environment variable or an
+ *   unsupported `KMS_HASH_ALGORITHM`.
  */
-export function loadKmsConfig(): KmsConfig {
-  const envHash = process.env.KMS_HASH_ALGORITHM;
+export function loadKmsConfig(env: NodeJS.ProcessEnv = process.env): KmsConfig {
+  const missing: string[] = [];
+  const values: Partial<Record<(typeof REQUIRED_KMS_ENV_VARS)[number][1], string>> = {};
+
+  for (const [envName, fieldName] of REQUIRED_KMS_ENV_VARS) {
+    const raw = env[envName]?.trim();
+    if (!raw) {
+      missing.push(envName);
+    } else {
+      values[fieldName] = raw;
+    }
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required Cloud KMS environment variable(s): ${missing.join(", ")}. All KMS resource identifiers must be configured explicitly.`,
+    );
+  }
+
+  const envHash = env.KMS_HASH_ALGORITHM;
   return {
-    projectId: process.env.GCP_PROJECT_ID || "",
-    location: process.env.KMS_LOCATION || "us-central1",
-    keyring: process.env.KMS_KEYRING || "justfixit-signing",
-    key: process.env.KMS_KEY || "platform-cosign",
-    keyVersion: process.env.KMS_KEY_VERSION || "1",
+    projectId: values.projectId!,
+    location: values.location!,
+    keyring: values.keyring!,
+    key: values.key!,
+    keyVersion: values.keyVersion!,
     hashAlgorithm: envHash ? resolveKmsHashAlgorithm(envHash) : "sha384",
   };
 }
@@ -90,13 +140,8 @@ export async function platformCoSign(
   let config: KmsConfig;
   let hashAlgorithm: KmsHashAlgorithm;
   try {
-    config = kmsConfig || loadKmsConfig();
-    if (!config.projectId) {
-      return {
-        success: false,
-        error: "GCP_PROJECT_ID not configured",
-      };
-    }
+    config = kmsConfig ?? loadKmsConfig();
+    validateKmsConfigFields(config);
     hashAlgorithm = resolveKmsHashAlgorithm(config.hashAlgorithm);
   } catch (error) {
     return {

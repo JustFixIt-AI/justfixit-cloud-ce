@@ -103,12 +103,11 @@ from justfixit import JustFixItClient
 
 client = JustFixItClient(
     api_key="your-api-key",
-
-    # Optional configuration
-    base_url="https://api.justfixit.ai/v1",  # Default API base URL
+    # Required unless JUSTFIXIT_API_URL is set or allow_hosted_default=True is passed
+    base_url="http://127.0.0.1:8080",
     timeout=30.0,                              # Request timeout in seconds (default: 30)
     max_retries=3,                             # Max retries on transient failures (default: 3)
-    retry_backoff_factor=0.5,                  # Exponential backoff factor (default: 0.5)
+    log_requests=False,                        # Log HTTP requests (default: False)
 )
 ```
 

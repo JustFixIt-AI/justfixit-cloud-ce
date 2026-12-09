@@ -6,8 +6,8 @@
  *
  * Security invariants:
  * - `requires_user_consent` is unconditionally locked to `true`.
- * - LAN-only target allowlist: target host MUST be RFC1918 IPv4, IPv6 ULA/link-local,
- *   or an mDNS `.local` hostname (public internet targets fail closed).
+ * - LAN-only target allowlist: target host MUST be RFC1918 IPv4, IPv6 ULA
+ *   (`fc00::/7`), or an mDNS `.local` hostname (public internet and link-local targets fail closed).
  * - SSH host-key pinning: transport `verifyHostKey()` MUST pass before any read
  *   or mutating operation executes.
  * - Zero raw shell escape: only typed constrained JFX operations
@@ -29,6 +29,7 @@ import {
   isValidIpv4Address,
   isValidIpv6Address,
 } from "./base-agent.js";
+import { resolveAndPinLanHost } from "./lan-dns.js";
 import {
   IoTAgentError,
   type AgentDiagnosisRequest,
@@ -145,12 +146,13 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
   private readonly targetHost: string;
   private readonly transport: NetworkSshSnmpTransport;
   private readonly commitConfirmedSeconds: number;
+  private pinnedRunIp: string | null = null;
 
   constructor(options: NetworkSshSnmpAgentOptions) {
     if (!options?.targetHost || !isLocalLanTargetHost(options.targetHost)) {
       throw new IoTAgentError(
         "INVALID_TARGET_HOST",
-        "NetworkSshSnmpAgent targetHost must be a valid RFC1918 IPv4, IPv6 ULA/link-local, or .local LAN host",
+        "NetworkSshSnmpAgent targetHost must be a valid RFC1918 IPv4, IPv6 ULA, or .local LAN host",
       );
     }
     if (!options.transport) {
@@ -198,8 +200,9 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
       );
     }
 
-    await this.assertHostKeyPinned();
-    const health = await this.transport.getDeviceHealth(this.targetHost);
+    const pinnedIp = await this.resolvePinnedTargetIp();
+    await this.assertHostKeyPinned(pinnedIp);
+    const health = await this.transport.getDeviceHealth(pinnedIp);
     const problems: Problem[] = [];
     let score = 100;
 
@@ -362,13 +365,22 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
     };
   }
 
+  protected override async beforeExecutionRun(): Promise<void> {
+    this.pinnedRunIp = await resolveAndPinLanHost(this.targetHost, this.resolveHost);
+  }
+
+  protected override afterExecutionRun(): void {
+    this.pinnedRunIp = null;
+  }
+
   protected defaultTargetId(): string {
     return this.targetHost;
   }
 
   protected async captureSnapshotState(_targetId: string): Promise<NetworkConfigSnapshot> {
-    const fingerprint = await this.assertHostKeyPinned();
-    const backup = await this.transport.backupConfig(this.targetHost);
+    const pinnedIp = await this.resolvePinnedTargetIp();
+    const fingerprint = await this.assertHostKeyPinned(pinnedIp);
+    const backup = await this.transport.backupConfig(pinnedIp);
     if (!backup?.config_blob || typeof backup.config_blob !== "string") {
       throw new IoTAgentError(
         "SNAPSHOT_REQUIRED",
@@ -376,7 +388,7 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
       );
     }
     return {
-      host: this.targetHost,
+      host: pinnedIp,
       config_blob: backup.config_blob,
       host_key_fingerprint: fingerprint,
       commit_confirmed_seconds: backup.commit_confirmed_seconds ?? this.commitConfirmedSeconds,
@@ -386,9 +398,11 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
   protected async restoreSnapshotState(
     snapshot: AgentSnapshotRecord<NetworkConfigSnapshot>,
   ): Promise<boolean> {
-    await this.assertHostKeyPinned();
+    const pinnedIp =
+      this.pinnedRunIp ?? (await resolveAndPinLanHost(snapshot.state.host, this.resolveHost));
+    await this.assertHostKeyPinned(pinnedIp);
     const result = await this.transport.restoreConfig(
-      snapshot.state.host,
+      pinnedIp,
       snapshot.state.config_blob,
     );
     return result.restored === true;
@@ -407,17 +421,18 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
       }
     }
 
-    await this.assertHostKeyPinned();
+    const pinnedIp = await this.resolvePinnedTargetIp();
+    await this.assertHostKeyPinned(pinnedIp);
 
     switch (op) {
       case "CHECK_DEVICE_HEALTH":
-        return this.transport.getDeviceHealth(this.targetHost);
+        return this.transport.getDeviceHealth(pinnedIp);
 
       case "RESTART_NETWORK_INTERFACE":
       case "ROUTER_RESTART_INTERFACE": {
         const iface = assertSafeIdentifier(args.interface ?? "wan", "interface");
         return this.transport.restartInterface(
-          this.targetHost,
+          pinnedIp,
           iface,
           this.commitConfirmedSeconds,
         );
@@ -425,7 +440,7 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
 
       case "RENEW_DHCP_LEASE": {
         const iface = assertSafeIdentifier(args.interface ?? "wan", "interface");
-        return this.transport.renewDhcpLease(this.targetHost, iface);
+        return this.transport.renewDhcpLease(pinnedIp, iface);
       }
 
       case "ROTATE_WIFI_CONFIG": {
@@ -440,7 +455,7 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
           }
           channel = parsedChannel;
         }
-        return this.transport.rotateWifiConfig(this.targetHost, {
+        return this.transport.rotateWifiConfig(pinnedIp, {
           radio,
           security_mode: mode,
           ...(channel !== undefined ? { channel } : {}),
@@ -464,7 +479,7 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
         if (!this.transport.checkFirmware) {
           throw new IoTAgentError("TRANSPORT_ERROR", "Transport does not implement checkFirmware");
         }
-        return this.transport.checkFirmware(this.targetHost);
+        return this.transport.checkFirmware(pinnedIp);
 
       case "ROUTER_CONFIGURE_DNS": {
         if (!this.transport.configureDns) {
@@ -482,7 +497,7 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
           );
         }
         return this.transport.configureDns(
-          this.targetHost,
+          pinnedIp,
           rawServers,
           this.commitConfirmedSeconds,
         );
@@ -492,19 +507,26 @@ export class NetworkSshSnmpAgent extends BaseIoTExecutionAgent<NetworkConfigSnap
         if (!this.transport.checkPortForwards) {
           throw new IoTAgentError("TRANSPORT_ERROR", "Transport does not implement checkPortForwards");
         }
-        return this.transport.checkPortForwards(this.targetHost);
+        return this.transport.checkPortForwards(pinnedIp);
 
       default:
         throw new IoTAgentError("UNSUPPORTED_OPERATION", `Unsupported router op: ${op}`);
     }
   }
 
-  private async assertHostKeyPinned(): Promise<string> {
-    const check = await this.transport.verifyHostKey(this.targetHost);
+  private async resolvePinnedTargetIp(): Promise<string> {
+    if (this.pinnedRunIp) {
+      return this.pinnedRunIp;
+    }
+    return resolveAndPinLanHost(this.targetHost, this.resolveHost);
+  }
+
+  private async assertHostKeyPinned(pinnedIp: string): Promise<string> {
+    const check = await this.transport.verifyHostKey(pinnedIp);
     if (!check?.verified) {
       throw new IoTAgentError(
         "UNTRUSTED_HOST_KEY",
-        `SSH host key verification failed for ${this.targetHost} (StrictHostKeyChecking=no is forbidden)`,
+        `SSH host key verification failed for ${this.targetHost} (${pinnedIp}) (StrictHostKeyChecking=no is forbidden)`,
       );
     }
     return check.fingerprint ?? "pinned";

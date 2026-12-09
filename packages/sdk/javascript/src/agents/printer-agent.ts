@@ -25,6 +25,7 @@ import {
   hasControlCharacters,
   isLocalLanTargetHost,
 } from "./base-agent.js";
+import { formatIpForUrl, resolveAndPinLanHost } from "./lan-dns.js";
 import {
   IoTAgentError,
   type AgentDiagnosisRequest,
@@ -372,7 +373,10 @@ export class PrinterIppMdnsAgent extends BaseIoTExecutionAgent<PrinterSpoolerSna
 
       case "REPAIR_IPP_BINDING": {
         const validatedUri = validateLanIppUri(args.ipp_uri ?? "", this.requireTlsIpps);
-        return this.transport.repairIppBinding(printerId, validatedUri);
+        const parsed = new URL(validatedUri);
+        const pinnedIp = await resolveAndPinLanHost(parsed.hostname, this.resolveHost);
+        parsed.hostname = formatIpForUrl(pinnedIp);
+        return this.transport.repairIppBinding(printerId, parsed.toString());
       }
 
       case "SCANNER_VERIFY_ESCL":

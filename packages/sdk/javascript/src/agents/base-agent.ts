@@ -1,20 +1,25 @@
 /**
- * Shared Fail-Closed Base Class & Security Validators for IoT `ExecutionAgent` Plugins (`FEAT-031` / `ADR-023`).
+ * Shared Fail-Closed Base Class & Security Validators for IoT `ExecutionAgent` Plugins (`FEAT-031` / `ADR-023` / `BUG-054`).
  *
  * Centralizes the non-negotiable security invariants enforced by every concrete
  * IoT/device plugin (`NetworkSshSnmpAgent`, `PrinterIppMdnsAgent`,
  * `SmartHomePairingAgent`, `MobileCompanionAgent`):
  *
  * 1. `requires_user_consent` is locked to `true` (cannot be overridden).
- * 2. Fail-closed consent gate: when `dry_run !== true`, `user_confirmed === true`
- *    and a non-empty, control-char-free `consent_token` (>= 8 chars) are mandatory.
+ * 2. Fail-closed cryptographic consent gate: when `dry_run !== true`,
+ *    `user_confirmed === true` and a cryptographically verified single-use
+ *    `HMAC-SHA384` `consent_token` bound to `(package_id, target_id, nonce, exp)`
+ *    (via `consentSecret` or custom `verifyConsentToken`) are mandatory.
  * 3. Strict constrained vocabulary: every step across `pre_flight`, `steps`, and
  *    `post_flight` is validated BEFORE execution; unconstrained shell ops
  *    (`RUN_COMMAND`, `EXEC_SHELL`, `EVAL`, etc.) and any op outside the plugin's
  *    declared allowlist are rejected fail-closed even in `dry_run: true`.
- * 4. Mandatory pre-execution snapshot before any mutating op and deterministic
- *    `rollback(snapshotId | AgentRollbackRequest)`.
- * 5. RFC1918 / IPv6 ULA / `.local` LAN-only host validation & identifier hygiene.
+ * 4. Mandatory persistent pre-execution snapshot before any mutating op
+ *    (fail-closed unless `snapshotStore` is configured OR
+ *    `allowEphemeralSnapshots: true` is explicitly opted in for dev/tests) and
+ *    deterministic `rollback(snapshotId | AgentRollbackRequest)`.
+ * 5. RFC1918 / IPv6 ULA / `.local` LAN-only host validation, DNS/mDNS rebinding
+ *    protection, and identifier hygiene.
  */
 
 import type {
@@ -22,6 +27,16 @@ import type {
   JfxPackage,
   JfxStep,
 } from "../types.js";
+import {
+  createConsentTokenIssuer,
+  type ConsentTokenIssuer,
+  type ConsentVerificationContext,
+} from "./consent.js";
+import type { LanHostResolver } from "./lan-dns.js";
+import {
+  InMemorySnapshotStore,
+  type SnapshotStore,
+} from "./snapshot-store.js";
 import {
   IoTAgentError,
   isDisallowedArbitraryShellOp,
@@ -51,7 +66,7 @@ const SHELL_META_RE = /[;&|`$(){}[\]<>\\'"\n\r]/;
 /** Strict identifier pattern for interfaces, printers, devices, and profiles. */
 const SAFE_DEVICE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
-/** Minimum length for non-empty cryptographic consent tokens. */
+/** Minimum length for non-empty consent token strings (structural pre-check before HMAC verification). */
 export const MIN_CONSENT_TOKEN_LENGTH = 8;
 
 const DEFAULT_MAX_SNAPSHOTS = 100;
@@ -151,12 +166,13 @@ export function isValidIpv6Address(raw: string): boolean {
 
 /**
  * Returns `true` iff `host` is a strict local RFC1918 IPv4 address, IPv6 ULA
- * (`fc00::/7`) or link-local (`fe80::/10`), or mDNS `.local` hostname.
+ * (`fc00::/7`), or mDNS `.local` hostname.
  *
- * Security invariant (`ADR-023` §2.1 & §2.2):
- * Rejects public internet IPs, DNS hostnames outside `.local`, malformed IPv6
- * literals (`fd00:80`, `fd00::::1`), and loopback/metadata endpoints so
- * router/printer agents can never be pivoted to external targets.
+ * Security invariant (`ADR-023` §2.1 & §2.2, `BUG-054`):
+ * Aligned with `isStrictPrivateLanIp`: rejects public internet IPs, DNS
+ * hostnames outside `.local`, malformed IPv6 literals (`fd00:80`, `fd00::::1`),
+ * link-local (`169.254.0.0/16`, `fe80::/10`), and loopback/metadata endpoints
+ * so router/printer agents can never be pivoted to external or link-local targets.
  */
 export function isLocalLanTargetHost(rawHost: string): boolean {
   if (typeof rawHost !== "string" || hasControlCharacters(rawHost) || SHELL_META_RE.test(rawHost)) {
@@ -176,16 +192,13 @@ export function isLocalLanTargetHost(rawHost: string): boolean {
     return false;
   }
 
-  // Strict RFC 4291 IPv6 ULA (fc00::/7) or link-local (fe80::/10)
+  // Strict RFC 4291 IPv6 ULA (fc00::/7) only — link-local fe80::/10 is rejected consistently
   if (host.includes(":")) {
     if (!isValidIpv6Address(host)) {
       return false;
     }
     const firstHextet = host.split(":")[0] || "";
     if (/^f[cd][0-9a-f]{2}$/.test(firstHextet)) {
-      return true;
-    }
-    if (/^fe[89ab][0-9a-f]$/.test(firstHextet)) {
       return true;
     }
     return false;
@@ -229,10 +242,18 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
   protected readonly supportedOpSet: ReadonlySet<string>;
   protected readonly readOnlyOpSet: ReadonlySet<string>;
   protected readonly snapshots = new Map<string, AgentSnapshotRecord<TSnapshotState>>();
+  protected readonly snapshotStore?: SnapshotStore<TSnapshotState>;
+  protected readonly hasPersistentSnapshotStore: boolean;
+  protected readonly allowEphemeralSnapshots: boolean;
   protected readonly maxSnapshots: number;
   protected readonly requireExplicitSnapshot: boolean;
   protected readonly verifyPackageSignature?: (pkg: JfxPackage) => Promise<boolean> | boolean;
+  protected readonly resolveHost?: LanHostResolver;
   protected readonly now: () => Date;
+  private readonly consentVerifier?: ConsentTokenIssuer;
+  private readonly verifyConsentToken?: (
+    context: ConsentVerificationContext,
+  ) => Promise<boolean> | boolean;
   private readonly registeredAt: string;
 
   protected constructor(
@@ -264,8 +285,31 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
     this.maxSnapshots = maxSnaps;
     this.requireExplicitSnapshot = options.requireExplicitSnapshot === true;
     this.verifyPackageSignature = options.verifyPackageSignature;
+    this.resolveHost = options.resolveHost;
     this.now = options.now ?? (() => new Date());
     this.registeredAt = this.now().toISOString();
+
+    if (options.snapshotStore) {
+      this.snapshotStore = options.snapshotStore as SnapshotStore<TSnapshotState>;
+      this.hasPersistentSnapshotStore = true;
+      this.allowEphemeralSnapshots = options.allowEphemeralSnapshots === true;
+    } else if (options.allowEphemeralSnapshots === true) {
+      this.snapshotStore = new InMemorySnapshotStore<TSnapshotState>(maxSnaps);
+      this.hasPersistentSnapshotStore = false;
+      this.allowEphemeralSnapshots = true;
+    } else {
+      this.snapshotStore = undefined;
+      this.hasPersistentSnapshotStore = false;
+      this.allowEphemeralSnapshots = false;
+    }
+
+    if (options.consentSecret !== undefined) {
+      this.consentVerifier = createConsentTokenIssuer({
+        secret: options.consentSecret,
+        now: this.now,
+      });
+    }
+    this.verifyConsentToken = options.verifyConsentToken;
   }
 
   /**
@@ -296,10 +340,18 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
   }
 
   /**
-   * Capture a pre-execution device configuration/profile snapshot and store it
-   * in the bounded local snapshot registry for deterministic rollback.
+   * Capture a pre-execution device configuration/profile snapshot and persist
+   * it in the configured `SnapshotStore` (or bounded ephemeral store when
+   * `allowEphemeralSnapshots: true`) for deterministic rollback.
    */
   async createSnapshot(targetId?: string): Promise<AgentSnapshotRecord<TSnapshotState>> {
+    if (!this.snapshotStore) {
+      throw new IoTAgentError(
+        "SNAPSHOT_REQUIRED",
+        "Refusing to capture ephemeral snapshot: configure a persistent snapshotStore or explicitly set allowEphemeralSnapshots: true for dev/tests",
+      );
+    }
+
     const resolvedTarget = targetId
       ? assertSafeIdentifier(targetId, "targetId")
       : this.defaultTargetId();
@@ -312,6 +364,8 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
       state,
     };
 
+    await this.snapshotStore.save(snapshot);
+
     while (this.snapshots.size >= this.maxSnapshots) {
       const oldest = this.snapshots.keys().next().value;
       if (oldest === undefined) break;
@@ -321,8 +375,21 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
     return snapshot;
   }
 
-  /** Retrieve a previously captured snapshot record by ID (if present). */
+  /** Retrieve a previously captured snapshot record from in-memory cache by ID (if present). */
   getSnapshot(snapshotId: string): AgentSnapshotRecord<TSnapshotState> | undefined {
+    return this.snapshots.get(snapshotId);
+  }
+
+  /** Load a snapshot record from the configured persistent `SnapshotStore` (or in-memory cache). */
+  async loadSnapshot(
+    snapshotId: string,
+  ): Promise<AgentSnapshotRecord<TSnapshotState> | undefined> {
+    if (this.snapshotStore) {
+      const persisted = await this.snapshotStore.get(snapshotId);
+      if (persisted) {
+        return persisted;
+      }
+    }
     return this.snapshots.get(snapshotId);
   }
 
@@ -334,8 +401,10 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
    * - Rejects unconstrained shell ops (`RUN_COMMAND`, etc.) and any op outside
    *   this plugin's declared `supported_jfx_ops`.
    * - When `dry_run !== true`, fails closed unless `user_confirmed === true`
-   *   and `consent_token` is a non-empty, control-char-free token (>= 8 chars).
-   * - Requires a valid pre-execution snapshot before running any mutating op.
+   *   and `consent_token` passes cryptographic single-use `HMAC-SHA384` (or
+   *   configured `verifyConsentToken`) verification bound to `(package_id, target_id)`.
+   * - Requires a persistent `snapshotStore` (or explicit `allowEphemeralSnapshots: true`)
+   *   and a valid pre-execution snapshot before running any mutating op.
    */
   async executeVerifiedFix(request: AgentExecutionRequest): Promise<AgentExecutionResult> {
     const startedMs = this.now().getTime();
@@ -390,9 +459,18 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
       }
     }
 
-    // 3. Enforce fail-closed user consent gate whenever dry_run is not explicitly true.
+    // Resolve target ID for consent binding and snapshot verification.
+    const mutatingSteps = allSteps.filter(
+      (step) => !this.readOnlyOpSet.has(step.op.trim().toUpperCase()),
+    );
+    const consentTargetId =
+      mutatingSteps.length > 0
+        ? this.resolveStepTargetId(mutatingSteps[0])
+        : this.resolveStepTargetId(allSteps[0]);
+
+    // 3. Enforce fail-closed cryptographic user consent gate whenever dry_run is not explicitly true.
     if (!dryRun) {
-      this.assertValidConsent(request);
+      await this.assertValidConsent(request, consentTargetId);
     }
 
     const fixId = generateAgentId("fix");
@@ -413,165 +491,181 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
       };
     }
 
-    // 5. Enforce pre-execution snapshot & target-ID binding before any mutating op.
-    let activeSnapshotId = request.snapshot_id?.trim() || undefined;
-    if (hasMutatingStep) {
-      const mutatingSteps = allSteps.filter(
-        (step) => !this.readOnlyOpSet.has(step.op.trim().toUpperCase()),
-      );
-      const targetSet = new Set<string>();
-      for (const step of mutatingSteps) {
-        targetSet.add(this.resolveStepTargetId(step));
-      }
-      if (targetSet.size > 1) {
-        throw new IoTAgentError(
-          "SNAPSHOT_TARGET_MISMATCH",
-          `Mutating steps target multiple distinct devices (${Array.from(targetSet).join(", ")}); split into per-target packages`,
-        );
-      }
-      const expectedTargetId = Array.from(targetSet)[0] ?? this.defaultTargetId();
-
-      if (activeSnapshotId) {
-        const existingSnap = this.snapshots.get(activeSnapshotId);
-        if (!existingSnap) {
+    // 5. Enforce persistent snapshot store & pre-execution snapshot target binding before any mutating op.
+    await this.beforeExecutionRun();
+    try {
+      let activeSnapshotId = request.snapshot_id?.trim() || undefined;
+      if (hasMutatingStep) {
+        if (
+          this.descriptorConfig.supportsSnapshotRollback &&
+          !this.hasPersistentSnapshotStore &&
+          !this.allowEphemeralSnapshots
+        ) {
           throw new IoTAgentError(
-            "SNAPSHOT_NOT_FOUND",
-            `Pre-execution snapshot "${activeSnapshotId}" does not exist on ${this.descriptorConfig.agentId}`,
+            "SNAPSHOT_REQUIRED",
+            "Refusing mutating execution without a persistent snapshotStore (configure snapshotStore or explicitly set allowEphemeralSnapshots: true for dev/tests)",
           );
         }
-        if (existingSnap.target_id !== expectedTargetId) {
+
+        const targetSet = new Set<string>();
+        for (const step of mutatingSteps) {
+          targetSet.add(this.resolveStepTargetId(step));
+        }
+        if (targetSet.size > 1) {
           throw new IoTAgentError(
             "SNAPSHOT_TARGET_MISMATCH",
-            `Pre-execution snapshot "${activeSnapshotId}" was captured for target "${existingSnap.target_id}", not "${expectedTargetId}"`,
+            `Mutating steps target multiple distinct devices (${Array.from(targetSet).join(", ")}); split into per-target packages`,
           );
         }
-      } else if (this.descriptorConfig.supportsSnapshotRollback) {
-        if (this.requireExplicitSnapshot) {
-          throw new IoTAgentError(
-            "SNAPSHOT_REQUIRED",
-            "A pre-execution snapshot_id is required before running mutating operations",
-          );
-        }
-        try {
-          const created = await this.createSnapshot(expectedTargetId);
-          activeSnapshotId = created.snapshot_id;
-        } catch (err) {
-          throw new IoTAgentError(
-            "SNAPSHOT_REQUIRED",
-            `Failed to capture mandatory pre-execution snapshot: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-    }
+        const expectedTargetId = Array.from(targetSet)[0] ?? this.defaultTargetId();
 
-    // 6. Execute validated steps sequentially over the constrained transport.
-    const outputs: Record<string, unknown> = {};
-    let stepsCompleted = 0;
-    let mutatedAnyStep = false;
-
-    for (const step of allSteps) {
-      const normalizedOp = step.op.trim().toUpperCase();
-      const isMutatingStep = !this.readOnlyOpSet.has(normalizedOp);
-      let stepSucceeded = false;
-      let lastError: Error | undefined;
-      const maxAttempts = step.on_fail === "RETRY" ? 2 : 1;
-
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        try {
-          const output = await this.executeConstrainedStep(normalizedOp, step.args ?? {}, step);
-          if (step.capture) {
-            outputs[step.capture] = output;
-          } else {
-            outputs[`step_${step.step}_${normalizedOp}`] = output;
+        if (activeSnapshotId) {
+          const existingSnap = await this.loadSnapshot(activeSnapshotId);
+          if (!existingSnap) {
+            throw new IoTAgentError(
+              "SNAPSHOT_NOT_FOUND",
+              `Pre-execution snapshot "${activeSnapshotId}" does not exist on ${this.descriptorConfig.agentId}`,
+            );
           }
-          stepsCompleted++;
-          if (isMutatingStep) {
-            mutatedAnyStep = true;
+          if (existingSnap.target_id !== expectedTargetId) {
+            throw new IoTAgentError(
+              "SNAPSHOT_TARGET_MISMATCH",
+              `Pre-execution snapshot "${activeSnapshotId}" was captured for target "${existingSnap.target_id}", not "${expectedTargetId}"`,
+            );
           }
-          stepSucceeded = true;
-          break;
-        } catch (err) {
-          lastError = err instanceof Error ? err : new Error(String(err));
-          // Security invariant violations always abort immediately (never retried or ignored).
-          // If an earlier step already mutated device state, roll back the active snapshot first.
-          if (err instanceof IoTAgentError && err.code !== "TRANSPORT_ERROR") {
-            if (mutatedAnyStep && activeSnapshotId) {
-              await this.rollback({
-                execution_id: fixId,
-                snapshot_id: activeSnapshotId,
-                reason: err.message,
-              });
+        } else if (this.descriptorConfig.supportsSnapshotRollback) {
+          if (this.requireExplicitSnapshot) {
+            throw new IoTAgentError(
+              "SNAPSHOT_REQUIRED",
+              "A pre-execution snapshot_id is required before running mutating operations",
+            );
+          }
+          try {
+            const created = await this.createSnapshot(expectedTargetId);
+            activeSnapshotId = created.snapshot_id;
+          } catch (err) {
+            if (err instanceof IoTAgentError && err.code === "INVALID_TARGET_HOST") {
+              throw err;
             }
-            throw err;
+            throw new IoTAgentError(
+              "SNAPSHOT_REQUIRED",
+              `Failed to capture mandatory pre-execution snapshot: ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
         }
       }
 
-      if (!stepSucceeded) {
-        const errMsg = lastError?.message ?? `Step ${step.step} (${normalizedOp}) failed`;
-        if (step.on_fail === "CONTINUE" || step.on_fail === "LOG_WARNING") {
-          outputs[`step_${step.step}_warning`] = errMsg;
-          continue;
+      // 6. Execute validated steps sequentially over the constrained transport.
+      const outputs: Record<string, unknown> = {};
+      let stepsCompleted = 0;
+      let mutatedAnyStep = false;
+
+      for (const step of allSteps) {
+        const normalizedOp = step.op.trim().toUpperCase();
+        const isMutatingStep = !this.readOnlyOpSet.has(normalizedOp);
+        let stepSucceeded = false;
+        let lastError: Error | undefined;
+        const maxAttempts = step.on_fail === "RETRY" ? 2 : 1;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          try {
+            const output = await this.executeConstrainedStep(normalizedOp, step.args ?? {}, step);
+            if (step.capture) {
+              outputs[step.capture] = output;
+            } else {
+              outputs[`step_${step.step}_${normalizedOp}`] = output;
+            }
+            stepsCompleted++;
+            if (isMutatingStep) {
+              mutatedAnyStep = true;
+            }
+            stepSucceeded = true;
+            break;
+          } catch (err) {
+            lastError = err instanceof Error ? err : new Error(String(err));
+            // Security invariant violations always abort immediately (never retried or ignored).
+            // If an earlier step already mutated device state, roll back the active snapshot first.
+            if (err instanceof IoTAgentError && err.code !== "TRANSPORT_ERROR") {
+              if (mutatedAnyStep && activeSnapshotId) {
+                await this.rollback({
+                  execution_id: fixId,
+                  snapshot_id: activeSnapshotId,
+                  reason: err.message,
+                });
+              }
+              throw err;
+            }
+          }
         }
 
-        if (step.on_fail === "ROLLBACK" && activeSnapshotId) {
-          const rb = await this.rollback({
-            execution_id: fixId,
-            snapshot_id: activeSnapshotId,
-            reason: errMsg,
-          });
+        if (!stepSucceeded) {
+          const errMsg = lastError?.message ?? `Step ${step.step} (${normalizedOp}) failed`;
+          if (step.on_fail === "CONTINUE" || step.on_fail === "LOG_WARNING") {
+            outputs[`step_${step.step}_warning`] = errMsg;
+            continue;
+          }
+
+          if (step.on_fail === "ROLLBACK" && activeSnapshotId) {
+            const rb = await this.rollback({
+              execution_id: fixId,
+              snapshot_id: activeSnapshotId,
+              reason: errMsg,
+            });
+            return {
+              fix_id: fixId,
+              package_id: request.package.package_id,
+              outcome: rb.restored ? "rollback" : "failure",
+              steps_completed: stepsCompleted,
+              steps_total: allSteps.length,
+              execution_time_seconds: Math.max(0, (this.now().getTime() - startedMs) / 1000),
+              health_score_before: 60,
+              health_score_after: rb.restored ? 60 : 40,
+              rollback_performed: rb.restored,
+              error: errMsg,
+              snapshot_id: activeSnapshotId,
+              step_outputs: outputs,
+            };
+          }
+
           return {
             fix_id: fixId,
             package_id: request.package.package_id,
-            outcome: rb.restored ? "rollback" : "failure",
+            outcome: "failure",
             steps_completed: stepsCompleted,
             steps_total: allSteps.length,
             execution_time_seconds: Math.max(0, (this.now().getTime() - startedMs) / 1000),
             health_score_before: 60,
-            health_score_after: rb.restored ? 60 : 40,
-            rollback_performed: rb.restored,
+            health_score_after: 50,
+            rollback_performed: false,
             error: errMsg,
-            snapshot_id: activeSnapshotId,
+            ...(activeSnapshotId ? { snapshot_id: activeSnapshotId } : {}),
             step_outputs: outputs,
           };
         }
-
-        return {
-          fix_id: fixId,
-          package_id: request.package.package_id,
-          outcome: "failure",
-          steps_completed: stepsCompleted,
-          steps_total: allSteps.length,
-          execution_time_seconds: Math.max(0, (this.now().getTime() - startedMs) / 1000),
-          health_score_before: 60,
-          health_score_after: 50,
-          rollback_performed: false,
-          error: errMsg,
-          ...(activeSnapshotId ? { snapshot_id: activeSnapshotId } : {}),
-          step_outputs: outputs,
-        };
       }
-    }
 
-    return {
-      fix_id: fixId,
-      package_id: request.package.package_id,
-      outcome: "success",
-      steps_completed: stepsCompleted,
-      steps_total: allSteps.length,
-      execution_time_seconds: Math.max(0, (this.now().getTime() - startedMs) / 1000),
-      health_score_before: 65,
-      health_score_after: 95,
-      rollback_performed: false,
-      ...(activeSnapshotId ? { snapshot_id: activeSnapshotId } : {}),
-      step_outputs: outputs,
-    };
+      return {
+        fix_id: fixId,
+        package_id: request.package.package_id,
+        outcome: "success",
+        steps_completed: stepsCompleted,
+        steps_total: allSteps.length,
+        execution_time_seconds: Math.max(0, (this.now().getTime() - startedMs) / 1000),
+        health_score_before: 65,
+        health_score_after: 95,
+        rollback_performed: false,
+        ...(activeSnapshotId ? { snapshot_id: activeSnapshotId } : {}),
+        step_outputs: outputs,
+      };
+    } finally {
+      this.afterExecutionRun();
+    }
   }
 
   /**
-   * Deterministically restore a previously captured device snapshot.
-   * Accepts either an `AgentRollbackRequest` (per `ExecutionAgent`) or a raw
-   * `snapshotId` string. Fails closed when `snapshot_id` is unknown.
+   * Deterministically restore a previously captured device snapshot (loaded from
+   * persistent `SnapshotStore` if available). Accepts either an
+   * `AgentRollbackRequest` or a raw `snapshotId` string. Fails closed when unknown.
    */
   async rollback(requestOrSnapshotId: AgentRollbackRequest | string): Promise<AgentRollbackResult> {
     const req: AgentRollbackRequest =
@@ -593,7 +687,7 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
       };
     }
 
-    const record = this.snapshots.get(snapshotId);
+    const record = await this.loadSnapshot(snapshotId);
     if (!record) {
       return {
         execution_id: req.execution_id,
@@ -621,7 +715,10 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
     }
   }
 
-  private assertValidConsent(request: AgentExecutionRequest): void {
+  private async assertValidConsent(
+    request: AgentExecutionRequest,
+    targetId: string,
+  ): Promise<void> {
     const confirmed = (request as { user_confirmed?: unknown }).user_confirmed;
     if (confirmed !== true) {
       throw new IoTAgentError(
@@ -643,6 +740,48 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
         `Execution failed closed: consent_token must be at least ${MIN_CONSENT_TOKEN_LENGTH} non-whitespace characters`,
       );
     }
+
+    const ctx: ConsentVerificationContext = {
+      consent_token: trimmed,
+      package_id: request.package.package_id,
+      target_id: targetId,
+      agent_id: this.descriptorConfig.agentId,
+    };
+
+    if (this.verifyConsentToken) {
+      let ok = false;
+      try {
+        ok = Boolean(await this.verifyConsentToken(ctx));
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        throw new IoTAgentError(
+          "CONSENT_REQUIRED",
+          "Execution failed closed: consent_token rejected by configured verifier",
+        );
+      }
+      return;
+    }
+
+    if (!this.consentVerifier) {
+      throw new IoTAgentError(
+        "CONSENT_REQUIRED",
+        "Execution failed closed: agent requires consentSecret (>= 32 bytes) or verifyConsentToken to validate cryptographic consent tokens",
+      );
+    }
+
+    if (
+      !this.consentVerifier.verifyAndConsume(trimmed, {
+        package_id: request.package.package_id,
+        target_id: targetId,
+      })
+    ) {
+      throw new IoTAgentError(
+        "CONSENT_REQUIRED",
+        "Execution failed closed: invalid, forged, replayed, expired, or mismatched HMAC-SHA384 consent_token",
+      );
+    }
   }
 
   private collectAllSteps(pkg: JfxPackage): JfxStep[] {
@@ -651,6 +790,16 @@ export abstract class BaseIoTExecutionAgent<TSnapshotState> implements Execution
       ...(pkg.execution.steps ?? []),
       ...(pkg.execution.post_flight ?? []),
     ];
+  }
+
+  /** Optional lifecycle hook invoked once before a live execution run begins. */
+  protected async beforeExecutionRun(): Promise<void> {
+    // Subclasses (e.g. NetworkSshSnmpAgent) may pin resolved LAN IPs here.
+  }
+
+  /** Optional lifecycle hook invoked once after a live execution run ends. */
+  protected afterExecutionRun(): void {
+    // Subclasses may clear per-run pinned state here.
   }
 
   /** Subclasses implement device-specific diagnosis. */

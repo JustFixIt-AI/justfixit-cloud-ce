@@ -100,12 +100,67 @@ BASE_URL = "https://api.test.justfixit.ai"
 class TestConstructor:
     def test_raises_auth_error_if_api_key_missing(self):
         with pytest.raises(AuthError):
-            JustFixItClient(api_key="")
+            JustFixItClient(api_key="", base_url=BASE_URL)
 
-    def test_creates_client_with_defaults(self):
-        client = JustFixItClient(api_key="jfx_test_key")
+    def test_fails_closed_when_base_url_and_env_unset(self, monkeypatch):
+        monkeypatch.delenv("JUSTFIXIT_API_URL", raising=False)
+        with pytest.raises(ValidationError):
+            JustFixItClient(api_key="jfx_test_key")
+
+    def test_uses_explicit_base_url_verbatim(self, monkeypatch):
+        monkeypatch.delenv("JUSTFIXIT_API_URL", raising=False)
+        client = JustFixItClient(
+            api_key="jfx_test_key",
+            base_url="http://127.0.0.1:8080///",
+        )
         assert client._api_key == "jfx_test_key"
+        assert client._base_url == "http://127.0.0.1:8080"
+
+    def test_uses_env_var_when_base_url_omitted(self, monkeypatch):
+        monkeypatch.setenv("JUSTFIXIT_API_URL", "https://ce.internal.example/api/")
+        client = JustFixItClient(api_key="jfx_test_key")
+        assert client._base_url == "https://ce.internal.example/api"
+
+    def test_allows_hosted_default_only_when_explicitly_opted_in(self, monkeypatch):
+        monkeypatch.delenv("JUSTFIXIT_API_URL", raising=False)
+        client = JustFixItClient(
+            api_key="jfx_test_key",
+            allow_hosted_default=True,
+        )
         assert client._base_url == "https://api.justfixit.ai"
+
+    def test_rejects_invalid_base_url_scheme(self, monkeypatch):
+        monkeypatch.delenv("JUSTFIXIT_API_URL", raising=False)
+        with pytest.raises(ValidationError):
+            JustFixItClient(api_key="jfx_test_key", base_url="file:///etc/passwd")
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "https://user:pass@api.example.com",
+            "https://user@api.example.com",
+            "https://api.example.com/v1?foo=bar",
+            "https://api.example.com/v1?",
+            "https://api.example.com/v1#frag",
+            "https://api.example.com/v1#",
+            "http://:8080",
+            "http://169.254.169.254",
+            "http://169.254.10.20:8080",
+            "http://metadata.google.internal",
+            "http://metadata.goog",
+            "http://metadata",
+            "http://[fe80::1]:8080",
+            "http://[febf::1]:8080",
+            "http://[::ffff:169.254.169.254]",
+            "http://[::ffff:a9fe:a9fe]",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+        ],
+    )
+    def test_rejects_unsafe_base_urls(self, monkeypatch, bad_url):
+        monkeypatch.delenv("JUSTFIXIT_API_URL", raising=False)
+        with pytest.raises(ValidationError):
+            JustFixItClient(api_key="jfx_test_key", base_url=bad_url)
 
 
 # ─── Diagnose ───────────────────────────────────────────────────

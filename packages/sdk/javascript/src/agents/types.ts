@@ -18,6 +18,9 @@ import type {
   JfxPackage,
   SystemState,
 } from "../types.js";
+import type { ConsentVerificationContext } from "./consent.js";
+import type { LanHostResolver } from "./lan-dns.js";
+import type { SnapshotStore } from "./snapshot-store.js";
 
 /** Supported hardware/device classes for pluggable execution agents. */
 export const DEVICE_CLASSES = [
@@ -446,6 +449,38 @@ export interface BaseIoTAgentOptions {
   attestationKeyId?: string;
   /** Maximum snapshots retained in memory (default: 100, bounds: 1..1000). */
   maxSnapshots?: number;
+  /**
+   * Persistent snapshot store (`FileSnapshotStore` or custom `SnapshotStore`).
+   * Mutating executions fail closed unless either `snapshotStore` is provided
+   * OR `allowEphemeralSnapshots: true` is explicitly opted in for dev/tests (`BUG-054`).
+   */
+  snapshotStore?: SnapshotStore<unknown>;
+  /**
+   * Explicit opt-in for non-persistent in-memory snapshots (default: `false`,
+   * fail-closed). Intended strictly for ephemeral unit tests and local dev.
+   */
+  allowEphemeralSnapshots?: boolean;
+  /**
+   * Shared HMAC secret (`>= 32` bytes) for verifying cryptographic single-use
+   * `HMAC-SHA384` consent tokens bound to `(package_id, target_id)` (`BUG-054`).
+   * Required for live (`dry_run !== true`) execution unless `verifyConsentToken`
+   * is supplied.
+   */
+  consentSecret?: string | Uint8Array;
+  /**
+   * Optional custom cryptographic consent token verifier callback. When omitted,
+   * the agent requires `consentSecret` and enforces built-in `HMAC-SHA384`
+   * single-use verification fail-closed.
+   */
+  verifyConsentToken?: (
+    context: ConsentVerificationContext,
+  ) => Promise<boolean> | boolean;
+  /**
+   * Pluggable DNS/mDNS hostname resolver for `.local` LAN targets (`BUG-054`).
+   * Defaults to Node's `dns.lookup(..., { all: true })` with strict RFC1918/ULA
+   * validation and single-lookup IP pinning.
+   */
+  resolveHost?: LanHostResolver;
   /**
    * When `true`, callers MUST pre-capture and supply `request.snapshot_id` for
    * any mutating package (fail closed if omitted). Defaults to `false` (agent

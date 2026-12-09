@@ -2,9 +2,20 @@
   "name": "@justfixit/jfx-lang",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
+  "private": false,
   "type": "module",
   "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "jfx": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "grammar",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
   "scripts": {
     "build": "tsc",
     "build:rust": "cd ../local-agent && cargo build --release -p justfixit-jfx --bin jfx-validate",

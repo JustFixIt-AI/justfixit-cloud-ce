@@ -1,14 +1,21 @@
 /**
- * JustFixIt Cloud Community Edition (CE) — Self-Hostable Management Server.
+ * JustFixIt Cloud Community Edition (CE) — Self-Hostable Management Server (`BUG-052`).
  *
  * Implements the core `/api/v1/*` contract for self-hosters using:
- *   - Local static Ed25519-signed `.jfx` catalog (`catalog.json` + `packages/<id>/<ver>.jfx`)
+ *   - Local static signed `.jfx` catalog (`catalog.json`, `catalog.json.sig`,
+ *     optional Hybrid PQC `catalog.json.sig.v2.json`, and `packages/<id>/<ver>.jfx`)
  *   - Optional BYO Ollama (`OLLAMA_BASE_URL`, SSRF-hardened with timeout + size cap)
- *   - Single-use HMAC-SHA256 confirmation tokens (bounded map with expiry eviction)
+ *   - Stateless `HMAC-SHA384` (`>= 384-bit`) single-use confirmation tokens bound
+ *     to `(packageId, version, agentId, authenticatedActor, nonce, exp)` backed by
+ *     server-issued approval records and bounded replay tracking
+ *   - Package risk scoring derived from `metadata.risk_level`, `requires_reboot`,
+ *     `tier`, and constrained JFX operation risk (`@justfixit/jfx-lang`)
  *   - Bounded anonymized outcome ring buffer and read-only single-tenant console (`/`)
  *
  * Security invariants:
- *   - Fails closed on `/api/v1/*` unless `apiKey` is configured (constant-time
+ *   - Fails closed at startup unless `confirmationSecret` (`CLOUD_CE_CONFIRMATION_SECRET`)
+ *     is explicitly configured with `>= 32` UTF-8 bytes (no silent `randomBytes` fallback).
+ *   - Fails closed on `/api/v1/*` unless `apiKey`/`apiKeys` is configured (constant-time
  *     `timingSafeEqual`) OR `allowAnonymous: true` is explicitly set.
  *   - Enforces `lstatSync` + `realpathSync` containment on all static catalog reads
  *     (blocks symlink escapes and files > 32 MiB).
@@ -18,7 +25,6 @@
 import {
   createHash,
   createHmac,
-  randomBytes,
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
@@ -30,38 +36,63 @@ import {
   type ServerResponse,
 } from "node:http";
 import { join, resolve } from "node:path";
+import { getOperation } from "@justfixit/jfx-lang";
 import {
   isContainedPath,
   isSafeCatalogSegment,
   type StaticCatalog,
 } from "./catalog-tools.js";
 
+/** Minimum UTF-8 byte length required for `CLOUD_CE_CONFIRMATION_SECRET`. */
+export const CONFIRMATION_SECRET_MIN_BYTES = 32;
+
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CATALOG_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_OLLAMA_RESPONSE_BYTES = 256 * 1024;
 const OLLAMA_TIMEOUT_MS = 30_000;
-const CONFIRMATION_TTL_MS = 5 * 60 * 1000;
-const MAX_CONFIRMATION_TOKENS = 5000;
+const DEFAULT_CONFIRMATION_TTL_MS = 5 * 60 * 1000;
+const MAX_CONFIRMATION_RECORDS = 5000;
 const MAX_OUTCOMES = 1000;
 const MAX_ID_LEN = 256;
 const MAX_SYMPTOMS = 20;
 const MAX_SYMPTOM_LEN = 500;
+const CONFIRMATION_TOKEN_VERSION = "v2";
+const CONFIRMATION_HMAC_ALG = "sha384";
+const CONFIRMATION_MAC_BYTES = 48; // 384 bits
+const CONFIRMATION_KDF_DOMAIN = "justfixit:cloud-ce:confirmation-token:v2";
+const MAX_CLOCK_SKEW_MS = 5_000;
+
+export type PackageRiskLevel = "low" | "medium" | "high" | "critical";
 
 export interface CloudCeOptions {
   /** Directory containing `catalog.json` and `packages/<id>/<version>.jfx`. */
   catalogDir?: string;
   /** Shared API key required as `Authorization: Bearer <key>` on `/api/v1/*`. */
   apiKey?: string;
+  /**
+   * Optional map of `actorId -> apiKey` for multi-actor deployments so
+   * confirmation tokens are strictly bound to each authenticated actor identity.
+   */
+  apiKeys?: Record<string, string>;
   /** Explicit opt-in for unauthenticated local/dev mode (default: false, fail-closed). */
   allowAnonymous?: boolean;
-  /** Secret for signing single-use confirmation tokens (auto-generated random 32B if omitted). */
+  /**
+   * Mandatory secret (`>= 32` UTF-8 bytes) for signing `HMAC-SHA384` single-use
+   * confirmation tokens. Startup fails closed if omitted or shorter than 32 bytes.
+   */
   confirmationSecret?: string;
+  /** Optional confirmation token lifetime in milliseconds (default: 300000 = 5m, bounds: 1000..900000). */
+  confirmationTtlMs?: number;
   /** Optional BYO Ollama base URL (e.g. `http://127.0.0.1:11434`). */
   ollamaBaseUrl?: string;
   /** Optional BYO Ollama model name (default: `qwen3-coder:30b`). */
   ollamaModel?: string;
   /** Optional custom fetch implementation (for deterministic tests). */
   fetchImpl?: typeof fetch;
+  /** Optional clock source returning epoch ms (for deterministic expiry tests). */
+  now?: () => number;
+  /** Optional server-side actor identity resolver (never read untrusted client headers without verification). */
+  resolveActor?: (req: IncomingMessage, defaultActor: string) => string;
 }
 
 interface StoredOutcome {
@@ -83,7 +114,30 @@ interface LoadedPackageRecord {
   category: string;
   platform: string[];
   tags: string[];
+  risk_level: PackageRiskLevel;
+  risk_score: number;
   raw: Record<string, unknown>;
+}
+
+interface ConfirmationTokenPayload {
+  v: 2;
+  p: string;
+  ver: string;
+  a: string;
+  u: string;
+  n: string;
+  iat: number;
+  exp: number;
+}
+
+interface ServerApprovalRecord {
+  nonce: string;
+  packageId: string;
+  version: string;
+  agentId: string;
+  actor: string;
+  issuedAt: number;
+  expiresAt: number;
 }
 
 const BLOCKED_METADATA_HOSTS = new Set([
@@ -93,6 +147,110 @@ const BLOCKED_METADATA_HOSTS = new Set([
   "metadata",
   "0.0.0.0",
 ]);
+
+const RISK_LEVEL_BASE_SCORE: Readonly<Record<PackageRiskLevel, number>> = {
+  low: 0.15,
+  medium: 0.45,
+  high: 0.75,
+  critical: 0.95,
+};
+
+const OP_RISK_FLOOR: Readonly<Record<PackageRiskLevel, number>> = {
+  low: 0.15,
+  medium: 0.4,
+  high: 0.7,
+  critical: 0.9,
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Extract normalized risk level from a JFX package's `metadata.risk_level`,
+ * defaulting cautiously to `"medium"` if missing, non-object, or unrecognized.
+ */
+export function extractPackageRiskLevel(
+  rawPkg: unknown,
+): PackageRiskLevel {
+  if (!isPlainObject(rawPkg)) {
+    return "medium";
+  }
+  const meta = isPlainObject(rawPkg["metadata"]) ? rawPkg["metadata"] : {};
+  const level = String(meta["risk_level"] ?? "").trim().toLowerCase();
+  if (
+    level === "low" ||
+    level === "medium" ||
+    level === "high" ||
+    level === "critical"
+  ) {
+    return level;
+  }
+  return "medium";
+}
+
+/**
+ * Compute a deterministic risk score in `[0.05, 1.0]` derived from the package's
+ * `metadata.risk_level`, `metadata.requires_reboot`, package `tier`, and the
+ * constrained operations declared across `pre_flight`, `steps`, and `post_flight`.
+ */
+export function computePackageRiskScore(
+  rawPkg: unknown,
+  tier: "vendor" | "community" | "experimental" = "community",
+): number {
+  const pkgObj = isPlainObject(rawPkg) ? rawPkg : {};
+  const meta = isPlainObject(pkgObj["metadata"]) ? pkgObj["metadata"] : {};
+  const declaredLevel = extractPackageRiskLevel(pkgObj);
+  let score = RISK_LEVEL_BASE_SCORE[declaredLevel];
+
+  const execution = isPlainObject(pkgObj["execution"]) ? pkgObj["execution"] : {};
+  const stepBuckets = [
+    execution["pre_flight"],
+    execution["steps"],
+    execution["post_flight"],
+  ];
+
+  let stepCount = 0;
+  let unknownOpCount = 0;
+  for (const bucket of stepBuckets) {
+    if (!Array.isArray(bucket)) continue;
+    for (const rawStep of bucket) {
+      if (typeof rawStep !== "object" || rawStep === null) continue;
+      const op = String((rawStep as Record<string, unknown>)["op"] ?? "")
+        .trim()
+        .toUpperCase();
+      if (!op) continue;
+      stepCount += 1;
+      const opDef = getOperation(op);
+      if (opDef) {
+        const floor = OP_RISK_FLOOR[opDef.riskLevel as PackageRiskLevel];
+        if (typeof floor === "number" && floor > score) {
+          score = floor;
+        }
+      } else {
+        unknownOpCount += 1;
+      }
+    }
+  }
+
+  if (unknownOpCount > 0) {
+    score += Math.min(0.25, unknownOpCount * 0.15);
+  }
+  if (stepCount > 5) {
+    score += Math.min(0.1, (stepCount - 5) * 0.02);
+  }
+  if (meta["requires_reboot"] === true) {
+    score += 0.1;
+  }
+  if (tier === "experimental") {
+    score += 0.1;
+  } else if (tier === "vendor") {
+    score -= 0.05;
+  }
+
+  const clamped = Math.min(1.0, Math.max(0.05, score));
+  return Math.round(clamped * 100) / 100;
+}
 
 /** Validate optional BYO Ollama URL, rejecting metadata/link-local SSRF targets and credentials. */
 export function validateOllamaUrl(raw: string): string {
@@ -108,7 +266,7 @@ export function validateOllamaUrl(raw: string): string {
   if (
     BLOCKED_METADATA_HOSTS.has(bareHost) ||
     bareHost.startsWith("169.254.") ||
-    bareHost.startsWith("fe80:") ||
+    /^fe[89ab][0-9a-f]:/i.test(bareHost) ||
     bareHost.startsWith("::ffff:a9fe:") ||
     bareHost.startsWith("::ffff:169.254.")
   ) {
@@ -127,9 +285,15 @@ function escapeHtml(raw: string): string {
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
-  const ha = createHash("sha256").update(a, "utf8").digest();
-  const hb = createHash("sha256").update(b, "utf8").digest();
+  const ha = createHash("sha384").update(a, "utf8").digest();
+  const hb = createHash("sha384").update(b, "utf8").digest();
   return timingSafeEqual(ha, hb);
+}
+
+function deriveConfirmationKey(secret: string): Buffer {
+  return createHmac(CONFIRMATION_HMAC_ALG, secret)
+    .update(CONFIRMATION_KDF_DOMAIN)
+    .digest();
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -198,134 +362,362 @@ function loadCatalogRecords(catalogRootReal?: string): {
   );
   if (!catalogBytes) return { catalog: null, records: [] };
 
-  const catalog = JSON.parse(catalogBytes.toString("utf8")) as StaticCatalog;
+  let parsedCatalog: unknown;
+  try {
+    parsedCatalog = JSON.parse(catalogBytes.toString("utf8"));
+  } catch {
+    return { catalog: null, records: [] };
+  }
+  if (!isPlainObject(parsedCatalog) || !isPlainObject(parsedCatalog["packages"])) {
+    return { catalog: null, records: [] };
+  }
+
+  const catalog = parsedCatalog as unknown as StaticCatalog;
   const records: LoadedPackageRecord[] = [];
-  for (const [pkgId, entry] of Object.entries(catalog.packages ?? {})) {
-    if (!isSafeCatalogSegment(pkgId) || !isSafeCatalogSegment(entry.latest)) {
+  for (const [pkgId, rawEntry] of Object.entries(parsedCatalog["packages"])) {
+    if (!isPlainObject(rawEntry)) continue;
+    const latest = typeof rawEntry["latest"] === "string" ? rawEntry["latest"] : "";
+    if (!isSafeCatalogSegment(pkgId) || !isSafeCatalogSegment(latest)) {
       continue;
     }
+    const versionsMap = isPlainObject(rawEntry["versions"])
+      ? rawEntry["versions"]
+      : {};
+    const latestVersionEntry = isPlainObject(versionsMap[latest])
+      ? versionsMap[latest]
+      : {};
+    const platforms = Array.isArray(latestVersionEntry["platforms"])
+      ? latestVersionEntry["platforms"].map(String).filter(Boolean)
+      : [];
+    const entryName = typeof rawEntry["name"] === "string" ? rawEntry["name"] : pkgId;
+    const entryDesc =
+      typeof rawEntry["description"] === "string" ? rawEntry["description"] : "";
+    const entryCategory =
+      typeof rawEntry["category"] === "string" ? rawEntry["category"] : "other";
+    const entryTags = Array.isArray(rawEntry["tags"])
+      ? rawEntry["tags"].map(String).filter(Boolean)
+      : [];
+    const entryTier = rawEntry["tier"];
+
     const pkgBytes = readContainedRegularFile(
       catalogRootReal,
-      join(catalogRootReal, "packages", pkgId, `${entry.latest}.jfx`),
+      join(catalogRootReal, "packages", pkgId, `${latest}.jfx`),
       MAX_BODY_BYTES,
     );
     let raw: Record<string, unknown> = {
       jfx_version: "1.0",
       package_id: pkgId,
-      version: entry.latest,
+      version: latest,
       metadata: {
-        name: entry.name,
-        description: entry.description,
-        platform: entry.versions[entry.latest]?.platforms ?? [],
-        category: entry.category,
-        tags: entry.tags ?? [],
+        name: entryName,
+        description: entryDesc,
+        platform: platforms,
+        category: entryCategory,
+        tags: entryTags,
       },
     };
     if (pkgBytes) {
       try {
-        raw = JSON.parse(pkgBytes.toString("utf8")) as Record<string, unknown>;
+        const parsedPkg: unknown = JSON.parse(pkgBytes.toString("utf8"));
+        if (isPlainObject(parsedPkg)) {
+          raw = parsedPkg;
+        }
       } catch {
         // Keep metadata stub if file cannot be parsed
       }
     }
     const tierName =
-      entry.tier === 1 ? "vendor" : entry.tier === 3 ? "experimental" : "community";
+      entryTier === 1 ? "vendor" : entryTier === 3 ? "experimental" : "community";
+    const riskLevel = extractPackageRiskLevel(raw);
+    const riskScore = computePackageRiskScore(raw, tierName);
     records.push({
       package_id: pkgId,
-      version: entry.latest,
+      version: latest,
       tier: tierName,
-      name: entry.name ?? pkgId,
-      description: entry.description ?? "",
-      category: entry.category ?? "other",
-      platform: entry.versions[entry.latest]?.platforms ?? [],
-      tags: entry.tags ?? [],
+      name: entryName,
+      description: entryDesc,
+      category: entryCategory,
+      platform: platforms,
+      tags: entryTags,
+      risk_level: riskLevel,
+      risk_score: riskScore,
       raw,
     });
   }
   return { catalog, records };
 }
 
-/** Create a self-hostable JustFixIt Cloud Community Edition HTTP server. */
+/**
+ * Create a self-hostable JustFixIt Cloud Community Edition HTTP server.
+ *
+ * Fails closed at construction if `options.confirmationSecret` is omitted or
+ * shorter than {@link CONFIRMATION_SECRET_MIN_BYTES} (32 UTF-8 bytes).
+ */
 export function createCloudCeServer(options: CloudCeOptions = {}): Server {
+  const rawConfirmSecret =
+    typeof options.confirmationSecret === "string"
+      ? options.confirmationSecret.trim()
+      : "";
+  if (
+    !rawConfirmSecret ||
+    Buffer.byteLength(rawConfirmSecret, "utf8") < CONFIRMATION_SECRET_MIN_BYTES
+  ) {
+    throw new Error(
+      `CLOUD_CE_CONFIRMATION_SECRET (options.confirmationSecret) is required and must be at least ${CONFIRMATION_SECRET_MIN_BYTES} bytes (fail-closed; refusing ephemeral secret generation)`,
+    );
+  }
+  const confirmKey = deriveConfirmationKey(rawConfirmSecret);
+
+  const confirmationTtlMs =
+    options.confirmationTtlMs ?? DEFAULT_CONFIRMATION_TTL_MS;
+  if (
+    !Number.isSafeInteger(confirmationTtlMs) ||
+    confirmationTtlMs < 1_000 ||
+    confirmationTtlMs > 15 * 60 * 1000
+  ) {
+    throw new Error(
+      "confirmationTtlMs must be an integer between 1000 and 900000 milliseconds",
+    );
+  }
+
   const catalogRootReal =
     options.catalogDir && existsSync(resolve(options.catalogDir))
       ? realpathSync(resolve(options.catalogDir))
       : undefined;
   const apiKey = options.apiKey?.trim() || "";
+  const actorKeyPairs: Array<{ actor: string; key: string }> = [];
+  if (apiKey) {
+    actorKeyPairs.push({ actor: "api-key:primary", key: apiKey });
+  }
+  if (options.apiKeys) {
+    for (const [actorId, keyVal] of Object.entries(options.apiKeys)) {
+      const cleanActor = actorId.trim();
+      const cleanKey = typeof keyVal === "string" ? keyVal.trim() : "";
+      if (!cleanActor || !cleanKey) {
+        throw new Error(
+          "apiKeys entries must have non-empty actor IDs and non-empty API keys",
+        );
+      }
+      actorKeyPairs.push({ actor: `actor:${cleanActor}`, key: cleanKey });
+    }
+  }
   const allowAnonymous = options.allowAnonymous === true;
-  const confirmSecret =
-    options.confirmationSecret && options.confirmationSecret.length >= 32
-      ? options.confirmationSecret
-      : randomBytes(32).toString("hex");
   const ollamaBaseUrl = options.ollamaBaseUrl?.trim()
     ? validateOllamaUrl(options.ollamaBaseUrl.trim())
     : "";
   const ollamaModel = options.ollamaModel?.trim() || "qwen3-coder:30b";
   const fetchFn = options.fetchImpl ?? fetch;
+  const nowFn = options.now ?? (() => Date.now());
+  const resolveActor = options.resolveActor;
 
   const { records } = loadCatalogRecords(catalogRootReal);
   const recordById = new Map(records.map((r) => [r.package_id, r]));
 
-  const confirmationTokens = new Map<
-    string,
-    { packageId: string; agentId: string; expiresAt: number }
-  >();
+  const issuedApprovals = new Map<string, ServerApprovalRecord>();
+  const consumedNonces = new Map<string, number>();
   const outcomes: StoredOutcome[] = [];
 
-  function pruneConfirmationTokens(now: number): void {
-    for (const [k, v] of confirmationTokens) {
-      if (now > v.expiresAt) confirmationTokens.delete(k);
+  function pruneConfirmationState(now: number): void {
+    for (const [nonce, rec] of issuedApprovals) {
+      if (now > rec.expiresAt) issuedApprovals.delete(nonce);
     }
-    while (confirmationTokens.size >= MAX_CONFIRMATION_TOKENS) {
-      const oldestKey = confirmationTokens.keys().next().value;
+    while (issuedApprovals.size >= MAX_CONFIRMATION_RECORDS) {
+      const oldestKey = issuedApprovals.keys().next().value;
       if (oldestKey === undefined) break;
-      confirmationTokens.delete(oldestKey);
+      issuedApprovals.delete(oldestKey);
+    }
+    for (const [nonce, expiresAt] of consumedNonces) {
+      if (now > expiresAt) consumedNonces.delete(nonce);
+    }
+    while (consumedNonces.size >= MAX_CONFIRMATION_RECORDS) {
+      const oldestKey = consumedNonces.keys().next().value;
+      if (oldestKey === undefined) break;
+      consumedNonces.delete(oldestKey);
     }
   }
 
-  function issueToken(packageId: string, agentId: string): string {
-    const now = Date.now();
-    pruneConfirmationTokens(now);
-    const nonce = randomUUID();
-    const token = createHmac("sha256", confirmSecret)
-      .update(`${packageId}:${agentId}:${nonce}`)
-      .digest("hex");
-    confirmationTokens.set(token, {
-      packageId,
-      agentId,
-      expiresAt: now + CONFIRMATION_TTL_MS,
-    });
-    return token;
-  }
-
-  function consumeToken(
-    token: string,
+  function issueConfirmationToken(
     packageId: string,
+    version: string,
     agentId: string,
-  ): boolean {
-    const entry = confirmationTokens.get(token);
-    if (!entry) return false;
-    confirmationTokens.delete(token);
-    if (Date.now() > entry.expiresAt) return false;
-    return entry.packageId === packageId && entry.agentId === agentId;
+    actor: string,
+  ): string {
+    const now = nowFn();
+    pruneConfirmationState(now);
+    const nonce = randomUUID();
+    const expiresAt = now + confirmationTtlMs;
+    const payload: ConfirmationTokenPayload = {
+      v: 2,
+      p: packageId,
+      ver: version,
+      a: agentId,
+      u: actor,
+      n: nonce,
+      iat: now,
+      exp: expiresAt,
+    };
+    const encodedPayload = Buffer.from(
+      JSON.stringify(payload),
+      "utf8",
+    ).toString("base64url");
+    const mac = createHmac(CONFIRMATION_HMAC_ALG, confirmKey)
+      .update(encodedPayload)
+      .digest("base64url");
+
+    issuedApprovals.set(nonce, {
+      nonce,
+      packageId,
+      version,
+      agentId,
+      actor,
+      issuedAt: now,
+      expiresAt,
+    });
+    return `${CONFIRMATION_TOKEN_VERSION}.${encodedPayload}.${mac}`;
   }
 
-  function authenticate(req: IncomingMessage, res: ServerResponse): boolean {
-    if (!apiKey) {
-      if (allowAnonymous) return true;
+  function verifyAndConsumeConfirmationToken(
+    token: string,
+    expected: {
+      packageId: string;
+      version: string;
+      agentId: string;
+      actor: string;
+    },
+  ): boolean {
+    if (typeof token !== "string") return false;
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const [verTag, encodedPayload, providedMacB64] = parts;
+    if (
+      verTag !== CONFIRMATION_TOKEN_VERSION ||
+      !encodedPayload ||
+      !providedMacB64 ||
+      !/^[A-Za-z0-9_-]+$/.test(encodedPayload) ||
+      !/^[A-Za-z0-9_-]+$/.test(providedMacB64)
+    ) {
+      return false;
+    }
+
+    // 1. Stateless HMAC-SHA384 verification using constant-time timingSafeEqual.
+    // Exact canonical base64url length for 48-byte HMAC-SHA384 is 64 chars.
+    if (providedMacB64.length !== 64) {
+      return false;
+    }
+    const providedMac = Buffer.from(providedMacB64, "base64url");
+    if (
+      providedMac.length !== CONFIRMATION_MAC_BYTES ||
+      providedMac.toString("base64url") !== providedMacB64
+    ) {
+      return false;
+    }
+    const expectedMac = createHmac(CONFIRMATION_HMAC_ALG, confirmKey)
+      .update(encodedPayload)
+      .digest();
+    if (
+      expectedMac.length !== providedMac.length ||
+      !timingSafeEqual(expectedMac, providedMac)
+    ) {
+      return false;
+    }
+
+    // 2. Decode and validate payload claims (package, version, agent, actor, timestamps).
+    let payload: ConfirmationTokenPayload;
+    try {
+      const parsed = JSON.parse(
+        Buffer.from(encodedPayload, "base64url").toString("utf8"),
+      ) as Partial<ConfirmationTokenPayload>;
+      if (
+        parsed.v !== 2 ||
+        typeof parsed.p !== "string" ||
+        typeof parsed.ver !== "string" ||
+        typeof parsed.a !== "string" ||
+        typeof parsed.u !== "string" ||
+        typeof parsed.n !== "string" ||
+        !parsed.n ||
+        typeof parsed.iat !== "number" ||
+        !Number.isFinite(parsed.iat) ||
+        typeof parsed.exp !== "number" ||
+        !Number.isFinite(parsed.exp)
+      ) {
+        return false;
+      }
+      payload = parsed as ConfirmationTokenPayload;
+    } catch {
+      return false;
+    }
+
+    const now = nowFn();
+    pruneConfirmationState(now);
+    if (now > payload.exp || payload.iat > now + MAX_CLOCK_SKEW_MS) {
+      return false;
+    }
+    if (
+      payload.p !== expected.packageId ||
+      payload.ver !== expected.version ||
+      payload.a !== expected.agentId ||
+      payload.u !== expected.actor
+    ) {
+      return false;
+    }
+
+    // 3. Enforce single-use nonce consumption AND server-issued approval record match.
+    if (consumedNonces.has(payload.n)) {
+      return false;
+    }
+    const approval = issuedApprovals.get(payload.n);
+    if (!approval) {
+      return false;
+    }
+    if (
+      now > approval.expiresAt ||
+      approval.packageId !== expected.packageId ||
+      approval.version !== expected.version ||
+      approval.agentId !== expected.agentId ||
+      approval.actor !== expected.actor
+    ) {
+      return false;
+    }
+
+    issuedApprovals.delete(payload.n);
+    consumedNonces.set(payload.n, approval.expiresAt);
+    return true;
+  }
+
+  function authenticate(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): { ok: true; actor: string } | { ok: false } {
+    if (actorKeyPairs.length === 0) {
+      if (allowAnonymous) {
+        const actor = resolveActor ? resolveActor(req, "anonymous") : "anonymous";
+        return { ok: true, actor };
+      }
       sendJson(res, 503, {
         error: "CLOUD_CE_API_KEY is not configured (fail-closed)",
         code: "AUTH_NOT_CONFIGURED",
       });
-      return false;
+      return { ok: false };
     }
     const header = req.headers.authorization ?? "";
     const match = /^Bearer\s+(.+)$/i.exec(header);
-    if (!match || !constantTimeEquals(match[1].trim(), apiKey)) {
+    if (!match) {
       sendJson(res, 401, { error: "Unauthorized", code: "UNAUTHORIZED" });
-      return false;
+      return { ok: false };
     }
-    return true;
+    const presented = match[1].trim();
+    let matchedActor: string | null = null;
+    for (const pair of actorKeyPairs) {
+      if (constantTimeEquals(presented, pair.key)) {
+        matchedActor = pair.actor;
+      }
+    }
+    if (!matchedActor) {
+      sendJson(res, 401, { error: "Unauthorized", code: "UNAUTHORIZED" });
+      return { ok: false };
+    }
+    const actor = resolveActor ? resolveActor(req, matchedActor) : matchedActor;
+    return { ok: true, actor };
   }
 
   function serveStaticCatalogFile(
@@ -345,7 +737,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
       return;
     }
-    const etag = `"${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}"`;
+    const etag = `"${createHash("sha384").update(bytes).digest("hex").slice(0, 24)}"`;
     if (req.headers["if-none-match"] === etag) {
       res.writeHead(304, {
         ETag: etag,
@@ -418,7 +810,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         execution_count: 0,
         platform: r.platform,
         category: r.category,
-        risk_level: "low",
+        risk_level: r.risk_level,
       }));
 
     return {
@@ -499,6 +891,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       <li><code>GET /health</code></li>
       <li><code>GET /catalog.json</code></li>
       <li><code>GET /catalog.json.sig</code></li>
+      <li><code>GET /catalog.json.sig.v2.json</code></li>
       <li><code>GET /packages/:id/:version.jfx</code></li>
       <li><code>POST /api/v1/diagnose</code></li>
       <li><code>GET /api/v1/search?q=...</code></li>
@@ -533,7 +926,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         return;
       }
 
-      // Detached Ed25519 signature for catalog.json (ADR-018, BUG-045)
+      // Detached domain-separated Ed25519 signature for catalog.json
       if (method === "GET" && pathname === "/catalog.json.sig" && catalogRootReal) {
         serveStaticCatalogFile(
           req,
@@ -542,6 +935,23 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           join(catalogRootReal, "catalog.json.sig"),
           "public, max-age=60, must-revalidate",
           "text/plain; charset=utf-8",
+        );
+        return;
+      }
+
+      // Optional detached Hybrid PQC v2 signature envelope for catalog.json
+      if (
+        method === "GET" &&
+        pathname === "/catalog.json.sig.v2.json" &&
+        catalogRootReal
+      ) {
+        serveStaticCatalogFile(
+          req,
+          res,
+          catalogRootReal,
+          join(catalogRootReal, "catalog.json.sig.v2.json"),
+          "public, max-age=60, must-revalidate",
+          "application/json; charset=utf-8",
         );
         return;
       }
@@ -578,8 +988,11 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       }
 
       // All /api/v1/* routes require authentication (fail-closed)
+      let authenticatedActor = "";
       if (pathname.startsWith("/api/v1/")) {
-        if (!authenticate(req, res)) return;
+        const auth = authenticate(req, res);
+        if (!auth.ok) return;
+        authenticatedActor = auth.actor;
       }
 
       if (method === "GET" && pathname === "/api/v1/search") {
@@ -636,11 +1049,16 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           return;
         }
         const recommended = candidates[0];
-        const confirmationToken = issueToken(recommended.package_id, agentId);
+        const confirmationToken = issueConfirmationToken(
+          recommended.package_id,
+          recommended.version,
+          agentId,
+          authenticatedActor,
+        );
         sendJson(res, 200, {
           recommended: recommended.raw,
           alternatives: candidates.slice(1).map((c) => c.raw),
-          risk_score: 0.2,
+          risk_score: recommended.risk_score,
           confirmation_token: confirmationToken,
         });
         return;
@@ -753,9 +1171,17 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           });
           return;
         }
-        if (!token || !consumeToken(token, packageId, agentId)) {
+        if (
+          !token ||
+          !verifyAndConsumeConfirmationToken(token, {
+            packageId,
+            version,
+            agentId,
+            actor: authenticatedActor,
+          })
+        ) {
           sendJson(res, 403, {
-            error: "Invalid or expired confirmation token",
+            error: "Invalid, expired, replayed, or actor-mismatched confirmation token",
             code: "FIX_INVALID_CONFIRMATION",
           });
           return;
@@ -771,7 +1197,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         sendJson(res, 200, {
           execution_id: `exec_${randomUUID().slice(0, 8)}`,
           approved: true,
-          risk_score: 0.2,
+          risk_score: rec.risk_score,
         });
         return;
       }
@@ -814,7 +1240,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           outcome: outcome as StoredOutcome["outcome"],
           health_delta: healthDelta,
           execution_time_seconds: execTime,
-          recorded_at: new Date().toISOString(),
+          recorded_at: new Date(nowFn()).toISOString(),
         });
         sendJson(res, 200, { acknowledged: true });
         return;
@@ -844,3 +1270,6 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     }
   });
 }
+
+/** Alias for {@link createCloudCeServer}. */
+export const createCloudCeApp = createCloudCeServer;

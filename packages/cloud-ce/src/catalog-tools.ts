@@ -1,6 +1,26 @@
 /**
- * Self-hosted Ed25519 key generation, raw-byte artifact signing/verification,
- * and static `.jfx` catalog builder for JustFixIt Cloud Community Edition.
+ * Self-hosted artifact signing, domain-separated SHA-384 verification, Hybrid
+ * PQC v2 (`ML-DSA-87 + ECDSA P-384 / SHA-384`, `ADR-019`) support, and static
+ * `.jfx` catalog builder for JustFixIt Cloud Community Edition (`BUG-053`).
+ *
+ * Security invariants:
+ * - Every signature MUST bind an explicit artifact-class domain-separation
+ *   prefix (`justfixit-catalog-v2\n`, `justfixit-jfx-v2\n`, or
+ *   `justfixit-sigpack-v2\n`) so a signature issued for one artifact class can
+ *   never be replayed as another.
+ * - All catalog/package integrity digests and pre-hashes use `SHA-384`
+ *   (`>= 384-bit`) per `ADR-019`.
+ * - Zero external cryptographic dependencies: relies exclusively on Node.js
+ *   built-in `node:crypto`.
+ *
+ * Legacy v1 BYO Catalog Migration Note:
+ * - Earlier v1 BYO catalogs signed raw `catalog.json` bytes with Ed25519
+ *   without a domain prefix and recorded `sha256:` hashes. Those v1 signatures
+ *   are intentionally rejected by v2 verifiers to prevent cross-domain replay.
+ * - Self-hosters upgrading from v1 MUST re-run `buildSignedCatalog(...)` with
+ *   their signing key(s) to regenerate `catalog.json` (`sha384:` package hashes)
+ *   and `catalog.json.sig` (and optional `catalog.json.sig.v2.json` Hybrid PQC
+ *   envelope) before upgrading clients.
  */
 import {
   createHash,
@@ -22,6 +42,60 @@ import { join, relative, resolve, sep } from "node:path";
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_JFX_BYTES = 1024 * 1024; // 1 MiB per package file
+const KEY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Mandatory per-artifact-class v2 domain-separation prefixes (`ADR-019`). */
+export const ARTIFACT_SIG_DOMAINS = Object.freeze({
+  catalog: "justfixit-catalog-v2\n",
+  jfx: "justfixit-jfx-v2\n",
+  sigpack: "justfixit-sigpack-v2\n",
+} as const);
+
+/** Logical artifact signing domain name. */
+export type ArtifactDomain = keyof typeof ARTIFACT_SIG_DOMAINS;
+
+/** Exact wire domain-separation prefix string. */
+export type ArtifactDomainPrefix = (typeof ARTIFACT_SIG_DOMAINS)[ArtifactDomain];
+
+const VALID_DOMAIN_PREFIXES = new Set<string>(Object.values(ARTIFACT_SIG_DOMAINS));
+
+/** Canonical Hybrid PQC v2 algorithm and digest identifiers (`ADR-019`). */
+export const HYBRID_CATALOG_V2_ALG = "ml-dsa-87+ecdsa-p384-sha384" as const;
+export const HYBRID_CATALOG_V2_DIGEST = "sha384" as const;
+export const HYBRID_CATALOG_V2_VERSION = 2 as const;
+
+const ML_DSA_87_RAW_PUBLIC_KEY_BYTES = 2_592;
+const ML_DSA_87_SIGNATURE_BYTES = 4_627;
+const ML_DSA_87_SPKI_PREFIX = Buffer.from(
+  "30820a32300b060960864801650304031303820a2100",
+  "hex",
+);
+const P384_SPKI_PREFIX = Buffer.from(
+  "3076301006072a8648ce3d020106052b81040022036200",
+  "hex",
+);
+const P384_SPKI_DER_BYTES = P384_SPKI_PREFIX.length + 97;
+const STRICT_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const ALLOWED_ENVELOPE_KEYS = new Set([
+  "sig_version",
+  "hybrid_alg",
+  "key_id",
+  "digest_alg",
+  "p384_sig",
+  "ml_dsa_87_sig",
+]);
+
+function decodeStrictBase64(raw: unknown): Buffer | null {
+  if (typeof raw !== "string" || raw.length === 0 || !STRICT_BASE64_RE.test(raw)) {
+    return null;
+  }
+  const decoded = Buffer.from(raw, "base64");
+  if (decoded.length === 0 || decoded.toString("base64") !== raw) {
+    return null;
+  }
+  return decoded;
+}
 
 export interface SigningKeypair {
   privateKeyPem: string;
@@ -30,7 +104,39 @@ export interface SigningKeypair {
   publicKeyHex: string;
 }
 
+/** Public verification key bundle for Hybrid PQC v2 (`ML-DSA-87` + `ECDSA P-384`). */
+export interface HybridCatalogPublicKeyV2 {
+  key_id: string;
+  p384_spki_b64: string;
+  ml_dsa_87_pub_b64: string;
+}
+
+/** Private signing material bundle for Hybrid PQC v2 (`ML-DSA-87` + `ECDSA P-384`). */
+export interface HybridCatalogSignerV2 {
+  key_id: string;
+  p384_pkcs8_pem: string;
+  ml_dsa_87_pkcs8_pem: string;
+}
+
+/** Generated Hybrid PQC v2 keypair for self-hosted catalogs. */
+export interface HybridCatalogKeypairV2 {
+  key_id: string;
+  publicKey: HybridCatalogPublicKeyV2;
+  signer: HybridCatalogSignerV2;
+}
+
+/** Wire-compatible `ADR-019` Hybrid PQC v2 detached signature envelope. */
+export interface HybridSignatureEnvelopeV2 {
+  sig_version: 2;
+  hybrid_alg: typeof HYBRID_CATALOG_V2_ALG;
+  key_id: string;
+  digest_alg: typeof HYBRID_CATALOG_V2_DIGEST;
+  p384_sig: string;
+  ml_dsa_87_sig: string;
+}
+
 export interface CatalogVersionEntry {
+  /** Integrity digest formatted as `sha384:<96-lowercase-hex>`. */
   hash: string;
   size_kb: number;
   platforms: string[];
@@ -49,17 +155,67 @@ export interface CatalogPackageEntry {
 }
 
 export interface StaticCatalog {
-  version: 1;
+  version: 2;
+  digest_alg: "sha384";
   updated_at: string;
   packages: Record<string, CatalogPackageEntry>;
+}
+
+export interface BuildCatalogOptions {
+  /** Optional Hybrid PQC v2 (`ML-DSA-87 + ECDSA P-384`) signer bundle. */
+  hybridSigner?: HybridCatalogSignerV2;
 }
 
 export interface BuildCatalogResult {
   catalog: StaticCatalog;
   catalogPath: string;
   packageCount: number;
-  sha256: string;
+  /** Lowercase 96-hex SHA-384 digest of `catalog.json`. */
+  sha384: string;
+  /** Exact wire domain prefix used for catalog signatures. */
+  signatureDomain: typeof ARTIFACT_SIG_DOMAINS.catalog;
   ed25519Sig?: string;
+  hybridSigV2?: HybridSignatureEnvelopeV2;
+}
+
+/**
+ * Resolve a logical artifact domain (`"catalog"`, `"jfx"`, `"sigpack"`) or
+ * exact wire prefix into the canonical domain-separation prefix.
+ *
+ * @throws Error fail-closed if `domain` is missing or unrecognized.
+ */
+export function resolveArtifactDomainPrefix(
+  domain: ArtifactDomain | ArtifactDomainPrefix,
+): ArtifactDomainPrefix {
+  if (typeof domain === "string") {
+    if (Object.prototype.hasOwnProperty.call(ARTIFACT_SIG_DOMAINS, domain)) {
+      return ARTIFACT_SIG_DOMAINS[domain as ArtifactDomain];
+    }
+    if (VALID_DOMAIN_PREFIXES.has(domain)) {
+      return domain as ArtifactDomainPrefix;
+    }
+  }
+  throw new Error(
+    `Unsupported artifact signing domain: '${String(domain)}' (expected catalog, jfx, or sigpack)`,
+  );
+}
+
+/** Compute the lowercase 96-character hex SHA-384 digest of `data`. */
+export function computeArtifactSha384(data: Buffer): string {
+  return createHash("sha384").update(data).digest("hex");
+}
+
+/**
+ * Build the domain-separated SHA-384 pre-hash signing input for Ed25519
+ * artifact signatures: `DOMAIN_PREFIX || SHA384(data)`.
+ */
+export function buildDomainSeparatedArtifactDigest(
+  data: Buffer,
+  domain: ArtifactDomain | ArtifactDomainPrefix,
+): Buffer {
+  const prefix = resolveArtifactDomainPrefix(domain);
+  const digest = createHash("sha384").update(data).digest();
+  return Buffer.concat([Buffer.from(prefix, "utf8"), digest]);
 }
 
 /** Generate a fresh Ed25519 signing keypair for a self-hosted catalog. */
@@ -77,36 +233,271 @@ export function generateSigningKeypair(): SigningKeypair {
   return { privateKeyPem, publicKeyPem, publicKeyHex };
 }
 
-/** Sign raw artifact bytes with an Ed25519 PKCS#8 private key PEM, returning hex signature. */
+/**
+ * Sign artifact bytes under a mandatory per-artifact-class domain prefix and
+ * SHA-384 digest (`DOMAIN_PREFIX || SHA384(data)`) using an Ed25519 PKCS#8
+ * private key PEM, returning a 128-char lowercase hex signature.
+ *
+ * @throws Error if `domain` is omitted/invalid or `privateKeyPem` is invalid.
+ */
 export function signArtifactBytes(
   data: Buffer,
   privateKeyPem: string,
+  domain: ArtifactDomain | ArtifactDomainPrefix,
 ): string {
+  const signingInput = buildDomainSeparatedArtifactDigest(data, domain);
   const key = createPrivateKey(privateKeyPem);
-  return cryptoSign(null, data, key).toString("hex");
+  return cryptoSign(null, signingInput, key).toString("hex");
 }
 
-/** Verify raw artifact bytes against a hex Ed25519 signature and raw 32-byte hex public key. */
+/**
+ * Verify a domain-separated SHA-384 Ed25519 artifact signature against a raw
+ * 32-byte hex public key. Fails closed (`false`) on unknown domain, malformed
+ * hex, cross-domain signature replay, or tampered bytes.
+ */
 export function verifyArtifactBytes(
   data: Buffer,
   sigHex: string,
   publicKeyHex: string,
+  domain: ArtifactDomain | ArtifactDomainPrefix,
 ): boolean {
-  if (!/^[0-9a-fA-F]{128}$/.test(sigHex.trim())) return false;
-  if (!/^[0-9a-fA-F]{64}$/.test(publicKeyHex.trim())) return false;
+  let signingInput: Buffer;
+  try {
+    signingInput = buildDomainSeparatedArtifactDigest(data, domain);
+  } catch {
+    return false;
+  }
+  if (typeof sigHex !== "string" || !/^[0-9a-fA-F]{128}$/.test(sigHex.trim())) {
+    return false;
+  }
+  if (
+    typeof publicKeyHex !== "string" ||
+    !/^[0-9a-fA-F]{64}$/.test(publicKeyHex.trim())
+  ) {
+    return false;
+  }
   // Prepend standard RFC 8410 Ed25519 SPKI prefix (30 2a 30 05 06 03 2b 65 70 03 21 00).
   const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
   const spkiDer = Buffer.concat([
     spkiPrefix,
     Buffer.from(publicKeyHex.trim(), "hex"),
   ]);
-  const pubKey = createPublicKey({ key: spkiDer, format: "der", type: "spki" });
-  return cryptoVerify(
-    null,
-    data,
-    pubKey,
-    Buffer.from(sigHex.trim(), "hex"),
-  );
+  try {
+    const pubKey = createPublicKey({
+      key: spkiDer,
+      format: "der",
+      type: "spki",
+    });
+    return cryptoVerify(
+      null,
+      signingInput,
+      pubKey,
+      Buffer.from(sigHex.trim(), "hex"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Generate a Hybrid PQC v2 (`ML-DSA-87` FIPS 204 + `ECDSA P-384`) keypair for
+ * self-hosted catalogs (`ADR-019`). Requires Node.js with OpenSSL 3.5+ ML-DSA-87 support.
+ */
+export function generateHybridSigningKeypairV2(
+  keyId: string,
+): HybridCatalogKeypairV2 {
+  if (!KEY_ID_RE.test(keyId)) {
+    throw new Error(`Invalid hybrid v2 key_id: '${keyId}'`);
+  }
+  const p384 = generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+  const p384SpkiDer = p384.publicKey.export({ type: "spki", format: "der" });
+  if (
+    p384SpkiDer.length !== P384_SPKI_DER_BYTES ||
+    !p384SpkiDer.subarray(0, P384_SPKI_PREFIX.length).equals(P384_SPKI_PREFIX)
+  ) {
+    throw new Error("Unexpected ECDSA P-384 SPKI DER encoding");
+  }
+
+  let mlDsa: ReturnType<typeof generateKeyPairSync>;
+  try {
+    mlDsa = generateKeyPairSync("ml-dsa-87" as unknown as "ed25519");
+  } catch (err) {
+    throw new Error(
+      "Runtime OpenSSL lacks native ml-dsa-87 support required for Hybrid PQC v2",
+      { cause: err },
+    );
+  }
+  const mlSpkiDer = mlDsa.publicKey.export({ type: "spki", format: "der" });
+  if (
+    mlSpkiDer.length !== ML_DSA_87_SPKI_PREFIX.length + ML_DSA_87_RAW_PUBLIC_KEY_BYTES ||
+    !mlSpkiDer
+      .subarray(0, ML_DSA_87_SPKI_PREFIX.length)
+      .equals(ML_DSA_87_SPKI_PREFIX)
+  ) {
+    throw new Error("Unexpected ML-DSA-87 SPKI DER encoding");
+  }
+  const mlRawPub = mlSpkiDer.subarray(ML_DSA_87_SPKI_PREFIX.length);
+
+  return {
+    key_id: keyId,
+    publicKey: {
+      key_id: keyId,
+      p384_spki_b64: p384SpkiDer.toString("base64"),
+      ml_dsa_87_pub_b64: mlRawPub.toString("base64"),
+    },
+    signer: {
+      key_id: keyId,
+      p384_pkcs8_pem: p384.privateKey
+        .export({ type: "pkcs8", format: "pem" })
+        .toString(),
+      ml_dsa_87_pkcs8_pem: mlDsa.privateKey
+        .export({ type: "pkcs8", format: "pem" })
+        .toString(),
+    },
+  };
+}
+
+/**
+ * Sign artifact bytes using Hybrid PQC v2 (`ML-DSA-87` + `ECDSA P-384` / `SHA-384`)
+ * over `DOMAIN_PREFIX || data`, matching `@justfixit/signing` `SignatureEnvelopeV2`.
+ */
+export function signArtifactHybridV2(
+  data: Buffer,
+  signer: HybridCatalogSignerV2,
+  domain: ArtifactDomain | ArtifactDomainPrefix,
+): HybridSignatureEnvelopeV2 {
+  if (!signer || typeof signer !== "object" || !KEY_ID_RE.test(String(signer.key_id ?? ""))) {
+    throw new Error(`Invalid hybrid v2 key_id: '${String(signer?.key_id)}'`);
+  }
+  const prefix = resolveArtifactDomainPrefix(domain);
+  const input = Buffer.concat([Buffer.from(prefix, "utf8"), data]);
+
+  const p384Key = createPrivateKey(signer.p384_pkcs8_pem);
+  if (
+    p384Key.asymmetricKeyType !== "ec" ||
+    p384Key.asymmetricKeyDetails?.namedCurve !== "secp384r1"
+  ) {
+    throw new Error("Hybrid v2 p384_pkcs8_pem must be an EC secp384r1 private key");
+  }
+  const p384Sig = cryptoSign("sha384", input, p384Key);
+
+  const mlKey = createPrivateKey(signer.ml_dsa_87_pkcs8_pem);
+  if ((mlKey.asymmetricKeyType as string | undefined) !== "ml-dsa-87") {
+    throw new Error(
+      `Hybrid v2 ml_dsa_87_pkcs8_pem must be an ML-DSA-87 private key, got '${String(mlKey.asymmetricKeyType)}'`,
+    );
+  }
+  const mlSig = cryptoSign(null, input, mlKey);
+  if (mlSig.length !== ML_DSA_87_SIGNATURE_BYTES) {
+    throw new Error(
+      `Unexpected ML-DSA-87 signature length: ${mlSig.length} (expected ${ML_DSA_87_SIGNATURE_BYTES})`,
+    );
+  }
+
+  return {
+    sig_version: HYBRID_CATALOG_V2_VERSION,
+    hybrid_alg: HYBRID_CATALOG_V2_ALG,
+    key_id: signer.key_id,
+    digest_alg: HYBRID_CATALOG_V2_DIGEST,
+    p384_sig: p384Sig.toString("base64"),
+    ml_dsa_87_sig: mlSig.toString("base64"),
+  };
+}
+
+/**
+ * Verify a Hybrid PQC v2 (`ML-DSA-87` + `ECDSA P-384` / `SHA-384`) signature
+ * envelope over `DOMAIN_PREFIX || data`. Enforces mandatory conjunction: BOTH
+ * `ECDSA P-384` AND `ML-DSA-87` must verify under the exact expected domain.
+ */
+export function verifyArtifactHybridV2(
+  data: Buffer,
+  envelope: HybridSignatureEnvelopeV2,
+  publicKey: HybridCatalogPublicKeyV2,
+  domain: ArtifactDomain | ArtifactDomainPrefix,
+): boolean {
+  try {
+    const prefix = resolveArtifactDomainPrefix(domain);
+
+    if (
+      !envelope ||
+      typeof envelope !== "object" ||
+      Array.isArray(envelope) ||
+      !publicKey ||
+      typeof publicKey !== "object" ||
+      Array.isArray(publicKey)
+    ) {
+      return false;
+    }
+
+    for (const key of Object.keys(envelope)) {
+      if (!ALLOWED_ENVELOPE_KEYS.has(key)) {
+        return false;
+      }
+    }
+
+    if (
+      envelope.sig_version !== HYBRID_CATALOG_V2_VERSION ||
+      envelope.hybrid_alg !== HYBRID_CATALOG_V2_ALG ||
+      envelope.digest_alg !== HYBRID_CATALOG_V2_DIGEST ||
+      typeof envelope.key_id !== "string" ||
+      typeof publicKey.key_id !== "string" ||
+      !KEY_ID_RE.test(envelope.key_id) ||
+      envelope.key_id !== publicKey.key_id
+    ) {
+      return false;
+    }
+
+    const p384SpkiDer = decodeStrictBase64(publicKey.p384_spki_b64);
+    if (
+      !p384SpkiDer ||
+      p384SpkiDer.length !== P384_SPKI_DER_BYTES ||
+      !p384SpkiDer.subarray(0, P384_SPKI_PREFIX.length).equals(P384_SPKI_PREFIX) ||
+      p384SpkiDer[P384_SPKI_PREFIX.length] !== 0x04
+    ) {
+      return false;
+    }
+    const mlRawPub = decodeStrictBase64(publicKey.ml_dsa_87_pub_b64);
+    if (!mlRawPub || mlRawPub.length !== ML_DSA_87_RAW_PUBLIC_KEY_BYTES) {
+      return false;
+    }
+
+    const p384Sig = decodeStrictBase64(envelope.p384_sig);
+    const mlSig = decodeStrictBase64(envelope.ml_dsa_87_sig);
+    if (!p384Sig || p384Sig.length < 8 || p384Sig.length > 128) {
+      return false;
+    }
+    if (!mlSig || mlSig.length !== ML_DSA_87_SIGNATURE_BYTES) {
+      return false;
+    }
+
+    const p384Pub = createPublicKey({
+      key: p384SpkiDer,
+      format: "der",
+      type: "spki",
+    });
+    if (
+      p384Pub.asymmetricKeyType !== "ec" ||
+      p384Pub.asymmetricKeyDetails?.namedCurve !== "secp384r1"
+    ) {
+      return false;
+    }
+
+    const mlPub = createPublicKey({
+      key: Buffer.concat([ML_DSA_87_SPKI_PREFIX, mlRawPub]),
+      format: "der",
+      type: "spki",
+    });
+    if ((mlPub.asymmetricKeyType as string | undefined) !== "ml-dsa-87") {
+      return false;
+    }
+
+    const input = Buffer.concat([Buffer.from(prefix, "utf8"), data]);
+    const p384Ok = cryptoVerify("sha384", input, p384Pub, p384Sig);
+    const mlOk = cryptoVerify(null, input, mlPub, mlSig);
+    return p384Ok && mlOk;
+  } catch {
+    return false;
+  }
 }
 
 /** Validate a path segment so catalog package IDs and versions can never escape outDir. */
@@ -165,12 +556,15 @@ function assertNotSymlink(pathToCheck: string): void {
 
 /**
  * Build a static `catalog.json` + `packages/<id>/<version>.jfx` tree from a
- * directory of JFX JSON packages, optionally Ed25519-signing `catalog.json`.
+ * directory of JFX JSON packages, computing `SHA-384` package/catalog digests
+ * and optionally signing `catalog.json` under the mandatory
+ * `justfixit-catalog-v2\n` domain prefix (Ed25519 and/or Hybrid PQC v2).
  */
 export function buildSignedCatalog(
   sourceDir: string,
   outDir: string,
   privateKeyPem?: string,
+  options: BuildCatalogOptions = {},
 ): BuildCatalogResult {
   const srcRoot = realpathSync(resolve(sourceDir));
   mkdirSync(resolve(outDir), { recursive: true });
@@ -209,7 +603,7 @@ export function buildSignedCatalog(
     const tier: 1 | 2 | 3 =
       tierRaw === "vendor" ? 1 : tierRaw === "experimental" ? 3 : 2;
 
-    const sha256 = createHash("sha256").update(raw).digest("hex");
+    const sha384 = computeArtifactSha384(raw);
     const sizeKb = Math.max(1, Math.ceil(raw.length / 1024));
 
     const packagesRoot = join(dstRoot, "packages");
@@ -230,7 +624,7 @@ export function buildSignedCatalog(
     if (!Object.hasOwn(packages, packageId)) {
       const versions: Record<string, CatalogVersionEntry> = Object.create(null);
       versions[version] = {
-        hash: `sha256:${sha256}`,
+        hash: `sha384:${sha384}`,
         size_kb: sizeKb,
         platforms,
         arch: ["x64", "arm64"],
@@ -249,7 +643,7 @@ export function buildSignedCatalog(
       const existing = packages[packageId];
       existing.latest = version;
       existing.versions[version] = {
-        hash: `sha256:${sha256}`,
+        hash: `sha384:${sha384}`,
         size_kb: sizeKb,
         platforms,
         arch: ["x64", "arm64"],
@@ -259,7 +653,8 @@ export function buildSignedCatalog(
   }
 
   const catalog: StaticCatalog = {
-    version: 1,
+    version: 2,
+    digest_alg: "sha384",
     updated_at: new Date().toISOString(),
     packages,
   };
@@ -272,20 +667,34 @@ export function buildSignedCatalog(
   assertNotSymlink(catalogPath);
   writeFileSync(catalogPath, catalogBytes);
 
-  const sha256 = createHash("sha256").update(catalogBytes).digest("hex");
+  const sha384 = computeArtifactSha384(catalogBytes);
   let ed25519Sig: string | undefined;
   if (privateKeyPem) {
-    ed25519Sig = signArtifactBytes(catalogBytes, privateKeyPem);
+    ed25519Sig = signArtifactBytes(catalogBytes, privateKeyPem, "catalog");
     const sigPath = join(dstRoot, "catalog.json.sig");
     assertNotSymlink(sigPath);
     writeFileSync(sigPath, `${ed25519Sig}\n`, "utf8");
+  }
+
+  let hybridSigV2: HybridSignatureEnvelopeV2 | undefined;
+  if (options.hybridSigner) {
+    hybridSigV2 = signArtifactHybridV2(
+      catalogBytes,
+      options.hybridSigner,
+      "catalog",
+    );
+    const sigV2Path = join(dstRoot, "catalog.json.sig.v2.json");
+    assertNotSymlink(sigV2Path);
+    writeFileSync(sigV2Path, `${JSON.stringify(hybridSigV2, null, 2)}\n`, "utf8");
   }
 
   return {
     catalog,
     catalogPath,
     packageCount: Object.keys(packages).length,
-    sha256,
+    sha384,
+    signatureDomain: ARTIFACT_SIG_DOMAINS.catalog,
     ed25519Sig,
+    ...(hybridSigV2 ? { hybridSigV2 } : {}),
   };
 }

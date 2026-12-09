@@ -94,14 +94,12 @@ Note: Be cautious with API keys in client-side code. Use a backend proxy for pro
 import { JustFixItClient } from '@justfixit/sdk';
 
 const client = new JustFixItClient({
-  apiKey: 'your-api-key',
-
-  // Optional configuration
-  baseUrl: 'https://api.justfixit.ai/v1',  // Default API base URL
-  timeout: 30_000,                           // Request timeout in ms (default: 30000)
-  maxRetries: 3,                             // Max retries on transient failures (default: 3)
-  retryBackoffFactor: 0.5,                   // Exponential backoff factor (default: 0.5)
-  fetch: customFetch,                        // Custom fetch implementation (optional)
+  api_key: 'your-api-key',
+  // Required unless JUSTFIXIT_API_URL is set or allowHostedDefault: true is passed
+  base_url: 'http://127.0.0.1:8080',
+  timeout_ms: 30_000,                        // Request timeout in ms (default: 30000)
+  max_retries: 3,                            // Max retries on transient failures (default: 3)
+  log_requests: false,                       // Log HTTP requests (default: false)
 });
 ```
 

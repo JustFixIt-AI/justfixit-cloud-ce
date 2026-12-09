@@ -85,13 +85,103 @@ describe("JustFixItClient", () => {
   // ── Constructor ──────────────────────────────────────────────
 
   describe("constructor", () => {
-    it("should throw AuthError if api_key is missing", () => {
-      expect(() => new JustFixItClient({ api_key: "" })).toThrow(AuthError);
+    const savedApiUrl = process.env.JUSTFIXIT_API_URL;
+
+    beforeEach(() => {
+      delete process.env.JUSTFIXIT_API_URL;
     });
 
-    it("should use default base_url when not provided", () => {
+    afterEach(() => {
+      if (savedApiUrl === undefined) {
+        delete process.env.JUSTFIXIT_API_URL;
+      } else {
+        process.env.JUSTFIXIT_API_URL = savedApiUrl;
+      }
+    });
+
+    it("should throw AuthError if api_key is missing", () => {
+      expect(
+        () => new JustFixItClient({ api_key: "", base_url: "http://127.0.0.1:8080" }),
+      ).toThrow(AuthError);
+    });
+
+    it("should fail closed with ValidationError when base_url and JUSTFIXIT_API_URL are unset and allowHostedDefault is not enabled (BUG-054)", () => {
+      expect(() => new JustFixItClient({ api_key: "jfx_key" })).toThrow(ValidationError);
+      expect(() =>
+        new JustFixItClient({ api_key: "jfx_key", base_url: "   " }),
+      ).toThrow(ValidationError);
+    });
+
+    it("should reject unsupported non-http(s) base_url schemes", () => {
+      expect(() =>
+        new JustFixItClient({ api_key: "jfx_key", base_url: "file:///etc/passwd" }),
+      ).toThrow(ValidationError);
+      expect(() =>
+        new JustFixItClient({ api_key: "jfx_key", base_url: "not-a-valid-url" }),
+      ).toThrow(ValidationError);
+    });
+
+    it("should reject userinfo, query/fragment, hostless URLs, and metadata/link-local/unspecified hosts", () => {
+      const badUrls = [
+        "https://user:pass@api.example.com",
+        "https://user@api.example.com",
+        "https://api.example.com/v1?foo=bar",
+        "https://api.example.com/v1?",
+        "https://api.example.com/v1#section",
+        "https://api.example.com/v1#",
+        "http://:8080",
+        "http://169.254.169.254",
+        "http://169.254.10.20:8080",
+        "http://metadata.google.internal",
+        "http://metadata.goog",
+        "http://metadata",
+        "http://[fe80::1]:8080",
+        "http://[febf::1]:8080",
+        "http://[::ffff:169.254.169.254]",
+        "http://[::ffff:a9fe:a9fe]",
+        "http://0.0.0.0:8080",
+        "http://[::]:8080",
+      ];
+      for (const bad of badUrls) {
+        expect(
+          () => new JustFixItClient({ api_key: "jfx_key", base_url: bad }),
+          `expected ValidationError for ${bad}`,
+        ).toThrow(ValidationError);
+      }
+    });
+
+    it("should use explicit base_url or baseUrl verbatim (stripping trailing slashes)", () => {
+      const c1 = new JustFixItClient({
+        api_key: "jfx_key",
+        base_url: "http://127.0.0.1:8080///",
+      });
+      expect(c1.getBaseUrl()).toBe("http://127.0.0.1:8080");
+
+      const c2 = new JustFixItClient({
+        api_key: "jfx_key",
+        baseUrl: "https://ce.internal.example/custom/",
+      });
+      expect(c2.getBaseUrl()).toBe("https://ce.internal.example/custom");
+    });
+
+    it("should fall back to JUSTFIXIT_API_URL env var when base_url is omitted", () => {
+      process.env.JUSTFIXIT_API_URL = "http://127.0.0.1:9090/";
       const client = new JustFixItClient({ api_key: "jfx_key" });
-      expect(client).toBeInstanceOf(JustFixItClient);
+      expect(client.getBaseUrl()).toBe("http://127.0.0.1:9090");
+    });
+
+    it("should use hosted default only when allowHostedDefault / allow_hosted_default is explicitly true", () => {
+      const c1 = new JustFixItClient({
+        api_key: "jfx_key",
+        allowHostedDefault: true,
+      });
+      expect(c1.getBaseUrl()).toBe("https://api.justfixit.ai");
+
+      const c2 = new JustFixItClient({
+        api_key: "jfx_key",
+        allow_hosted_default: true,
+      });
+      expect(c2.getBaseUrl()).toBe("https://api.justfixit.ai");
     });
   });
 

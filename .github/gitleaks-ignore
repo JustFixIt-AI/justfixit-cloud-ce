@@ -1,0 +1,9 @@
+# Reviewed gitleaks findings for JustFixIt-AI/justfixit-cloud-ce.
+# One entry per finding as repo-relative "path:rule:line" (line-pinned on purpose:
+# if a line moves or changes, the finding reappears and must be re-reviewed).
+# Never add an entry for a real credential; remove real credentials from source instead.
+#
+# TypeScript type annotations referencing the HybridPrivateKeyV2 interface name (not key material)
+packages/jfx-lang/src/signature-contract.ts:generic-api-key:169
+packages/signing/src/hybrid-v2.ts:generic-api-key:124
+packages/signing/src/hybrid-v2.ts:generic-api-key:541

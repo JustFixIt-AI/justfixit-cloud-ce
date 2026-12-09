@@ -46,6 +46,35 @@ export {
 export type { AgentDescriptorConfig } from "./base-agent.js";
 
 export {
+  CONSENT_SECRET_MIN_BYTES,
+  DEFAULT_CONSENT_TTL_MS,
+  createConsentTokenIssuer,
+} from "./consent.js";
+export type {
+  ConsentTokenIssueParams,
+  ConsentTokenIssuer,
+  ConsentTokenIssuerOptions,
+  ConsentVerificationContext,
+} from "./consent.js";
+
+export {
+  FileSnapshotStore,
+  InMemorySnapshotStore,
+} from "./snapshot-store.js";
+export type {
+  FileSnapshotStoreOptions,
+  SnapshotStore,
+} from "./snapshot-store.js";
+
+export {
+  isStrictPrivateLanIp,
+  defaultLanHostResolver,
+  formatIpForUrl,
+  resolveAndPinLanHost,
+} from "./lan-dns.js";
+export type { LanHostResolver } from "./lan-dns.js";
+
+export {
   NetworkSshSnmpAgent,
   NETWORK_AGENT_SUPPORTED_OPS,
   DEFAULT_COMMIT_CONFIRMED_SECONDS,

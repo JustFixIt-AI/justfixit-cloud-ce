@@ -259,7 +259,22 @@ export interface SearchResult {
 
 export interface ClientConfig {
   api_key: string;
+  /**
+   * Explicit API base URL (e.g. `"http://127.0.0.1:8080"` or your self-hosted
+   * Cloud CE URL). Required unless `baseUrl`, `JUSTFIXIT_API_URL`, or
+   * `allowHostedDefault`/`allow_hosted_default: true` is provided (`BUG-054`).
+   */
   base_url?: string;
+  /** CamelCase alias for `base_url`. */
+  baseUrl?: string;
+  /**
+   * Explicit opt-in to target the hosted JustFixIt Cloud endpoint
+   * (`https://api.justfixit.ai`) when neither `base_url`/`baseUrl` nor
+   * `JUSTFIXIT_API_URL` is configured. Defaults to `false` (fail-closed).
+   */
+  allow_hosted_default?: boolean;
+  /** CamelCase alias for `allow_hosted_default`. */
+  allowHostedDefault?: boolean;
   timeout_ms?: number;
   max_retries?: number;
   log_requests?: boolean;

@@ -10,9 +10,12 @@ Supports both async and sync usage patterns.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
+import os
 import random
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -34,38 +37,108 @@ from .models import (
 
 logger = logging.getLogger("justfixit")
 
-DEFAULT_BASE_URL = "https://api.justfixit.ai"
+HOSTED_DEFAULT_BASE_URL = "https://api.justfixit.ai"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_RETRIES = 3
 INITIAL_RETRY_DELAY = 0.5
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "0.0.0.0",
+        "::",
+    }
+)
+
+
+def _is_blocked_base_url_host(hostname: str) -> bool:
+    bare = hostname.strip().lower().strip("[]")
+    if not bare:
+        return True
+    if bare in _BLOCKED_METADATA_HOSTS:
+        return True
+    if bare.startswith("169.254."):
+        return True
+    try:
+        ip = ipaddress.ip_address(bare)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_unspecified:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _resolve_base_url(
+    base_url: Optional[str],
+    allow_hosted_default: bool,
+) -> str:
+    """Resolve and validate API base URL fail-closed (BUG-054)."""
+    explicit = base_url.strip() if isinstance(base_url, str) else ""
+    env_url = os.environ.get("JUSTFIXIT_API_URL", "").strip()
+    raw_url = explicit or env_url or (HOSTED_DEFAULT_BASE_URL if allow_hosted_default else "")
+    if not raw_url:
+        raise ValidationError(
+            "API base URL is required (fail-closed): pass base_url=..., set JUSTFIXIT_API_URL, "
+            "or explicitly opt in with allow_hosted_default=True."
+        )
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValidationError(
+            f"Invalid API base URL (must use http:// or https:// with a hostname): {raw_url!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValidationError(
+            "API base URL must not contain embedded credentials (username/password)."
+        )
+    if parsed.query or parsed.fragment or "?" in raw_url or "#" in raw_url:
+        raise ValidationError(
+            "API base URL must not contain query parameters or URL fragments."
+        )
+    if _is_blocked_base_url_host(parsed.hostname):
+        raise ValidationError(
+            f"Blocked metadata, link-local, or unspecified API base URL host: {parsed.hostname!r}"
+        )
+    return raw_url.rstrip("/")
 
 
 class JustFixItClient:
     """
     justfixit.AI SDK client.
 
+    Security invariant (BUG-054):
+        Never silently defaults to ``https://api.justfixit.ai``. Callers must
+        pass an explicit ``base_url``, set ``JUSTFIXIT_API_URL``, or explicitly
+        opt in with ``allow_hosted_default=True``.
+
     Usage (async):
-        async with JustFixItClient(api_key="jfx_...") as client:
+        async with JustFixItClient(api_key="jfx_...", base_url="http://127.0.0.1:8080") as client:
             result = await client.diagnose(system_state)
 
     Usage (sync):
-        client = JustFixItClient(api_key="jfx_...")
+        client = JustFixItClient(api_key="jfx_...", base_url="http://127.0.0.1:8080")
         result = client.diagnose_sync(system_state)
     """
 
     def __init__(
         self,
         api_key: str,
-        base_url: str = DEFAULT_BASE_URL,
+        base_url: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_MAX_RETRIES,
         log_requests: bool = False,
+        *,
+        allow_hosted_default: bool = False,
     ) -> None:
         if not api_key:
             raise AuthError("API key is required.")
 
         self._api_key = api_key
-        self._base_url = base_url.rstrip("/")
+        self._base_url = _resolve_base_url(base_url, allow_hosted_default)
         self._timeout = timeout
         self._max_retries = max_retries
         self._log_requests = log_requests

@@ -1,17 +1,23 @@
 /**
  * Deterministic Unit Tests for Reference IoT / Device `ExecutionAgent` Plugins
- * (`FEAT-031` / `ADR-023`).
+ * (`FEAT-031` / `ADR-023` / `BUG-054`).
  *
  * Covers:
  * - `NetworkSshSnmpAgent`, `PrinterIppMdnsAgent`, `SmartHomePairingAgent`, `MobileCompanionAgent`
- * - Hard security invariants: locked `requires_user_consent: true`, fail-closed missing/empty
- *   `consent_token` when `dry_run: false`, strict constrained vocabulary rejection (zero
- *   `RUN_COMMAND` / arbitrary shell), mandatory pre-execution snapshot & deterministic rollback
- * - Domain-specific guardrails (LAN-only targets, SSH host-key pinning, IPP/IPPS validation,
- *   zero plaintext Wi-Fi/cloud credentials, sensitive mobile app bundle blocklist)
+ * - Hard security invariants: locked `requires_user_consent: true`, cryptographic
+ *   single-use `HMAC-SHA384` consent tokens (rejecting static `"aaaaaaaa"`,
+ *   replays, expired tokens, wrong package/target, tampered MACs, unconfigured
+ *   secrets), strict constrained vocabulary rejection (zero `RUN_COMMAND` /
+ *   arbitrary shell), fail-closed persistent `SnapshotStore` (`FileSnapshotStore`
+ *   atomic `0600` writes, retention, restart rollback), and DNS/mDNS rebinding
+ *   protection (single-lookup IP pinning strictly to RFC1918 / IPv6 ULA).
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import {
   NetworkSshSnmpAgent,
   PrinterIppMdnsAgent,
@@ -19,6 +25,10 @@ import {
   MobileCompanionAgent,
   IoTAgentError,
   IOT_DEVICE_JFX_OPS,
+  FileSnapshotStore,
+  createConsentTokenIssuer,
+  isStrictPrivateLanIp,
+  resolveAndPinLanHost,
   isValidIpv4Address,
   isValidIpv6Address,
   isLocalLanTargetHost,
@@ -33,8 +43,31 @@ import {
   type MobileCompanionTransport,
 } from "../src/index.js";
 
-const VALID_CONSENT_TOKEN = "consent_tok_verified_2026_abc123";
 const FIXED_NOW = () => new Date("2026-12-06T12:00:00.000Z");
+const TEST_CONSENT_SECRET = randomBytes(48);
+const TEST_CONSENT_ISSUER = createConsentTokenIssuer({
+  secret: TEST_CONSENT_SECRET,
+  now: FIXED_NOW,
+});
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function issueTestConsent(packageId: string, targetId: string): string {
+  return TEST_CONSENT_ISSUER.issue({ package_id: packageId, target_id: targetId });
+}
 
 function buildPackage(
   packageId: string,
@@ -167,7 +200,7 @@ function createMockMobileTransport(): MobileCompanionTransport {
   };
 }
 
-describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", () => {
+describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023 / BUG-054)", () => {
   const buildAllFour = () => {
     const netTransport = createMockNetworkTransport();
     const printerTransport = createMockPrinterTransport();
@@ -179,6 +212,7 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
       agent: ExecutionAgent;
       validMutatingOp: string;
       validArgs: Record<string, string>;
+      expectedTargetId: string;
       expectedDeviceClass: string;
     }> = [
       {
@@ -186,10 +220,13 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
         agent: new NetworkSshSnmpAgent({
           targetHost: "192.168.1.1",
           transport: netTransport,
+          consentSecret: TEST_CONSENT_SECRET,
+          allowEphemeralSnapshots: true,
           now: FIXED_NOW,
         }),
         validMutatingOp: "RESTART_NETWORK_INTERFACE",
         validArgs: { interface: "wan" },
+        expectedTargetId: "192.168.1.1",
         expectedDeviceClass: "router",
       },
       {
@@ -197,10 +234,13 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
         agent: new PrinterIppMdnsAgent({
           defaultPrinterId: "office-laser-1",
           transport: printerTransport,
+          consentSecret: TEST_CONSENT_SECRET,
+          allowEphemeralSnapshots: true,
           now: FIXED_NOW,
         }),
         validMutatingOp: "RESET_PRINTER_SPOOLER",
         validArgs: { printer_id: "office-laser-1" },
+        expectedTargetId: "office-laser-1",
         expectedDeviceClass: "printer",
       },
       {
@@ -208,10 +248,13 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
         agent: new SmartHomePairingAgent({
           defaultDeviceId: "cam-porch-1",
           transport: smartTransport,
+          consentSecret: TEST_CONSENT_SECRET,
+          allowEphemeralSnapshots: true,
           now: FIXED_NOW,
         }),
         validMutatingOp: "REPAIR_DEVICE_PAIRING",
         validArgs: { device_id: "cam-porch-1", protocol: "matter" },
+        expectedTargetId: "cam-porch-1",
         expectedDeviceClass: "smart_home",
       },
       {
@@ -219,10 +262,13 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
         agent: new MobileCompanionAgent({
           defaultDeviceId: "phone-companion-1",
           transport: mobileTransport,
+          consentSecret: TEST_CONSENT_SECRET,
+          allowEphemeralSnapshots: true,
           now: FIXED_NOW,
         }),
         validMutatingOp: "RESET_NETWORK_PROFILE",
         validArgs: { device_id: "phone-companion-1", profile_id: "default-safe-dns" },
+        expectedTargetId: "phone-companion-1",
         expectedDeviceClass: "mobile",
       },
     ];
@@ -244,16 +290,23 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
     }
   });
 
-  it("fails closed on missing, empty, whitespace, or short consent_token when dry_run is false across all 4 plugins", async () => {
+  it("fails closed on missing, static, forged, or malformed consent_token when dry_run is false across all 4 plugins", async () => {
     const { entries, netTransport, printerTransport, smartTransport, mobileTransport } =
       buildAllFour();
 
-    for (const { label, agent, validMutatingOp, validArgs } of entries) {
+    for (const { label, agent, validMutatingOp, validArgs, expectedTargetId } of entries) {
       const pkg = buildPackage(`com.test.${label}`, [
         { step: 1, op: validMutatingOp, args: validArgs, on_fail: "ROLLBACK" },
       ]);
 
-      for (const badToken of ["", "   ", "short", "valid_token\nwith_newline"]) {
+      for (const badToken of [
+        "",
+        "   ",
+        "short",
+        "aaaaaaaa",
+        "forged-static-consent-string",
+        "valid_token\nwith_newline",
+      ]) {
         await expect(
           agent.executeVerifiedFix({
             package: pkg,
@@ -265,10 +318,11 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
         ).rejects.toMatchObject({ name: "IoTAgentError", code: "CONSENT_REQUIRED" });
       }
 
+      const validToken = issueTestConsent(pkg.package_id, expectedTargetId);
       await expect(
         agent.executeVerifiedFix({
           package: pkg,
-          consent_token: VALID_CONSENT_TOKEN,
+          consent_token: validToken,
           user_confirmed: false as unknown as true,
           dry_run: false,
         }),
@@ -286,7 +340,7 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
     const { entries } = buildAllFour();
     const forbiddenOps = ["RUN_COMMAND", "EXEC_SHELL", "EVAL", "SHELL", "SPAWN_SHELL", "SYSTEM_EXEC"];
 
-    for (const { label, agent, validMutatingOp, validArgs } of entries) {
+    for (const { label, agent, validMutatingOp, validArgs, expectedTargetId } of entries) {
       for (const shellOp of forbiddenOps) {
         const shellPkg = buildPackage(`com.test.shell.${shellOp}`, [
           { step: 1, op: shellOp, args: { cmd: "rm -rf /" }, on_fail: "ABORT" },
@@ -294,7 +348,7 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
         await expect(
           agent.executeVerifiedFix({
             package: shellPkg,
-            consent_token: VALID_CONSENT_TOKEN,
+            consent_token: "",
             user_confirmed: true,
             dry_run: true,
           }),
@@ -313,7 +367,7 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
       await expect(
         agent.executeVerifiedFix({
           package: smuggledPkg,
-          consent_token: VALID_CONSENT_TOKEN,
+          consent_token: issueTestConsent(smuggledPkg.package_id, expectedTargetId),
           user_confirmed: true,
         }),
       ).rejects.toMatchObject({ name: "IoTAgentError", code: "DISALLOWED_OPERATION" });
@@ -325,7 +379,7 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
       await expect(
         agent.executeVerifiedFix({
           package: unknownPkg,
-          consent_token: VALID_CONSENT_TOKEN,
+          consent_token: issueTestConsent(unknownPkg.package_id, expectedTargetId),
           user_confirmed: true,
         }),
       ).rejects.toMatchObject({ name: "IoTAgentError", code: "UNSUPPORTED_OPERATION" });
@@ -362,13 +416,13 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
     const { entries, netTransport, printerTransport, smartTransport, mobileTransport } =
       buildAllFour();
 
-    for (const { label, agent, validMutatingOp, validArgs } of entries) {
+    for (const { label, agent, validMutatingOp, validArgs, expectedTargetId } of entries) {
       const pkg = buildPackage(`com.test.exec.${label}`, [
         { step: 1, op: validMutatingOp, args: validArgs, on_fail: "ROLLBACK" },
       ]);
       const result = await agent.executeVerifiedFix({
         package: pkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(pkg.package_id, expectedTargetId),
         user_confirmed: true,
       });
       expect(result.outcome).toBe("success");
@@ -397,15 +451,431 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023)", (
   });
 });
 
+describe("BUG-054 Security Hardening: HMAC-SHA384 Consent Tokens, Persistent FileSnapshotStore, and DNS/mDNS Rebinding Protection", () => {
+  it("fails closed without consentSecret/verifyConsentToken and rejects forged, replayed, expired, wrong-package, and wrong-target HMAC-SHA384 consent tokens", async () => {
+    const transport = createMockNetworkTransport();
+    const pkg = buildPackage("com.justfixit.router.restart", [
+      { step: 1, op: "RESTART_NETWORK_INTERFACE", args: { interface: "wan" }, on_fail: "ROLLBACK" },
+    ]);
+
+    // 1. Agent without consentSecret or verifyConsentToken MUST fail closed on live execution
+    const unconfiguredAgent = new NetworkSshSnmpAgent({
+      targetHost: "192.168.1.1",
+      transport,
+      allowEphemeralSnapshots: true,
+    });
+    await expect(
+      unconfiguredAgent.executeVerifiedFix({
+        package: pkg,
+        consent_token: "aaaaaaaa",
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // 2. Short consentSecret (< 32 bytes) rejected fail-closed at construction
+    expect(
+      () =>
+        createConsentTokenIssuer({
+          secret: "too-short-secret",
+        }),
+    ).toThrow(IoTAgentError);
+
+    // 3. Full HMAC-SHA384 single-use lifecycle with deterministic clock
+    let clockMs = Date.parse("2026-12-09T12:00:00.000Z");
+    const secret = randomBytes(48);
+    const issuer = createConsentTokenIssuer({
+      secret,
+      ttlMs: 30_000,
+      now: () => new Date(clockMs),
+    });
+    const agent = new NetworkSshSnmpAgent({
+      targetHost: "192.168.1.1",
+      transport,
+      consentSecret: secret,
+      allowEphemeralSnapshots: true,
+      now: () => new Date(clockMs),
+    });
+
+    // Forged static string rejected
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: "aaaaaaaa",
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // Wrong package_id token rejected
+    const wrongPkgToken = issuer.issue({
+      package_id: "com.justfixit.router.other",
+      target_id: "192.168.1.1",
+    });
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: wrongPkgToken,
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // Wrong target_id token rejected
+    const wrongTargetToken = issuer.issue({
+      package_id: pkg.package_id,
+      target_id: "192.168.1.99",
+    });
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: wrongTargetToken,
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // Token signed with wrong secret rejected
+    const otherIssuer = createConsentTokenIssuer({
+      secret: randomBytes(48),
+      now: () => new Date(clockMs),
+    });
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: otherIssuer.issue({
+          package_id: pkg.package_id,
+          target_id: "192.168.1.1",
+        }),
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // Tampered MAC rejected
+    const goodToken = issuer.issue({
+      package_id: pkg.package_id,
+      target_id: "192.168.1.1",
+    });
+    const parts = goodToken.split(".");
+    expect(parts).toHaveLength(3);
+    expect(Buffer.from(parts[2], "base64url").length).toBe(48);
+    const flipped = parts[2].slice(0, -1) + (parts[2].endsWith("A") ? "B" : "A");
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: `${parts[0]}.${parts[1]}.${flipped}`,
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // Valid token succeeds ONCE
+    const okRes = await agent.executeVerifiedFix({
+      package: pkg,
+      consent_token: goodToken,
+      user_confirmed: true,
+    });
+    expect(okRes.outcome).toBe("success");
+
+    // Replay of same token MUST fail closed
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: goodToken,
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+
+    // Expired token rejected after advancing clock past TTL
+    const expiringToken = issuer.issue({
+      package_id: pkg.package_id,
+      target_id: "192.168.1.1",
+    });
+    clockMs += 31_000;
+    await expect(
+      agent.executeVerifiedFix({
+        package: pkg,
+        consent_token: expiringToken,
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
+  });
+
+  it("fails closed under ConsentTokenIssuer nonce-map saturation without evicting unexpired nonces (P1-3)", () => {
+    let clockMs = Date.parse("2026-12-09T12:00:00.000Z");
+    const issuer = createConsentTokenIssuer({
+      secret: randomBytes(48),
+      ttlMs: 60_000,
+      maxConsumedNonces: 100,
+      now: () => new Date(clockMs),
+    });
+
+    const consumedTokens: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const tok = issuer.issue({ package_id: "pkg.sat", target_id: "192.168.1.1" });
+      expect(
+        issuer.verifyAndConsume(tok, { package_id: "pkg.sat", target_id: "192.168.1.1" }),
+      ).toBe(true);
+      consumedTokens.push(tok);
+    }
+
+    // 101st unexpired token MUST fail closed while ledger is saturated
+    const overflowToken = issuer.issue({ package_id: "pkg.sat", target_id: "192.168.1.1" });
+    expect(
+      issuer.verifyAndConsume(overflowToken, { package_id: "pkg.sat", target_id: "192.168.1.1" }),
+    ).toBe(false);
+
+    // Previously consumed unexpired token #1 MUST NOT have been evicted and MUST NOT replay
+    expect(
+      issuer.verifyAndConsume(consumedTokens[0], {
+        package_id: "pkg.sat",
+        target_id: "192.168.1.1",
+      }),
+    ).toBe(false);
+
+    // Once unexpired entries expire, pruning frees capacity and fresh tokens succeed again
+    clockMs += 61_000;
+    const freshToken = issuer.issue({ package_id: "pkg.sat", target_id: "192.168.1.1" });
+    expect(
+      issuer.verifyAndConsume(freshToken, { package_id: "pkg.sat", target_id: "192.168.1.1" }),
+    ).toBe(true);
+  });
+
+  it("refuses mutating execution without persistent snapshotStore (unless allowEphemeralSnapshots: true) and persists 0600 atomic snapshots across restarts via FileSnapshotStore", async () => {
+    const transport = createMockNetworkTransport();
+    const pkg = buildPackage("com.justfixit.router.persist", [
+      { step: 1, op: "RESTART_NETWORK_INTERFACE", args: { interface: "wan" }, on_fail: "ROLLBACK" },
+    ]);
+
+    // 1. Default without snapshotStore and without allowEphemeralSnapshots fails closed
+    const ephemeralBlockedAgent = new NetworkSshSnmpAgent({
+      targetHost: "192.168.1.1",
+      transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      now: FIXED_NOW,
+    });
+    await expect(
+      ephemeralBlockedAgent.executeVerifiedFix({
+        package: pkg,
+        consent_token: issueTestConsent(pkg.package_id, "192.168.1.1"),
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "SNAPSHOT_REQUIRED" });
+    expect(transport.restartInterface).not.toHaveBeenCalled();
+
+    // 2. Durable FileSnapshotStore: writes atomically with 0600 mode, survives restart, enforces retention
+    const snapDir = join(makeTempDir("iot-snap-store-"), "snapshots");
+    let tick = Date.parse("2026-12-09T10:00:00.000Z");
+    const store1 = new FileSnapshotStore({ directory: snapDir, maxSnapshots: 2 });
+    const agentBeforeRestart = new NetworkSshSnmpAgent({
+      targetHost: "192.168.1.1",
+      transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      snapshotStore: store1,
+      now: () => new Date(tick),
+    });
+
+    const issuer = createConsentTokenIssuer({
+      secret: TEST_CONSENT_SECRET,
+      now: () => new Date(tick),
+    });
+    const res1 = await agentBeforeRestart.executeVerifiedFix({
+      package: pkg,
+      consent_token: issuer.issue({ package_id: pkg.package_id, target_id: "192.168.1.1" }),
+      user_confirmed: true,
+    });
+    expect(res1.outcome).toBe("success");
+    expect(res1.snapshot_id).toBeDefined();
+
+    // Verify 0600 file permissions on POSIX
+    if (process.platform !== "win32") {
+      const snapFilePath = join(snapDir, `${res1.snapshot_id}.json`);
+      const mode = statSync(snapFilePath).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
+
+    // Fresh agent instance (simulating process restart) restores snapshot from FileSnapshotStore
+    const store2 = new FileSnapshotStore({ directory: snapDir, maxSnapshots: 2 });
+    const agentAfterRestart = new NetworkSshSnmpAgent({
+      targetHost: "192.168.1.1",
+      transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      snapshotStore: store2,
+      now: () => new Date(tick),
+    });
+    const rb = await agentAfterRestart.rollback(res1.snapshot_id!);
+    expect(rb.restored).toBe(true);
+    expect(transport.restoreConfig).toHaveBeenCalledWith("192.168.1.1", "uci-config-snapshot-v1");
+
+    // Bounded retention (maxSnapshots: 2) prunes oldest snapshot when 3rd is saved
+    tick += 1_000;
+    const snap2 = await agentAfterRestart.createSnapshot();
+    tick += 1_000;
+    const snap3 = await agentAfterRestart.createSnapshot();
+    const ids = store2.listIds();
+    expect(ids).toHaveLength(2);
+    expect(ids).not.toContain(res1.snapshot_id);
+    expect(ids).toContain(snap2.snapshot_id);
+    expect(ids).toContain(snap3.snapshot_id);
+
+    // Symlinked file planted inside snapshot directory is refused fail-closed on read
+    const outsideDir = makeTempDir("iot-snap-outside-");
+    const outsideFile = join(outsideDir, "evil.json");
+    writeFileSync(outsideFile, JSON.stringify({ snapshot_id: "snap_evil" }), "utf8");
+    symlinkSync(outsideFile, join(snapDir, "snap_evil.json"));
+    expect(store2.get("snap_evil")).toBeUndefined();
+
+    // Broken symlink planted inside snapshot directory throws clean IoTAgentError on save/delete (P2-1)
+    symlinkSync(join(outsideDir, "missing-target.json"), join(snapDir, "snap_broken.json"));
+    expect(store2.get("snap_broken")).toBeUndefined();
+    expect(() =>
+      store2.save({
+        snapshot_id: "snap_broken",
+        device_class: "router",
+        target_id: "192.168.1.1",
+        captured_at: new Date(tick).toISOString(),
+        state: {},
+      }),
+    ).toThrow(IoTAgentError);
+    expect(() => store2.delete("snap_broken")).toThrow(IoTAgentError);
+  });
+
+  it("enforces DNS/mDNS rebinding protection: resolves .local ONCE, rejects non-private IPs, and pins resolved IP to transports", async () => {
+    // Unit checks on isStrictPrivateLanIp
+    expect(isStrictPrivateLanIp("10.0.0.1")).toBe(true);
+    expect(isStrictPrivateLanIp("172.16.0.5")).toBe(true);
+    expect(isStrictPrivateLanIp("192.168.1.20")).toBe(true);
+    expect(isStrictPrivateLanIp("fd12:3456:789a::1")).toBe(true);
+    expect(isStrictPrivateLanIp("fc00::42")).toBe(true);
+
+    // Reject public, loopback, link-local/metadata, IPv4-mapped IPv6
+    for (const forbiddenIp of [
+      "8.8.8.8",
+      "1.1.1.1",
+      "127.0.0.1",
+      "127.0.0.2",
+      "::1",
+      "0.0.0.0",
+      "::",
+      "169.254.169.254",
+      "169.254.10.20",
+      "fe80::1",
+      "::ffff:192.168.1.1",
+      "::ffff:169.254.169.254",
+      "::ffff:a9fe:a9fe",
+      "::ffff:7f00:1",
+      "198.51.100.1",
+      [100, 64, 0, 1].join("."),
+    ]) {
+      expect(isStrictPrivateLanIp(forbiddenIp), `must reject ${forbiddenIp}`).toBe(false);
+      await expect(
+        resolveAndPinLanHost("router.local", async () => [forbiddenIp]),
+        `resolveAndPinLanHost must reject ${forbiddenIp}`,
+      ).rejects.toMatchObject({ code: "INVALID_TARGET_HOST" });
+    }
+
+    // Dual-record answer mixing RFC1918 + metadata/public IP must fail closed
+    await expect(
+      resolveAndPinLanHost("router.local", async () => ["192.168.1.1", "169.254.169.254"]),
+    ).rejects.toMatchObject({ code: "INVALID_TARGET_HOST" });
+
+    // NetworkSshSnmpAgent resolves router.local ONCE per execution and passes pinned IP to all transport calls
+    const netTransport = createMockNetworkTransport();
+    const resolveHost = vi
+      .fn()
+      .mockResolvedValueOnce(["192.168.1.42"])
+      .mockResolvedValue(["8.8.8.8"]); // Subsequent call would simulate rebinding!
+    const netAgent = new NetworkSshSnmpAgent({
+      targetHost: "router.local",
+      transport: netTransport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
+      resolveHost,
+      now: FIXED_NOW,
+    });
+
+    const netPkg = buildPackage("com.justfixit.router.mdns", [
+      { step: 1, op: "CHECK_DEVICE_HEALTH", on_fail: "ABORT" },
+      { step: 2, op: "RESTART_NETWORK_INTERFACE", args: { interface: "wan" }, on_fail: "ROLLBACK" },
+    ]);
+    const netRes = await netAgent.executeVerifiedFix({
+      package: netPkg,
+      consent_token: issueTestConsent(netPkg.package_id, "router.local"),
+      user_confirmed: true,
+    });
+    expect(netRes.outcome).toBe("success");
+    // Resolved strictly ONCE for the entire execution (snapshot + verifyHostKey + steps)
+    expect(resolveHost).toHaveBeenCalledTimes(1);
+    expect(resolveHost).toHaveBeenCalledWith("router.local");
+    // Every transport method received the pinned IP, never raw "router.local"
+    expect(netTransport.verifyHostKey).toHaveBeenCalledWith("192.168.1.42");
+    expect(netTransport.backupConfig).toHaveBeenCalledWith("192.168.1.42");
+    expect(netTransport.getDeviceHealth).toHaveBeenCalledWith("192.168.1.42");
+    expect(netTransport.restartInterface).toHaveBeenCalledWith("192.168.1.42", "wan", 120);
+
+    // Next call sees rebinding to 8.8.8.8 -> fails closed with zero transport calls
+    vi.mocked(netTransport.getDeviceHealth).mockClear();
+    await expect(
+      netAgent.diagnose({ device_class: "router", platform: "openwrt", symptoms: [] }),
+    ).rejects.toMatchObject({ code: "INVALID_TARGET_HOST" });
+    expect(netTransport.getDeviceHealth).not.toHaveBeenCalled();
+
+    // PrinterIppMdnsAgent pins .local hostname in REPAIR_IPP_BINDING and blocks rebinding to metadata IP
+    const printerTransport = createMockPrinterTransport();
+    const printerResolver = vi
+      .fn()
+      .mockResolvedValueOnce(["192.168.1.55"])
+      .mockResolvedValueOnce(["169.254.169.254"]);
+    const printerAgent = new PrinterIppMdnsAgent({
+      defaultPrinterId: "office-laser-1",
+      transport: printerTransport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
+      resolveHost: printerResolver,
+      now: FIXED_NOW,
+    });
+
+    const ippPkg = buildPackage("com.justfixit.printer.mdns-pin", [
+      {
+        step: 1,
+        op: "REPAIR_IPP_BINDING",
+        args: {
+          printer_id: "office-laser-1",
+          ipp_uri: "ipps://office-printer.local:631/ipp/print",
+        },
+        on_fail: "ROLLBACK",
+      },
+    ]);
+    const ippRes = await printerAgent.executeVerifiedFix({
+      package: ippPkg,
+      consent_token: issueTestConsent(ippPkg.package_id, "office-laser-1"),
+      user_confirmed: true,
+    });
+    expect(ippRes.outcome).toBe("success");
+    expect(printerTransport.repairIppBinding).toHaveBeenCalledWith(
+      "office-laser-1",
+      "ipps://192.168.1.55:631/ipp/print",
+    );
+
+    // Rebinding printer .local to 169.254.169.254 fails closed before transport
+    vi.mocked(printerTransport.repairIppBinding).mockClear();
+    await expect(
+      printerAgent.executeVerifiedFix({
+        package: ippPkg,
+        consent_token: issueTestConsent(ippPkg.package_id, "office-laser-1"),
+        user_confirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_TARGET_HOST" });
+    expect(printerTransport.repairIppBinding).not.toHaveBeenCalled();
+  });
+});
+
 describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
   it("enforces RFC1918/ULA/.local LAN-only target hosts and rejects public IPs and malformed IPv6/DNS literals", () => {
     expect(isLocalLanTargetHost("192.168.1.1")).toBe(true);
     expect(isLocalLanTargetHost("10.0.0.1")).toBe(true);
     expect(isLocalLanTargetHost("172.16.4.1")).toBe(true);
     expect(isLocalLanTargetHost("fd12:3456::1")).toBe(true);
-    expect(isLocalLanTargetHost("fe80::1")).toBe(true);
     expect(isLocalLanTargetHost("gateway.local")).toBe(true);
 
+    expect(isLocalLanTargetHost("fe80::1")).toBe(false);
+    expect(isLocalLanTargetHost("fe90::1")).toBe(false);
+    expect(isLocalLanTargetHost("febf::1")).toBe(false);
     expect(isLocalLanTargetHost("8.8.8.8")).toBe(false);
     expect(isLocalLanTargetHost("127.0.0.1")).toBe(false);
     expect(isLocalLanTargetHost("169.254.169.254")).toBe(false);
@@ -435,6 +905,8 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     const agent = new NetworkSshSnmpAgent({
       targetHost: "192.168.1.1",
       transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
       now: FIXED_NOW,
     });
 
@@ -463,7 +935,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     ]);
     const execRes = await agent.executeVerifiedFix({
       package: multiPkg,
-      consent_token: VALID_CONSENT_TOKEN,
+      consent_token: issueTestConsent(multiPkg.package_id, "192.168.1.1"),
       user_confirmed: true,
     });
     expect(execRes.outcome).toBe("success");
@@ -483,7 +955,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: secretPkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(secretPkg.package_id, "192.168.1.1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "SENSITIVE_DATA_REJECTED" });
@@ -496,7 +968,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: badDnsPkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(badDnsPkg.package_id, "192.168.1.1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
@@ -511,7 +983,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: partialMutatePkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(partialMutatePkg.package_id, "192.168.1.1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "SENSITIVE_DATA_REJECTED" });
@@ -524,7 +996,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: injectionPkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(injectionPkg.package_id, "192.168.1.1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
@@ -536,7 +1008,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     ]);
     const rbRes = await agent.executeVerifiedFix({
       package: failPkg,
-      consent_token: VALID_CONSENT_TOKEN,
+      consent_token: issueTestConsent(failPkg.package_id, "192.168.1.1"),
       user_confirmed: true,
     });
     expect(rbRes.outcome).toBe("rollback");
@@ -555,7 +1027,10 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     const agent = new NetworkSshSnmpAgent({
       targetHost: "192.168.1.1",
       transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
       requireExplicitSnapshot: true,
+      now: FIXED_NOW,
     });
     const pkg = buildPackage("com.justfixit.router.explicit-snap", [
       { step: 1, op: "RESTART_NETWORK_INTERFACE", args: { interface: "wan" }, on_fail: "ROLLBACK" },
@@ -564,7 +1039,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: pkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(pkg.package_id, "192.168.1.1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "SNAPSHOT_REQUIRED" });
@@ -574,7 +1049,7 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     const snap = await agent.createSnapshot();
     const res = await agent.executeVerifiedFix({
       package: pkg,
-      consent_token: VALID_CONSENT_TOKEN,
+      consent_token: issueTestConsent(pkg.package_id, "192.168.1.1"),
       user_confirmed: true,
       snapshot_id: snap.snapshot_id,
     });
@@ -585,13 +1060,16 @@ describe("NetworkSshSnmpAgent (Router / Switch / AP)", () => {
     const sigAgent = new NetworkSshSnmpAgent({
       targetHost: "192.168.1.1",
       transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
       verifyPackageSignature: () => false,
+      now: FIXED_NOW,
     });
     vi.mocked(transport.restartInterface).mockClear();
     await expect(
       sigAgent.executeVerifiedFix({
         package: pkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(pkg.package_id, "192.168.1.1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "SIGNATURE_INVALID" });
@@ -612,6 +1090,8 @@ describe("PrinterIppMdnsAgent (Network Printer / Scanner)", () => {
     const agent = new PrinterIppMdnsAgent({
       defaultPrinterId: "office-laser-1",
       transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
       now: FIXED_NOW,
     });
 
@@ -636,7 +1116,7 @@ describe("PrinterIppMdnsAgent (Network Printer / Scanner)", () => {
     ]);
     const res = await agent.executeVerifiedFix({
       package: pkg,
-      consent_token: VALID_CONSENT_TOKEN,
+      consent_token: issueTestConsent(pkg.package_id, "office-laser-1"),
       user_confirmed: true,
     });
     expect(res.outcome).toBe("success");
@@ -663,7 +1143,7 @@ describe("PrinterIppMdnsAgent (Network Printer / Scanner)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: pkgPrinterB,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(pkgPrinterB.package_id, "printer-B"),
         user_confirmed: true,
         snapshot_id: snapA.snapshot_id,
       }),
@@ -678,7 +1158,7 @@ describe("PrinterIppMdnsAgent (Network Printer / Scanner)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: multiTargetPkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(multiTargetPkg.package_id, "printer-A"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "SNAPSHOT_TARGET_MISMATCH" });
@@ -692,6 +1172,8 @@ describe("SmartHomePairingAgent (Smart-Home / Camera Pairing)", () => {
     const agent = new SmartHomePairingAgent({
       defaultDeviceId: "cam-porch-1",
       transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
       now: FIXED_NOW,
     });
 
@@ -721,7 +1203,7 @@ describe("SmartHomePairingAgent (Smart-Home / Camera Pairing)", () => {
     ]);
     const res = await agent.executeVerifiedFix({
       package: pkg,
-      consent_token: VALID_CONSENT_TOKEN,
+      consent_token: issueTestConsent(pkg.package_id, "cam-porch-1"),
       user_confirmed: true,
     });
     expect(res.outcome).toBe("success");
@@ -741,7 +1223,7 @@ describe("SmartHomePairingAgent (Smart-Home / Camera Pairing)", () => {
       await expect(
         agent.executeVerifiedFix({
           package: badPkg,
-          consent_token: VALID_CONSENT_TOKEN,
+          consent_token: issueTestConsent(badPkg.package_id, "cam-porch-1"),
           user_confirmed: true,
         }),
       ).rejects.toMatchObject({ code: "SENSITIVE_DATA_REJECTED" });
@@ -752,6 +1234,7 @@ describe("SmartHomePairingAgent (Smart-Home / Camera Pairing)", () => {
       defaultDeviceId: "ble-sensor-1",
       transport,
       supportsSnapshotRollback: false,
+      consentSecret: TEST_CONSENT_SECRET,
       now: FIXED_NOW,
     });
     expect(noRollbackAgent.getCapabilities().supports_snapshot_rollback).toBe(false);
@@ -783,6 +1266,8 @@ describe("MobileCompanionAgent (iOS / Android Companion)", () => {
     const agent = new MobileCompanionAgent({
       defaultDeviceId: "phone-companion-1",
       transport,
+      consentSecret: TEST_CONSENT_SECRET,
+      allowEphemeralSnapshots: true,
       now: FIXED_NOW,
     });
 
@@ -812,7 +1297,7 @@ describe("MobileCompanionAgent (iOS / Android Companion)", () => {
     ]);
     const res = await agent.executeVerifiedFix({
       package: pkg,
-      consent_token: VALID_CONSENT_TOKEN,
+      consent_token: issueTestConsent(pkg.package_id, "phone-companion-1"),
       user_confirmed: true,
     });
     expect(res.outcome).toBe("success");
@@ -831,7 +1316,7 @@ describe("MobileCompanionAgent (iOS / Android Companion)", () => {
     await expect(
       agent.executeVerifiedFix({
         package: bankPkg,
-        consent_token: VALID_CONSENT_TOKEN,
+        consent_token: issueTestConsent(bankPkg.package_id, "phone-companion-1"),
         user_confirmed: true,
       }),
     ).rejects.toMatchObject({ code: "SENSITIVE_DATA_REJECTED" });

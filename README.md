@@ -5,7 +5,7 @@ catalog signer, JavaScript/TypeScript & Python SDKs, Docker Compose homelab
 starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 > **Status: source preview.** This repository is a curated snapshot of the
-> JustFixIt source, exported from source commit `9c919ec552a6`. Repository
+> JustFixIt source, exported from source commit `891af816759e`. Repository
 > history is not published. See
 > [docs/public/RELEASE_STATUS.md](docs/public/RELEASE_STATUS.md) and
 > [docs/public/SELF_HOSTING.md](docs/public/SELF_HOSTING.md).
