@@ -37,6 +37,41 @@
 export { createCommunityRouter } from "./community-router.js";
 export type { CommunityInferenceClient, CommunityRouterOptions } from "./community-router.js";
 
+// Multi-model OSS fallback router (ADR-021 / FEAT-029)
+export {
+  DEFAULT_OSS_MODEL_POOL,
+  OSS_ROUTER_LIMITS,
+  OssFallbackRouter,
+  OssRouterError,
+  SlidingWindowCircuitBreaker,
+  assertSafeJfxOutput,
+  createOssFallbackRouter,
+  detectUnsafeShellPatterns,
+  isPrivateOrReservedIPv4,
+  isPrivateOrReservedIPv6,
+  readBoundedResponseText,
+  resolveAndValidateOssEndpointHost,
+  validateOssEndpointUrl,
+} from "./oss-router.js";
+export type {
+  CircuitStatus,
+  InferencePrivacyMode,
+  OssCompletionRequest,
+  OssCompletionResponse,
+  OssDnsLookupFn,
+  OssFallbackRouterOptions,
+  OssFetchFn,
+  OssModelEndpoint,
+  OssModelFamily,
+  OssModelLicense,
+  OssRouterErrorCode,
+  OssTaskKind,
+  SelectModelChainOptions,
+  SlidingCircuitBreakerConfig,
+  SlidingCircuitState,
+  TaskComplexity,
+} from "./oss-router.js";
+
 // Types
 export type {
   LlmCapability,

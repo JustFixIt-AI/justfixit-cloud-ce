@@ -11,8 +11,11 @@
  */
 
 import { isIP } from "node:net";
-import { expandHomePrefix, normalizePathForDeniedCheck } from "../config/denied-paths.js";
-import { isSensitivePath } from "../parser.js";
+import {
+  expandHomePrefix,
+  isSensitivePath,
+  normalizePathForDeniedCheck,
+} from "../config/denied-paths.js";
 
 /** Shared translated platform command contract. */
 export interface PlatformCommand {
@@ -183,6 +186,8 @@ const MACOS_NETWORKSETUP_ONEARG_FLAGS = new Set([
   "-getnetworkserviceenabled",
   "-getairportpower",
   "-getairportnetwork",
+  "-getwebproxy",
+  "-getsecurewebproxy",
   "-setdhcp",
   "-setv6automatic",
 ]);
@@ -927,6 +932,12 @@ export function validateSystemToolArgs(
         allowed = isSafeNetworkOperand(args[1]);
       } else if (args.length === 3 && first === "-setairportpower") {
         allowed = isSafeNetworkOperand(args[1]) && ["on", "off"].includes(lowerArgs[2]);
+      } else if (
+        args.length === 3 &&
+        (first === "-setwebproxystate" || first === "-setsecurewebproxystate")
+      ) {
+        // Only disabling a hijacked proxy (`off`) is allowlisted; never permit enabling arbitrary proxies.
+        allowed = isSafeNetworkOperand(args[1]) && lowerArgs[2] === "off";
       } else if (args.length === 3 && first === "-setnetworkserviceenabled") {
         allowed =
           isSafeNetworkOperand(args[1]) &&
@@ -949,8 +960,13 @@ export function validateSystemToolArgs(
     }
     case "pmset": {
       const allowed =
-        (args.length >= 1 && first === "-g") ||
-        (args.length === 2 && lowerArgs[0] === "-a" && lowerArgs[1] === "restoredefaults");
+        (args.length === 1 && first === "-g") ||
+        (args.length === 2 && first === "-g" && /^[a-z0-9]{1,24}$/.test(lowerArgs[1])) ||
+        (args.length === 2 && lowerArgs[0] === "-a" && lowerArgs[1] === "restoredefaults") ||
+        (args.length === 3 &&
+          ["-a", "-b", "-c"].includes(lowerArgs[0]) &&
+          lowerArgs[1] === "lowpowermode" &&
+          (lowerArgs[2] === "0" || lowerArgs[2] === "1"));
       if (!allowed) {
         throw new Error(`Blocked non-allowlisted pmset arguments: "${args.join(" ")}"`);
       }
@@ -1070,25 +1086,65 @@ export function validateSystemToolArgs(
       break;
     }
     case "systemctl": {
-      const allowed = [
-        "status",
-        "is-active",
-        "is-enabled",
-        "start",
-        "stop",
-        "restart",
-        "reload",
-        "enable",
-        "disable",
-        "daemon-reload",
-        "list-units",
-        "list-unit-files",
-      ];
-      if (!allowed.includes(first)) {
-        throw new Error(`Blocked non-allowlisted systemctl subcommand: "${args[0] ?? ""}"`);
-      }
       if (args.some((a) => a.includes("/") || a.includes("\\") || a.includes(".."))) {
         throw new Error("Blocked path argument in systemctl invocation");
+      }
+      // Exact parity with Rust `command_whitelist.rs`: pin zero-operand verbs
+      // (`--failed`, `daemon-reload`) to arity 1 so GNU getopt_long cannot
+      // smuggle another verb (`--failed poweroff`), and reject arbitrary flags
+      // (`-H`, `--host=`, `-M`, `--root`, `--now`).
+      const SAFE_UNIT_RE = /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$/;
+      const isSafeUnit = (u: string): boolean =>
+        SAFE_UNIT_RE.test(u) && !u.includes("..") && !u.startsWith("-");
+
+      let allowed = false;
+      if (first === "--failed" || first === "daemon-reload") {
+        allowed = args.length === 1;
+      } else if (first === "list-units" || first === "list-unit-files") {
+        allowed =
+          args.length === 1 || (args.length === 2 && lowerArgs[1] === "--no-pager");
+      } else if (first === "reset-failed") {
+        allowed =
+          args.length === 1 ||
+          (args.length === 2 && isSafeUnit(args[1])) ||
+          (args.length === 3 && args[1] === "--" && isSafeUnit(args[2]));
+      } else if (
+        [
+          "status",
+          "is-active",
+          "is-enabled",
+          "start",
+          "stop",
+          "restart",
+          "reload",
+          "enable",
+          "disable",
+        ].includes(first)
+      ) {
+        const isReadonly = ["status", "is-active", "is-enabled"].includes(first);
+        let seenDoubleDash = false;
+        let units = 0;
+        let valid = true;
+        for (const arg of args.slice(1)) {
+          if (!seenDoubleDash && arg === "--") {
+            seenDoubleDash = true;
+            continue;
+          }
+          if (!seenDoubleDash && isReadonly && arg.toLowerCase() === "--no-pager") {
+            continue;
+          }
+          if (isSafeUnit(arg)) {
+            units += 1;
+          } else {
+            valid = false;
+            break;
+          }
+        }
+        allowed = valid && units > 0;
+      }
+
+      if (!allowed) {
+        throw new Error(`Blocked non-allowlisted systemctl arguments: "${args.join(" ")}"`);
       }
       break;
     }

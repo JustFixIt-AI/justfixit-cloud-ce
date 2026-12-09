@@ -191,3 +191,109 @@ export function normalizePathForDeniedCheck(raw: string): string {
   }
   return parts.join("/");
 }
+
+/**
+ * Returns normalized candidates for deny checks:
+ *   - Expands leading `~` / `$HOME` to the concrete home directory.
+ *   - Unwraps macOS `/private/` aliases (`/private/etc/...` -> `/etc/...`).
+ *   - Maps `/users/<any>/<rest>` and `/home/<any>/<rest>` to `~/<rest>` so
+ *     home-relative entries in `denied_read_paths` (e.g. `~/.aws/credentials`,
+ *     `~/.ssh`) catch concrete paths for ANY local user, not only `os.homedir()`.
+ */
+function deniedPathCandidates(filePath: string): string[] {
+  const expanded = expandHomePrefix(filePath);
+  const normalized = normalizePathForDeniedCheck(expanded);
+  const candidates = new Set<string>([normalized]);
+  const rawNorm = normalizePathForDeniedCheck(filePath);
+  candidates.add(rawNorm);
+
+  if (normalized.startsWith("/private/")) {
+    candidates.add(normalized.slice("/private".length));
+  }
+  const userHomeMatch = /^\/(?:users|home)\/[^/]+(\/.*)?$/.exec(normalized);
+  if (userHomeMatch) {
+    const rest = userHomeMatch[1] ?? "";
+    candidates.add(rest ? `~${rest}` : "~");
+  }
+  return [...candidates];
+}
+
+/** Returns true if the path matches the base deny-list. */
+export function isDeniedPath(filePath: string): boolean {
+  const config = getDeniedPathsConfig();
+  const candidates = deniedPathCandidates(filePath);
+  return config.denied_paths.some((d) => {
+    const norm = normalizePathForDeniedCheck(expandHomePrefix(d));
+    return candidates.some((c) => c === norm || c.startsWith(norm + "/"));
+  });
+}
+
+/**
+ * Returns true if the path is sensitive for read operations.
+ * Checks the base deny list plus read-specific paths, extensions, and filenames.
+ */
+export function isSensitivePath(filePath: string): boolean {
+  // Base deny list
+  if (isDeniedPath(filePath)) {
+    return true;
+  }
+
+  const config = getDeniedPathsConfig();
+  const candidates = deniedPathCandidates(filePath);
+
+  // Read-specific denied paths (with wildcard support and home-dir expansion)
+  for (const denied of config.denied_read_paths) {
+    const deniedForms = new Set<string>([
+      normalizePathForDeniedCheck(denied),
+      normalizePathForDeniedCheck(expandHomePrefix(denied)),
+    ]);
+
+    for (const normDenied of deniedForms) {
+      if (normDenied.includes("*")) {
+        // Simple wildcard match: split on *, check prefix + suffix
+        const parts = normDenied.split("*");
+        if (parts.length === 2) {
+          const [prefix, suffix] = parts;
+          for (const normalized of candidates) {
+            if (normalized.startsWith(prefix)) {
+              const remainder = normalized.slice(prefix.length);
+              const slashPos = remainder.indexOf("/");
+              if (slashPos >= 0) {
+                const afterSegment = remainder.slice(slashPos);
+                if (afterSegment === suffix || afterSegment.startsWith(suffix + "/")) {
+                  return true;
+                }
+              } else if (suffix === "" || remainder === suffix.replace(/^\//, "")) {
+                return true;
+              }
+            }
+          }
+        }
+      } else if (
+        candidates.some((normalized) => normalized === normDenied || normalized.startsWith(normDenied + "/"))
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // File extension patterns (use normalized path so trailing slashes or `/.` cannot hide filenames)
+  const primary = candidates[0];
+  const filename = primary.split("/").pop() ?? primary;
+  const filenameLower = filename.toLowerCase();
+
+  for (const ext of config.denied_read_extensions) {
+    if (filenameLower.endsWith(ext)) {
+      return true;
+    }
+  }
+
+  // Filename patterns
+  for (const name of config.denied_read_filenames) {
+    if (filenameLower === name.toLowerCase()) {
+      return true;
+    }
+  }
+
+  return false;
+}

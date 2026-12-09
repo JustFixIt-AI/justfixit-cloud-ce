@@ -170,11 +170,23 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
     }
 
     // ── Software ──
+    // Pin WinGet install/upgrade/repair to `--exact --source winget --disable-interactivity`
+    // so a rogue custom WinGet source or substring match cannot hijack resolution (BUG-035).
     case "INSTALL_PACKAGE": {
       const id = validateIdentifier(op.args[0], "package id");
       return {
         executable: "winget.exe",
-        args: ["install", "--id", id, "--silent", "--accept-package-agreements"],
+        args: [
+          "install",
+          "--id",
+          id,
+          "--exact",
+          "--source",
+          "winget",
+          "--silent",
+          "--accept-package-agreements",
+          "--disable-interactivity",
+        ],
         elevated: true,
       };
     }
@@ -190,7 +202,17 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
       const id = validateIdentifier(op.args[0], "package id");
       return {
         executable: "winget.exe",
-        args: ["upgrade", "--id", id, "--silent", "--accept-package-agreements"],
+        args: [
+          "upgrade",
+          "--id",
+          id,
+          "--exact",
+          "--source",
+          "winget",
+          "--silent",
+          "--accept-package-agreements",
+          "--disable-interactivity",
+        ],
         elevated: true,
       };
     }
@@ -198,7 +220,17 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
       const id = validateIdentifier(op.args[0], "package id");
       return {
         executable: "winget.exe",
-        args: ["repair", "--id", id, "--silent", "--accept-package-agreements"],
+        args: [
+          "repair",
+          "--id",
+          id,
+          "--exact",
+          "--source",
+          "winget",
+          "--silent",
+          "--accept-package-agreements",
+          "--disable-interactivity",
+        ],
         elevated: true,
       };
     }

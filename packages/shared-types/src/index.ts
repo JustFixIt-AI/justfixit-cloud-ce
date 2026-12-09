@@ -167,16 +167,62 @@ export interface JfxMetadata {
   tier?: PackageTier;
 }
 
+/**
+ * Hybrid post-quantum + CNSA 2.0 classical dual-signature envelope (`ADR-019` / `FEAT-016`).
+ *
+ * Both `p384_sig` (ECDSA P-384 / SHA-384 ASN.1 DER) and `ml_dsa_87_sig`
+ * (NIST FIPS 204 ML-DSA-87, 4,627 bytes) sign the exact same domain-separated
+ * input `DOMAIN_PREFIX || payload_bytes`. Verifiers enforce mandatory
+ * conjunction: BOTH signatures must verify.
+ */
+export interface SignatureEnvelopeV2 {
+  sig_version: 2;
+  hybrid_alg: "ml-dsa-87+ecdsa-p384-sha384";
+  key_id: string;
+  digest_alg: "sha384";
+  /** Standard base64-encoded ASN.1 DER ECDSA P-384 / SHA-384 signature. */
+  p384_sig: string;
+  /** Standard base64-encoded 4,627-byte NIST FIPS 204 ML-DSA-87 signature. */
+  ml_dsa_87_sig: string;
+}
+
+/**
+ * Trusted public key material for verifying a {@link SignatureEnvelopeV2}.
+ *
+ * - `p384_spki_b64`: standard base64-encoded 120-byte DER SubjectPublicKeyInfo
+ *   for ECDSA P-384 (`secp384r1`), consisting of the fixed 23-byte SPKI header
+ *   (`3076301006072a8648ce3d020106052b81040022036200`) followed by the 97-byte
+ *   uncompressed SEC1 point (`0x04 || X(48) || Y(48)`).
+ * - `ml_dsa_87_pub_b64`: standard base64-encoded raw 2,592-byte NIST FIPS 204
+ *   ML-DSA-87 public key.
+ */
+export interface HybridPublicKeyV2 {
+  key_id: string;
+  p384_spki_b64: string;
+  ml_dsa_87_pub_b64: string;
+}
+
 export interface JfxSignatures {
   vendor?: JfxSignature;
   platform?: JfxSignature;
   content_hash: string;
+  /**
+   * Optional SHA-384 canonical content hash (`sha384:<96-hex>`) over RFC 8785
+   * JCS canonical package content minus `signatures` (`ADR-019` Phase 2).
+   */
+  content_hash_sha384?: string;
   /**
    * Signature algorithm. For the v1 contract this is always `"ed25519"`
    * (the verifier never dispatches on this field — Ed25519 is fixed by policy).
    * See docs/architecture/SIGNATURE_CONTRACT.md.
    */
   signature_format?: "ed25519" | "rsa-sha256" | "sigstore";
+  /**
+   * Optional hybrid post-quantum (`ML-DSA-87 + ECDSA P-384 / SHA-384`) v2
+   * dual-signature envelope (`ADR-019` Phase 2). Additive alongside v1 Ed25519
+   * during transition so v1-only agents continue working without breakage.
+   */
+  v2?: SignatureEnvelopeV2;
 }
 
 export interface JfxSignature {
@@ -329,14 +375,64 @@ export interface PackageScore {
   trust_level: TrustLevel;
 }
 
-// ─── API Authentication ─────────────────────────────────────────
+// ─── API Authentication & RBAC ──────────────────────────────────
+
+import type { Role } from "./rbac.js";
+
+/** Canonical subscription tiers recognized across Firebase custom claims and API auth. */
+export const ALL_TIERS = ["free", "pro", "family", "msp", "enterprise"] as const;
+
+export type SubscriptionTier = (typeof ALL_TIERS)[number];
+
+const TIER_SET: ReadonlySet<string> = new Set<string>(ALL_TIERS);
+
+/** Type guard: true iff `value` is a recognized canonical subscription tier. */
+export function isValidTier(value: unknown): value is SubscriptionTier {
+  return typeof value === "string" && TIER_SET.has(value);
+}
 
 export interface ApiUser {
   uid: string;
   email: string;
-  role: "user" | "vendor" | "contributor" | "admin";
-  tier: "free" | "pro" | "enterprise";
+  role: Role;
+  tier: SubscriptionTier;
+  /** Verified organization scope claim (required for `msp_admin`). */
+  org_id?: string;
+  /** Verified family scope claim (required for `family_admin`). */
+  family_id?: string;
+  /** Verified Firebase OAuth sign-in provider (e.g. `google.com`, `github.com`, `microsoft.com`, `password`). */
+  auth_provider?: string;
+  /** True only when Firebase Auth JWT explicitly verified the user's email address. */
+  email_verified?: boolean;
 }
+
+export {
+  ALL_ROLES,
+  ALL_PERMISSIONS,
+  ROLE_PERMISSIONS,
+  ROLE_DEFINITIONS,
+  isValidRole,
+  getPermissionsForRole,
+  hasPermission,
+  hasAllPermissions,
+  hasAnyPermission,
+  requiresOrgScope,
+  requiresFamilyScope,
+  canAssignRole,
+  canAccessAdminConsole,
+} from "./rbac.js";
+export type {
+  Role,
+  Permission,
+  RoleDefinition,
+  MemberStatus,
+  RbacMember,
+  JfxSubmissionStatus,
+  JfxSubmission,
+  AuditActionType,
+  RbacAuditEntry,
+  OpsRuntimeConfig,
+} from "./rbac.js";
 
 // ─── Collection Manifest (re-export) ─────────────────────────────
 
@@ -349,3 +445,33 @@ export {
   validatePayloadPrivacy,
 } from "./collection-manifest.js";
 export type { DataClassification, FieldRule } from "./collection-manifest.js";
+
+// ─── Pluggable ExecutionAgent Contract (FEAT-026) ────────────────
+
+export {
+  DEVICE_CLASSES,
+  AGENT_TRANSPORTS,
+  AGENT_PLATFORMS,
+  IOT_DEVICE_JFX_OPS,
+  DISALLOWED_UNCONSTRAINED_OPS,
+  isValidDeviceClass,
+  isValidAgentTransport,
+  isValidAgentPlatform,
+  isKnownDeviceJfxOp,
+  isDisallowedArbitraryShellOp,
+} from "./execution-agent.js";
+export type {
+  DeviceClass,
+  AgentTransport,
+  AgentPlatform,
+  DeviceJfxOperationDefinition,
+  AgentCapabilityDeclaration,
+  ExecutionAgentDescriptor,
+  AgentCapabilityCard,
+  AgentDiagnosisRequest,
+  AgentFixProposal,
+  AgentExecutionRequest,
+  AgentRollbackRequest,
+  AgentRollbackResult,
+  ExecutionAgent,
+} from "./execution-agent.js";

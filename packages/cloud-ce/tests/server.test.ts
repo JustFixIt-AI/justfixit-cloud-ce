@@ -196,12 +196,27 @@ describe("JustFixIt Cloud CE server", () => {
       // Static catalog + ETag 304
       const catResp = await fetch(`${srv.baseUrl}/catalog.json`);
       expect(catResp.status).toBe(200);
+      const catBytes = Buffer.from(await catResp.arrayBuffer());
       const etag = catResp.headers.get("etag");
       expect(etag).toBeTruthy();
       const cat304 = await fetch(`${srv.baseUrl}/catalog.json`, {
         headers: { "If-None-Match": etag! },
       });
       expect(cat304.status).toBe(304);
+
+      // Detached Ed25519 signature at /catalog.json.sig (ADR-018, BUG-045)
+      const sigResp = await fetch(`${srv.baseUrl}/catalog.json.sig`);
+      expect(sigResp.status).toBe(200);
+      expect(sigResp.headers.get("content-type")).toContain("text/plain");
+      const sigEtag = sigResp.headers.get("etag");
+      expect(sigEtag).toBeTruthy();
+      const sigHex = (await sigResp.text()).trim();
+      expect(sigHex).toMatch(/^[0-9a-f]{128}$/);
+      expect(verifyArtifactBytes(catBytes, sigHex, kp.publicKeyHex)).toBe(true);
+      const sig304 = await fetch(`${srv.baseUrl}/catalog.json.sig`, {
+        headers: { "If-None-Match": sigEtag! },
+      });
+      expect(sig304.status).toBe(304);
 
       // Static package download + traversal rejection
       const pkgOk = await fetch(
@@ -323,6 +338,31 @@ describe("JustFixIt Cloud CE server", () => {
         total: 1,
         counts: { success: 1, failure: 0, partial: 0, rollback: 0 },
       });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("returns 404 on GET /catalog.json.sig when absent or when symlinked outside catalogDir (BUG-045)", async () => {
+    const src = makeTempDir("jfx-unsigned-src-");
+    const cat = makeTempDir("jfx-unsigned-cat-");
+    writeSampleJfx(src);
+    // Build unsigned catalog (no catalog.json.sig written)
+    buildSignedCatalog(src, cat);
+
+    const srv = await startServer({ catalogDir: cat, allowAnonymous: true });
+    try {
+      const missingResp = await fetch(`${srv.baseUrl}/catalog.json.sig`);
+      expect(missingResp.status).toBe(404);
+
+      // Planting a symlink at catalog.json.sig pointing outside catalogDir must still fail closed (404)
+      const outside = makeTempDir("jfx-sig-escape-");
+      const secretSig = join(outside, "secret.sig");
+      writeFileSync(secretSig, "aa".repeat(64), "utf8");
+      symlinkSync(secretSig, join(cat, "catalog.json.sig"));
+
+      const symlinkResp = await fetch(`${srv.baseUrl}/catalog.json.sig`);
+      expect(symlinkResp.status).toBe(404);
     } finally {
       await srv.close();
     }

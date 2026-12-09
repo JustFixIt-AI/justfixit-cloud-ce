@@ -21,6 +21,7 @@ pnpm install
 
 ```bash
 pnpm --filter @justfixit/shared-types build
+pnpm --filter @justfixit/signing build
 pnpm --filter @justfixit/ai-providers build
 pnpm --filter @justfixit/jfx-lang build
 pnpm --filter @justfixit/sdk build

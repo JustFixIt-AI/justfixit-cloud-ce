@@ -31,7 +31,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build
-        run: pnpm --filter @justfixit/shared-types --filter @justfixit/ai-providers --filter @justfixit/jfx-lang --filter @justfixit/sdk --filter @justfixit/cloud-ce build
+        run: pnpm --filter @justfixit/shared-types --filter @justfixit/ai-providers --filter @justfixit/signing --filter @justfixit/jfx-lang --filter @justfixit/sdk --filter @justfixit/cloud-ce build
       - name: Test
         run: pnpm --filter @justfixit/sdk --filter @justfixit/cloud-ce test
 

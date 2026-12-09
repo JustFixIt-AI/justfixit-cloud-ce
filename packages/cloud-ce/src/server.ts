@@ -334,6 +334,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     rootReal: string,
     filePath: string,
     cacheControl: string,
+    contentType: string = "application/json; charset=utf-8",
   ): void {
     const bytes = readContainedRegularFile(
       rootReal,
@@ -355,7 +356,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       return;
     }
     res.writeHead(200, {
-      "Content-Type": "application/json; charset=utf-8",
+      "Content-Type": contentType,
       "Content-Length": bytes.length,
       ETag: etag,
       "Cache-Control": cacheControl,
@@ -497,6 +498,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     <ul>
       <li><code>GET /health</code></li>
       <li><code>GET /catalog.json</code></li>
+      <li><code>GET /catalog.json.sig</code></li>
       <li><code>GET /packages/:id/:version.jfx</code></li>
       <li><code>POST /api/v1/diagnose</code></li>
       <li><code>GET /api/v1/search?q=...</code></li>
@@ -527,6 +529,19 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           catalogRootReal,
           join(catalogRootReal, "catalog.json"),
           "public, max-age=60, must-revalidate",
+        );
+        return;
+      }
+
+      // Detached Ed25519 signature for catalog.json (ADR-018, BUG-045)
+      if (method === "GET" && pathname === "/catalog.json.sig" && catalogRootReal) {
+        serveStaticCatalogFile(
+          req,
+          res,
+          catalogRootReal,
+          join(catalogRootReal, "catalog.json.sig"),
+          "public, max-age=60, must-revalidate",
+          "text/plain; charset=utf-8",
         );
         return;
       }

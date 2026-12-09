@@ -7,26 +7,27 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
-    "build:rust": "cd rust && cargo build --release",
+    "build:rust": "cd ../local-agent && cargo build --release -p justfixit-jfx --bin jfx-validate",
     "test": "vitest run",
-    "test:rust": "cd rust && cargo test",
+    "test:rust": "cd ../local-agent && cargo test -p justfixit-jfx",
     "test:watch": "vitest",
     "clean": "rm -rf dist",
     "cli": "node --import tsx/esm src/cli.ts",
     "justfix": "node --import tsx/esm src/justfix.ts",
     "lint": "eslint src/ tests/ --max-warnings 0",
-    "lint:rust": "cd rust && cargo clippy -- -D warnings"
+    "lint:rust": "cd ../local-agent && cargo clippy -p justfixit-jfx --all-targets -- -D warnings"
   },
   "dependencies": {
     "@justfixit/shared-types": "workspace:*",
+    "@justfixit/signing": "workspace:*",
     "canonicalize": "^2.0.0",
     "zod": "^3.23.0"
   },
   "devDependencies": {
     "@justfixit/ai-providers": "workspace:*",
     "@types/node": "^22.0.0",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.0",
-    "vitest": "^2.0.0"
+    "vitest": "^5.1.2"
   }
 }

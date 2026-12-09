@@ -10,12 +10,17 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./generated": {
+      "types": "./dist/generated/index.d.ts",
+      "import": "./dist/generated/index.js"
     }
   },
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
-    "lint": "eslint src/ --max-warnings 0"
+    "lint": "eslint src/ --ignore-pattern 'src/generated/**' --max-warnings 0",
+    "sync:types": "cd ../local-agent && cargo test -p justfixit-types --features ts-export export_bindings"
   },
   "devDependencies": {
     "typescript": "^5.7.0"

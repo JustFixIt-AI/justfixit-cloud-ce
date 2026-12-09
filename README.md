@@ -5,7 +5,7 @@ catalog signer, JavaScript/TypeScript & Python SDKs, Docker Compose homelab
 starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 > **Status: source preview.** This repository is a curated snapshot of the
-> JustFixIt source, exported from source commit `3a2a632cccfc`. Repository
+> JustFixIt source, exported from source commit `9c919ec552a6`. Repository
 > history is not published. See
 > [docs/public/RELEASE_STATUS.md](docs/public/RELEASE_STATUS.md) and
 > [docs/public/SELF_HOSTING.md](docs/public/SELF_HOSTING.md).
@@ -36,6 +36,25 @@ public Apache-2.0 GitHub repositories plus an optional managed cloud service:
 | Managed Repair API & Console | not open source | Optional commercial cloud (`api.justfixit.ai`, `console.justfixit.ai`, `justfixit.ai/downloads`). |
 
 ![JustFixIt.AI Open-Core Ecosystem Architecture](docs/public/images/justfixit-ecosystem-architecture.jpg)
+
+```mermaid
+flowchart TB
+  classDef device fill:#0f2922,stroke:#10b981,stroke-width:1.5px,color:#ecfdf5
+  classDef boundary fill:#0c2238,stroke:#38bdf8,stroke-width:2px,color:#e0f2fe
+  classDef cloud fill:#2c1e0c,stroke:#f59e0b,stroke-width:1.5px,color:#fef3c7
+  classDef llm fill:#221338,stroke:#a78bfa,stroke-width:1.5px,color:#f3e8ff
+
+  Agent["User Device: justfixit-agent (SQLite · LanceDB · VSS/APFS)"]:::device
+  Gate["Typed Egress Filter (Structured API Path) + Ed25519 Trust Anchor"]:::boundary
+  CE["justfixit-cloud-ce (Docker / BYO-GCP Free Tier · /api/v1/*)"]:::cloud
+  Catalog[("BYO Ed25519 Signed JFX Catalog")]:::cloud
+  Ollama["Optional Local Ollama / BYOK LLM (Unsigned Candidates)"]:::llm
+
+  Agent <-->|"HTTPS /api/v1/* (TransmittableSystemState)"| Gate
+  Gate <-->|"Certified Signed JFX"| CE
+  CE <--> Catalog
+  CE -.->|"Catalog Miss"| Ollama
+```
 
 ## Quick start (3 ways to run)
 

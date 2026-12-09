@@ -605,6 +605,54 @@ describe("Fail-closed argument validation across all three translators", () => {
       translateToWindows({ type: "SET_PERMISSIONS", args: ["/reset", "Users:F"] }),
     ).toThrow(/leading '\/' rejected/);
   });
+
+  it("pins Windows WinGet install/upgrade/repair to --exact --source winget --disable-interactivity (BUG-035)", () => {
+    expect(translateToWindows({ type: "INSTALL_PACKAGE", args: ["Malwarebytes.AdwCleaner"] })).toEqual({
+      executable: "winget.exe",
+      args: [
+        "install",
+        "--id",
+        "Malwarebytes.AdwCleaner",
+        "--exact",
+        "--source",
+        "winget",
+        "--silent",
+        "--accept-package-agreements",
+        "--disable-interactivity",
+      ],
+      elevated: true,
+    });
+    expect(translateToWindows({ type: "UPDATE_PACKAGE", args: ["Piriform.CCleaner"] })).toEqual({
+      executable: "winget.exe",
+      args: [
+        "upgrade",
+        "--id",
+        "Piriform.CCleaner",
+        "--exact",
+        "--source",
+        "winget",
+        "--silent",
+        "--accept-package-agreements",
+        "--disable-interactivity",
+      ],
+      elevated: true,
+    });
+    expect(translateToWindows({ type: "REPAIR_PACKAGE", args: ["BleachBit.BleachBit"] })).toEqual({
+      executable: "winget.exe",
+      args: [
+        "repair",
+        "--id",
+        "BleachBit.BleachBit",
+        "--exact",
+        "--source",
+        "winget",
+        "--silent",
+        "--accept-package-agreements",
+        "--disable-interactivity",
+      ],
+      elevated: true,
+    });
+  });
 });
 
 describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed (BUG-003 QA follow-up)", () => {
@@ -672,9 +720,26 @@ describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed 
       [translateToLinux, ["journalctl", "-D /tmp/evil"]],
       [translateToLinux, ["lsblk", "/dev/sda"]],
       [translateToLinux, ["uname", "-a -r"]],
+      // BUG-026: pmset -g Rust parity (at most 1 safe alphanumeric sub-query <= 24 chars)
+      [translateToMacos, ["pmset", "-g batt extra"]],
+      [translateToMacos, ["pmset", "-g -a"]],
+      [translateToMacos, ["pmset", "-g batt;whoami"]],
+      [translateToMacos, ["pmset", `-g ${"a".repeat(25)}`]],
+      [translateToMacos, ["pmset", "-g batt/sub"]],
     ];
     for (const [translate, args] of blocked) {
       expect(() => translate({ type: "RUN_SYSTEM_TOOL", args }), args.join(" ")).toThrow();
+    }
+  });
+
+  it("BUG-026: accepts safe pmset -g and single alphanumeric pmset -g <subquery> forms", () => {
+    for (const args of [
+      ["pmset", "-g"],
+      ["pmset", "-g batt"],
+      ["pmset", "-g custom"],
+      ["pmset", "-g", "therm"],
+    ]) {
+      expect(() => translateToMacos({ type: "RUN_SYSTEM_TOOL", args }), args.join(" ")).not.toThrow();
     }
   });
 });

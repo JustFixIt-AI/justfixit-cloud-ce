@@ -16,17 +16,24 @@ export type { PackageValidationResult, PackageValidationError } from "./validato
 export { parseOperation, validateOperation, parseAndValidate } from "./parser.js";
 export type { JFXOperation, ValidationResult, OnFail } from "./parser.js";
 
-// ── Signature verification (Ed25519, canonical contract) ──
+// ── Signature verification (Ed25519 v1 + Hybrid ML-DSA-87/P-384 v2) ──
 export {
+  computeCanonicalPackageBytes,
   computeContentHash,
+  computeCanonicalContentHashSha384,
   signContentHash,
   verifyEd25519,
   verifyPackage,
+  signPackageHybridV2,
+  verifyPackageHybridV2,
   derivePublicKeyHex,
   isHexSignature,
   verifyContentHash,
 } from "./signature.js";
-export type { VerificationResult } from "./signature.js";
+export type {
+  VerificationResult,
+  HybridVerificationResultV2,
+} from "./signature.js";
 
 // ── Interpreter ──
 export { createInterpreter } from "./interpreter.js";

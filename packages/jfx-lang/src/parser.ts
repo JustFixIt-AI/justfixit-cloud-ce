@@ -13,13 +13,20 @@ import {
   type Platform,
 } from "./operations/index.js";
 import {
-  expandHomePrefix,
-  getDeniedPathsConfig,
-  normalizePathForDeniedCheck,
+  isSensitivePath,
 } from "./config/denied-paths.js";
+import {
+  isDeniedOrSensitivePath,
+  validatePathArg,
+  validateWindowsRegistryPath,
+} from "./platform/validate.js";
 
-// Re-export config loader so consumers can customize the policy
-export { loadDeniedPathsConfig, resetDeniedPathsConfig } from "./config/denied-paths.js";
+// Re-export config loader and sensitive-path helper so consumers keep the same public API
+export {
+  isSensitivePath,
+  loadDeniedPathsConfig,
+  resetDeniedPathsConfig,
+} from "./config/denied-paths.js";
 export type { DeniedPathsConfig } from "./config/denied-paths.js";
 
 // ─── Types ───────────────────────────────────────────────────────
@@ -44,112 +51,31 @@ export interface ValidationResult {
   errors: string[];
 }
 
-// ─── Safety deny-lists (loaded from config module) ───────────────
+// ─── Validation helpers ──────────────────────────────────────────
 
 /**
- * Returns normalized candidates for deny checks:
- *   - Expands leading `~` / `$HOME` to the concrete home directory.
- *   - Unwraps macOS `/private/` aliases (`/private/etc/...` -> `/etc/...`).
- *   - Maps `/users/<any>/<rest>` and `/home/<any>/<rest>` to `~/<rest>` so
- *     home-relative entries in `denied_read_paths` (e.g. `~/.aws/credentials`,
- *     `~/.ssh`) catch concrete paths for ANY local user, not only `os.homedir()`.
+ * Validate a mutating/target filesystem path operand against both the base/exact
+ * denied roots and sensitive-path/traversal policies (`isDeniedOrSensitivePath` +
+ * `validatePathArg`).
  */
-function deniedPathCandidates(filePath: string): string[] {
-  const expanded = expandHomePrefix(filePath);
-  const normalized = normalizePathForDeniedCheck(expanded);
-  const candidates = new Set<string>([normalized]);
-  const rawNorm = normalizePathForDeniedCheck(filePath);
-  candidates.add(rawNorm);
-
-  if (normalized.startsWith("/private/")) {
-    candidates.add(normalized.slice("/private".length));
+function validateFilePathOperand(
+  opType: string,
+  target: string | undefined,
+  errors: string[],
+): void {
+  if (typeof target !== "string" || target.length === 0) {
+    errors.push(`${opType}: missing required path argument`);
+    return;
   }
-  const userHomeMatch = /^\/(?:users|home)\/[^/]+(\/.*)?$/.exec(normalized);
-  if (userHomeMatch) {
-    const rest = userHomeMatch[1] ?? "";
-    candidates.add(rest ? `~${rest}` : "~");
+  if (isDeniedOrSensitivePath(target)) {
+    errors.push(`${opType}: path "${target}" is on the deny-list`);
+    return;
   }
-  return [...candidates];
-}
-
-/** Returns true if the path matches the base deny-list. */
-function isDeniedPath(filePath: string): boolean {
-  const config = getDeniedPathsConfig();
-  const candidates = deniedPathCandidates(filePath);
-  return config.denied_paths.some((d) => {
-    const norm = normalizePathForDeniedCheck(expandHomePrefix(d));
-    return candidates.some((c) => c === norm || c.startsWith(norm + "/"));
-  });
-}
-
-/**
- * Returns true if the path is sensitive for read operations.
- * Checks the base deny list plus read-specific paths, extensions, and filenames.
- */
-export function isSensitivePath(filePath: string): boolean {
-  // Base deny list
-  if (isDeniedPath(filePath)) {
-    return true;
+  try {
+    validatePathArg(target);
+  } catch (e: unknown) {
+    errors.push(`${opType}: ${e instanceof Error ? e.message : String(e)}`);
   }
-
-  const config = getDeniedPathsConfig();
-  const candidates = deniedPathCandidates(filePath);
-
-  // Read-specific denied paths (with wildcard support and home-dir expansion)
-  for (const denied of config.denied_read_paths) {
-    const deniedForms = new Set<string>([
-      normalizePathForDeniedCheck(denied),
-      normalizePathForDeniedCheck(expandHomePrefix(denied)),
-    ]);
-
-    for (const normDenied of deniedForms) {
-      if (normDenied.includes("*")) {
-        // Simple wildcard match: split on *, check prefix + suffix
-        const parts = normDenied.split("*");
-        if (parts.length === 2) {
-          const [prefix, suffix] = parts;
-          for (const normalized of candidates) {
-            if (normalized.startsWith(prefix)) {
-              const remainder = normalized.slice(prefix.length);
-              const slashPos = remainder.indexOf("/");
-              if (slashPos >= 0) {
-                const afterSegment = remainder.slice(slashPos);
-                if (afterSegment === suffix || afterSegment.startsWith(suffix + "/")) {
-                  return true;
-                }
-              } else if (suffix === "" || remainder === suffix.replace(/^\//, "")) {
-                return true;
-              }
-            }
-          }
-        }
-      } else if (
-        candidates.some((normalized) => normalized === normDenied || normalized.startsWith(normDenied + "/"))
-      ) {
-        return true;
-      }
-    }
-  }
-
-  // File extension patterns (use normalized path so trailing slashes or `/.` cannot hide filenames)
-  const primary = candidates[0];
-  const filename = primary.split("/").pop() ?? primary;
-  const filenameLower = filename.toLowerCase();
-
-  for (const ext of config.denied_read_extensions) {
-    if (filenameLower.endsWith(ext)) {
-      return true;
-    }
-  }
-
-  // Filename patterns
-  for (const name of config.denied_read_filenames) {
-    if (filenameLower === name.toLowerCase()) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 // ─── Tokenizer helpers ──────────────────────────────────────────
@@ -295,26 +221,31 @@ export function validateOperation(op: JFXOperation): ValidationResult {
     }
   }
 
-  // 4. Safety: No wildcard file deletion
+  // 4. Safety: No wildcard file deletion + deny-list / traversal checks
   if (op.type === "DELETE_FILE") {
     const target = op.args[0] ?? "";
     if (target.includes("*") || target.includes("?")) {
       errors.push("DELETE_FILE: wildcard characters are not allowed in paths");
     }
-    if (isDeniedPath(target)) {
-      errors.push(`DELETE_FILE: path "${target}" is on the deny-list`);
-    }
+    validateFilePathOperand(op.type, target, errors);
   }
 
-  // 5. Safety: File path deny-list for other file ops
-  if (
-    ["COPY_FILE", "MOVE_FILE", "SET_PERMISSIONS"].includes(op.type)
-  ) {
-    for (const arg of op.args) {
-      if (isDeniedPath(arg)) {
-        errors.push(`${op.type}: path "${arg}" is on the deny-list`);
-      }
+  // 5. Safety: File path deny-list / sensitive-path / traversal checks for mutating file ops
+  if (op.type === "COPY_FILE" || op.type === "MOVE_FILE") {
+    validateFilePathOperand(op.type, op.args[0], errors);
+    validateFilePathOperand(op.type, op.args[1], errors);
+  } else if (op.type === "BACKUP_FILE" || op.type === "RESTORE_FILE") {
+    validateFilePathOperand(op.type, op.args[0], errors);
+    if (op.args.length >= 2) {
+      validateFilePathOperand(op.type, op.args[1], errors);
     }
+  } else if (
+    op.type === "CREATE_DIRECTORY" ||
+    op.type === "SET_PERMISSIONS" ||
+    op.type === "SET_PERMISSION" ||
+    op.type === "MODIFY_CONFIG"
+  ) {
+    validateFilePathOperand(op.type, op.args[0], errors);
   }
 
   // 5b. Safety: READ_FILE_CONTENT gets the full sensitive path check
@@ -326,6 +257,25 @@ export function validateOperation(op: JFXOperation): ValidationResult {
           `${op.type}: path "${arg}" is blocked by security policy (sensitive file)`,
         );
       }
+    }
+  }
+
+  // 5c. Safety: Windows registry operations must target a valid local hive
+  // without sensitive security hives (SAM/SECURITY), remote `\\` paths, `..`, or control chars.
+  if (
+    op.type === "SET_REGISTRY" ||
+    op.type === "DELETE_REGISTRY" ||
+    op.type === "READ_REGISTRY" ||
+    op.type === "CHECK_REGISTRY"
+  ) {
+    const regPath =
+      op.type === "CHECK_REGISTRY" && op.args[0]?.toLowerCase() === "exists"
+        ? op.args[1]
+        : op.args[0];
+    try {
+      validateWindowsRegistryPath(regPath);
+    } catch (e: unknown) {
+      errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 

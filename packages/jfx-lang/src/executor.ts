@@ -157,12 +157,16 @@ const EXECUTOR_ARGV_POLICIES: Readonly<Record<string, (a: readonly string[]) => 
       isId(a[4])),
   "winget.exe": (a) =>
     (a.length === 1 && a[0] === "list") ||
-    (a.length === 5 &&
+    (a.length === 9 &&
       ["install", "upgrade", "repair"].includes(a[0]) &&
       a[1] === "--id" &&
       isId(a[2]) &&
-      a[3] === "--silent" &&
-      a[4] === "--accept-package-agreements") ||
+      a[3] === "--exact" &&
+      a[4] === "--source" &&
+      a[5] === "winget" &&
+      a[6] === "--silent" &&
+      a[7] === "--accept-package-agreements" &&
+      a[8] === "--disable-interactivity") ||
     (a.length === 4 && a[0] === "uninstall" && a[1] === "--id" && isId(a[2]) && a[3] === "--silent"),
   // `dpkg -l` only (no `-i <deb>`, `--purge`, etc.).
   dpkg: (a) => a.length === 1 && a[0] === "-l",

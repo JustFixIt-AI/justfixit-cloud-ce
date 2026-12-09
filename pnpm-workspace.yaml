@@ -2,6 +2,7 @@ packages:
   - "packages/cloud-ce"
   - "packages/sdk/javascript"
   - "packages/jfx-lang"
+  - "packages/signing"
   - "packages/shared-types"
   - "packages/ai-providers"
 allowBuilds:

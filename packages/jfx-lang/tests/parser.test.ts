@@ -185,3 +185,87 @@ describe("parseAndValidate", () => {
     expect(validation.valid).toBe(false);
   });
 });
+
+describe("BUG-026: validateOperation path and registry hardening", () => {
+  it("enforces denied/sensitive path and traversal checks on MODIFY_CONFIG, SET_PERMISSION, BACKUP_FILE, RESTORE_FILE, and CREATE_DIRECTORY", () => {
+    const blockedOps = [
+      "MODIFY_CONFIG /etc/sudoers key val",
+      "MODIFY_CONFIG ~/.ssh/config Host *",
+      "MODIFY_CONFIG /tmp/../etc/passwd key val",
+      "SET_PERMISSION /etc/shadow 0644",
+      "SET_PERMISSION ~/.aws/credentials 0600",
+      "SET_PERMISSION /tmp/../etc/hosts 0644",
+      "BACKUP_FILE /etc/shadow /tmp/bak",
+      "BACKUP_FILE /tmp/safe.txt /etc/passwd",
+      "BACKUP_FILE ~/.ssh/id_rsa",
+      "RESTORE_FILE /tmp/bak /etc/shadow",
+      "RESTORE_FILE ~/.ssh/id_rsa /tmp/out",
+      "CREATE_DIRECTORY /etc",
+      "CREATE_DIRECTORY /tmp/../etc/evil",
+      "CREATE_DIRECTORY ~/.ssh/sub",
+    ];
+    for (const line of blockedOps) {
+      const { validation } = parseAndValidate(line);
+      expect(validation.valid, `expected rejection for: ${line}`).toBe(false);
+    }
+
+    const allowedOps = [
+      "MODIFY_CONFIG /tmp/app.conf timeout 30",
+      "SET_PERMISSION /tmp/app.conf 0644",
+      "BACKUP_FILE /Library/Preferences/com.apple.Bluetooth.plist",
+      "RESTORE_FILE /Library/Preferences/com.apple.Bluetooth.plist",
+      "CREATE_DIRECTORY /tmp/justfixit-cache",
+    ];
+    for (const line of allowedOps) {
+      const { validation } = parseAndValidate(line);
+      expect(validation.valid, `expected acceptance for: ${line} (${validation.errors.join("; ")})`).toBe(
+        true,
+      );
+    }
+  });
+
+  it("enforces validateWindowsRegistryPath on SET_REGISTRY, DELETE_REGISTRY, READ_REGISTRY, and CHECK_REGISTRY", () => {
+    const blockedOps = [
+      "SET_REGISTRY HKLM\\SAM\\Domains\\Account Val 1",
+      "SET_REGISTRY HKLM\\SECURITY\\Policy Val 1",
+      "SET_REGISTRY HKEY_LOCAL_MACHINE\\SAM\\Domains Val 1",
+      "SET_REGISTRY HKEY_LOCAL_MACHINE\\SECURITY Val 1",
+      "SET_REGISTRY \\\\remote\\HKLM\\Software\\App Val 1",
+      "SET_REGISTRY HKCU\\Software\\..\\SAM Val 1",
+      "DELETE_REGISTRY HKLM\\SAM",
+      "DELETE_REGISTRY HKLM\\SECURITY\\Secrets",
+      "READ_REGISTRY HKLM\\SAM\\Domains",
+      "READ_REGISTRY HKEY_LOCAL_MACHINE\\SECURITY\\Policy",
+      "CHECK_REGISTRY exists HKLM\\SAM\\Domains",
+      "CHECK_REGISTRY HKLM\\SECURITY",
+      "CHECK_REGISTRY exists \\\\remote\\HKLM\\Software\\App",
+    ];
+    for (const line of blockedOps) {
+      const { validation } = parseAndValidate(line);
+      expect(validation.valid, `expected rejection for: ${line}`).toBe(false);
+    }
+
+    // Control character in registry path must also fail closed
+    expect(
+      validateOperation({
+        type: "SET_REGISTRY",
+        args: ["HKCU\\Software\\App\x00Evil", "Val", "1"],
+      }).valid,
+    ).toBe(false);
+
+    // Valid local hives pass
+    const allowedOps = [
+      "SET_REGISTRY HKCU\\Software\\Microsoft\\Clipboard\\EnableClipboardHistory REG_DWORD 1",
+      "DELETE_REGISTRY HKCU\\Software\\Example\\TempKey",
+      "READ_REGISTRY HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled",
+      "CHECK_REGISTRY exists HKLM\\SOFTWARE\\Microsoft\\Windows Defender",
+      "CHECK_REGISTRY HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ProxyEnable",
+    ];
+    for (const line of allowedOps) {
+      const { validation } = parseAndValidate(line);
+      expect(validation.valid, `expected acceptance for: ${line} (${validation.errors.join("; ")})`).toBe(
+        true,
+      );
+    }
+  });
+});

@@ -1,10 +1,14 @@
 /**
- * JFX Signature Contract v1 (single TS implementation).
- * See docs/architecture/SIGNATURE_CONTRACT.md. Ed25519 over the UTF-8 bytes of
- * the `content_hash` string; signatures are EMITTED as lowercase hex and keys
- * are raw 32-byte hex. Verification accepts hex case-insensitively (a
- * byte-identical uppercase signature must still verify).
- * content_hash = sha256 of RFC 8785 (JCS) canonical content minus signatures.
+ * JFX Signature Contract v1 + v2 Hybrid PQC (`ADR-019` Phase 2 / `FEAT-016`).
+ *
+ * - **v1 (transition):** Ed25519 over the UTF-8 bytes of the `content_hash`
+ *   string (`sha256:<64-hex>` over RFC 8785 JCS canonical content minus
+ *   `signatures`); signatures are emitted as lowercase hex and keys are raw
+ *   32-byte hex. See `docs/architecture/SIGNATURE_CONTRACT.md`.
+ * - **v2 (hybrid PQC):** `ML-DSA-87 (FIPS 204) + ECDSA P-384 (SHA-384)` dual
+ *   signature over `justfixit-jfx-v2\n || canonical_bytes`, paired with
+ *   `signatures.content_hash_sha384` (`sha384:<96-hex>`). Additive alongside
+ *   v1 so existing v1 verifiers continue working during transition.
  */
 import {
   createHash,
@@ -14,15 +18,41 @@ import {
   createPublicKey,
 } from "node:crypto";
 import canonicalize from "canonicalize";
-import type { JfxPackage } from "@justfixit/shared-types";
+import type {
+  HybridPublicKeyV2,
+  JfxPackage,
+  SignatureEnvelopeV2,
+} from "@justfixit/shared-types";
+import {
+  signHybridV2,
+  verifyHybridV2,
+  type HybridKeyPairV2,
+  type HybridPrivateKeyV2,
+} from "@justfixit/signing";
+
+/** RFC 8785 (JCS) canonical UTF-8 bytes of `pkg` with `signatures` removed. */
+export function computeCanonicalPackageBytes(pkg: unknown): Buffer {
+  const rest = { ...(pkg as Record<string, unknown>) };
+  delete rest.signatures;
+  const canonical = canonicalize(rest);
+  if (typeof canonical !== "string") {
+    throw new Error("RFC 8785 canonicalization failed for JFX package");
+  }
+  return Buffer.from(canonical, "utf8");
+}
 
 /** sha256:<hex> over the RFC 8785 canonical form of the package minus signatures. */
 export function computeContentHash(pkg: unknown): string {
-  const rest = { ...(pkg as Record<string, unknown>) };
-  delete rest.signatures;
-  const canonical = canonicalize(rest) as string;
-  const digest = createHash("sha256").update(canonical, "utf-8").digest("hex");
+  const canonicalBytes = computeCanonicalPackageBytes(pkg);
+  const digest = createHash("sha256").update(canonicalBytes).digest("hex");
   return `sha256:${digest}`;
+}
+
+/** sha384:<96-hex> over the RFC 8785 canonical form of the package minus signatures (`ADR-019`). */
+export function computeCanonicalContentHashSha384(pkg: unknown): string {
+  const canonicalBytes = computeCanonicalPackageBytes(pkg);
+  const digest = createHash("sha384").update(canonicalBytes).digest("hex");
+  return `sha384:${digest}`;
 }
 
 const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -112,4 +142,112 @@ export function verifyPackage(pkg: JfxPackage, trustedPublicKeyHex: string): Ver
   return ok
     ? { valid: true, contentHash: declared }
     : { valid: false, error: "signature does not verify under the trusted key" };
+}
+
+const SHA384_HASH_RE = /^sha384:[0-9a-f]{96}$/;
+
+/** Result of {@link verifyPackageHybridV2}. */
+export interface HybridVerificationResultV2 {
+  valid: boolean;
+  key_id?: string;
+  contentHashSha384?: string;
+  error?: string;
+}
+
+/**
+ * Sign a JFX package with a hybrid v2 (`ML-DSA-87 + ECDSA P-384 / SHA-384`)
+ * dual-signature envelope (`ADR-019` Phase 2).
+ *
+ * Returns a shallow-cloned package with `signatures.content_hash_sha384` and
+ * `signatures.v2` populated while preserving all existing v1 `signatures`
+ * fields (`platform`, `vendor`, `content_hash`, `signature_format`).
+ */
+export function signPackageHybridV2(
+  pkg: JfxPackage,
+  keyPairOrPrivateKey: HybridKeyPairV2 | HybridPrivateKeyV2,
+): JfxPackage {
+  const privateKey: HybridPrivateKeyV2 =
+    "privateKey" in keyPairOrPrivateKey
+      ? keyPairOrPrivateKey.privateKey
+      : keyPairOrPrivateKey;
+  const canonicalBytes = computeCanonicalPackageBytes(pkg);
+  const contentHashSha384 = `sha384:${createHash("sha384").update(canonicalBytes).digest("hex")}`;
+  const envelope: SignatureEnvelopeV2 = signHybridV2("jfx", canonicalBytes, privateKey);
+  const existingSigs = pkg.signatures ?? { content_hash: computeContentHash(pkg) };
+  return {
+    ...pkg,
+    signatures: {
+      ...existingSigs,
+      content_hash: existingSigs.content_hash || computeContentHash(pkg),
+      content_hash_sha384: contentHashSha384,
+      v2: envelope,
+    },
+  };
+}
+
+/**
+ * Verify a JFX package's hybrid v2 dual-signature envelope (`signatures.v2`)
+ * and `signatures.content_hash_sha384` against `trustedKeys` (`ADR-019` Phase 2).
+ *
+ * Security invariants (fail-closed):
+ * - Recomputes RFC 8785 JCS canonical bytes (minus `signatures`) and requires
+ *   `signatures.content_hash_sha384` to be present, well-formed, and match.
+ * - Verifies BOTH `ECDSA P-384 / SHA-384` and `ML-DSA-87` over
+ *   `justfixit-jfx-v2\n || canonical_bytes` via {@link verifyHybridV2}.
+ */
+export function verifyPackageHybridV2(
+  pkg: JfxPackage,
+  trustedKeys: readonly HybridPublicKeyV2[],
+): HybridVerificationResultV2 {
+  const sigs = (pkg as unknown as { signatures?: Record<string, unknown> }).signatures;
+  if (!sigs || typeof sigs !== "object" || Array.isArray(sigs)) {
+    return { valid: false, error: "missing signatures block" };
+  }
+
+  const declaredSha384 = sigs["content_hash_sha384"];
+  if (typeof declaredSha384 !== "string" || !SHA384_HASH_RE.test(declaredSha384)) {
+    return {
+      valid: false,
+      error: "missing or malformed signatures.content_hash_sha384 (expected sha384:<96-hex>)",
+    };
+  }
+
+  let canonicalBytes: Buffer;
+  try {
+    canonicalBytes = computeCanonicalPackageBytes(pkg);
+  } catch (err) {
+    return {
+      valid: false,
+      error: err instanceof Error ? err.message : "canonicalization failed",
+    };
+  }
+
+  const computedSha384 = `sha384:${createHash("sha384").update(canonicalBytes).digest("hex")}`;
+  if (computedSha384 !== declaredSha384) {
+    return {
+      valid: false,
+      contentHashSha384: computedSha384,
+      error: "content_hash_sha384 does not match canonical package content",
+    };
+  }
+
+  const envelope = sigs["v2"];
+  if (!envelope || typeof envelope !== "object") {
+    return { valid: false, error: "missing signatures.v2 hybrid envelope" };
+  }
+
+  const res = verifyHybridV2("jfx", canonicalBytes, envelope, trustedKeys);
+  if (!res.valid) {
+    return {
+      valid: false,
+      contentHashSha384: computedSha384,
+      error: res.error ?? "hybrid v2 signature verification failed",
+    };
+  }
+
+  return {
+    valid: true,
+    key_id: res.key_id,
+    contentHashSha384: computedSha384,
+  };
 }

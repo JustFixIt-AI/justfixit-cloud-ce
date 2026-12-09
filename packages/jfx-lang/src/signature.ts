@@ -7,13 +7,18 @@ import type { JfxPackage } from "@justfixit/shared-types";
 import { computeContentHash } from "./signature-contract.js";
 
 export {
+  computeCanonicalPackageBytes,
   computeContentHash,
+  computeCanonicalContentHashSha384,
   signContentHash,
   verifyEd25519,
   verifyPackage,
+  signPackageHybridV2,
+  verifyPackageHybridV2,
   derivePublicKeyHex,
   isHexSignature,
   type VerificationResult,
+  type HybridVerificationResultV2,
 } from "./signature-contract.js";
 
 /** Content-hash integrity check only: recompute canonical hash and compare. */

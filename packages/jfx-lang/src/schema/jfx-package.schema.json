@@ -131,6 +131,29 @@
       },
       "additionalProperties": false
     },
+    "SignatureEnvelopeV2": {
+      "type": "object",
+      "required": [
+        "sig_version",
+        "hybrid_alg",
+        "key_id",
+        "digest_alg",
+        "p384_sig",
+        "ml_dsa_87_sig"
+      ],
+      "properties": {
+        "sig_version": { "type": "integer", "minimum": 2, "maximum": 2 },
+        "hybrid_alg": {
+          "type": "string",
+          "enum": ["ml-dsa-87+ecdsa-p384-sha384"]
+        },
+        "key_id": { "type": "string", "minLength": 1 },
+        "digest_alg": { "type": "string", "enum": ["sha384"] },
+        "p384_sig": { "type": "string", "minLength": 1 },
+        "ml_dsa_87_sig": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
     "Signatures": {
       "type": "object",
       "required": ["content_hash"],
@@ -138,7 +161,12 @@
         "vendor": { "$ref": "#/definitions/Signature" },
         "platform": { "$ref": "#/definitions/Signature" },
         "content_hash": { "type": "string", "minLength": 1 },
-        "signature_format": { "type": "string", "enum": ["ed25519", "rsa-sha256"] }
+        "content_hash_sha384": {
+          "type": "string",
+          "pattern": "^sha384:[0-9a-f]{96}$"
+        },
+        "signature_format": { "type": "string", "enum": ["ed25519", "rsa-sha256"] },
+        "v2": { "$ref": "#/definitions/SignatureEnvelopeV2" }
       },
       "additionalProperties": false
     },
