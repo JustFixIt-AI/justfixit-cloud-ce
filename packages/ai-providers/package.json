@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@opentelemetry/api": "^1.10.0",
-    "zod": "^3.23.0"
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "@anthropic-ai/sdk": ">=0.30.0",
