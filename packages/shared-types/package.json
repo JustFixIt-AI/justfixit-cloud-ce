@@ -23,6 +23,6 @@
     "sync:types": "cd ../local-agent && cargo test -p justfixit-types --features ts-export export_bindings"
   },
   "devDependencies": {
-    "typescript": "^5.7.0"
+    "typescript": "^7.0.2"
   }
 }
