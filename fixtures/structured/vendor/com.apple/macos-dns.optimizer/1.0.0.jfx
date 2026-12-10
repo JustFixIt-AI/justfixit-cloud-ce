@@ -1,0 +1,107 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.apple.macos-dns.optimizer",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "macOS DNS Optimizer",
+    "description": "Detects slow or misconfigured DNS resolution and fixes it by flushing the macOS DNS cache and optionally configuring Cloudflare's 1.1.1.1 as the primary resolver. About 20% of users who report 'slow internet' actually have a DNS problem, not a bandwidth problem. Flushes both the system DNS cache (dscacheutil) and the mDNSResponder cache.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "dns",
+      "network",
+      "internet",
+      "slow",
+      "cloudflare",
+      "flush",
+      "resolver",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "7d50dd2fc61557ddd01dd5bf3ef9712144c4b9a8885e7497bedd1eadbe45d98a8c3cad5dc51c6aa78a1555be076e49661233c01165a2a011af04954f595f8105",
+      "certificate": "test-certificate-vendor-macos-dns-optimizer"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "7d50dd2fc61557ddd01dd5bf3ef9712144c4b9a8885e7497bedd1eadbe45d98a8c3cad5dc51c6aa78a1555be076e49661233c01165a2a011af04954f595f8105",
+      "certificate": "test-certificate-platform-macos-dns-optimizer"
+    },
+    "content_hash": "sha256:df5786458190cdc3055697de3afc0e62893c2256cc858e2a9c221c4e0f908c87"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_NETWORK == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Testing DNS and flushing macOS DNS resolver cache'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_DNS 'google.com'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "FLUSH_DNS",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "SET_DNS_SERVER 'Wi-Fi' '1.1.1.1'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 5,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "CHECK_DNS 'google.com'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "LOG 'Flushed DNS cache and configured Cloudflare DNS (1.1.1.1) on Wi-Fi.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "SET_DNS_SERVER 'Wi-Fi' 'empty'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "FLUSH_DNS",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DNS 'google.com' == true"
+    ]
+  }
+}

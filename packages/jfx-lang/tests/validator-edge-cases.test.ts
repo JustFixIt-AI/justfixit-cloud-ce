@@ -165,4 +165,39 @@ describe("validatePackage — semantic validation of operations", () => {
     // If schema requires it, we still catch a schema error. Either way, no crash.
     expect(result).toBeDefined();
   });
+
+  it("returns clean structured validation errors instead of crashing when a step omits op or uses legacy action (justfixit-jfx#14)", () => {
+    const missingOpPkg = makeValidPackage();
+    missingOpPkg.execution.steps = [
+      { step: 1, on_fail: "ABORT" } as unknown as JfxPackage["execution"]["steps"][number],
+    ];
+    const missingOpResult = validatePackage(missingOpPkg);
+    expect(missingOpResult.valid).toBe(false);
+    expect(missingOpResult.errors.some((e) => e.path === "$.execution.steps[0].op")).toBe(true);
+    for (const err of missingOpResult.errors) {
+      expect(err.message).not.toContain("Cannot read properties of undefined");
+      expect(err.message).not.toContain("trim");
+    }
+
+    const legacyActionPkg = makeValidPackage();
+    legacyActionPkg.execution.steps = [
+      { step: 1, action: "FLUSH_DNS", on_fail: "ABORT" } as unknown as JfxPackage["execution"]["steps"][number],
+    ];
+    const legacyResult = validatePackage(legacyActionPkg);
+    expect(legacyResult.valid).toBe(false);
+    for (const err of legacyResult.errors) {
+      expect(err.message).not.toContain("Cannot read properties of undefined");
+      expect(err.message).not.toContain("trim");
+    }
+
+    const nonStringOpPkg = makeValidPackage();
+    nonStringOpPkg.execution.steps = [
+      { step: 1, op: 42, on_fail: "ABORT" } as unknown as JfxPackage["execution"]["steps"][number],
+    ];
+    const nonStringResult = validatePackage(nonStringOpPkg);
+    expect(nonStringResult.valid).toBe(false);
+    for (const err of nonStringResult.errors) {
+      expect(err.message).not.toContain("trim is not a function");
+    }
+  });
 });

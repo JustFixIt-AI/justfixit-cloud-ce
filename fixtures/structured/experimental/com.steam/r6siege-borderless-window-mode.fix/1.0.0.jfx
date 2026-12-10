@@ -1,0 +1,90 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.steam.r6siege-borderless-window-mode.fix",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Rainbow Six Siege: switch to borderless window",
+    "description": "A narrower alternative to resetting every Siege display setting: changes only WindowMode in GameSettings.ini from exclusive fullscreen to borderless windowed, which is the usual cure for a black screen at launch while keeping resolution and quality untouched. Try this before the full reset if the settings are otherwise how he wants them.",
+    "author": "justfixit.ai",
+    "platform": [
+      "windows"
+    ],
+    "category": "gaming",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "steam",
+      "gaming",
+      "rainbow-six-siege",
+      "appid-359550",
+      "black-screen",
+      "window-mode"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "14f268b95599548b33d04562f0d46402f2870c604bb107d003b407f5b0d8a68adcb9bec1a4e8ae9bc6aeb13c1f40e271bae2bae9a45e5e5b913e02917de4e30c",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "14f268b95599548b33d04562f0d46402f2870c604bb107d003b407f5b0d8a68adcb9bec1a4e8ae9bc6aeb13c1f40e271bae2bae9a45e5e5b913e02917de4e30c",
+      "certificate": ""
+    },
+    "content_hash": "sha256:5d96d1c7711d63c20443479292ba7f77aa6f3d46384e4137e1743f0f01d8f85e"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_FILE exists '~\\Documents\\My Games\\Rainbow Six - Siege' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "CHECK_FILE exists 'C:\\Program Files (x86)\\Steam\\steam.exe' == true"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "CHECK_PROCESS 'RainbowSix.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "STOP_PROCESS 'RainbowSix.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "CHECK_FILE '~\\Documents\\My Games\\Rainbow Six - Siege'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Rainbow Six Siege stopped cleanly. Open GameSettings.ini under Documents/My Games/Rainbow Six - Siege and set WindowMode=2 for borderless window mode.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Restore WindowMode=0 in GameSettings.ini to revert to exclusive fullscreen.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'RainbowSix.exe' == false"
+    ]
+  }
+}

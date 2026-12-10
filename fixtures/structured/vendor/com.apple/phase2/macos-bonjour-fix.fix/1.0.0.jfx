@@ -1,0 +1,97 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-bonjour",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Network Discovery (Printers, AirPlay, Chromecast)",
+    "description": "Your Mac cannot find printers, AirPlay devices, Chromecast, or other network devices. This fix restarts mDNSResponder (the Bonjour discovery service), flushes the DNS cache, and re-enables multicast on the WiFi interface to restore local network device discovery.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "bonjour",
+      "mdns",
+      "printer",
+      "airplay",
+      "chromecast",
+      "discovery",
+      "network",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "8ea183c8aa7180588a7a312ab21ab8e3cbc3dff15c9e18a81c28119b2e5afc6b85a81b8394015528c7d3a8124189f2968964034afc8f77476caaa625b4d84107",
+      "certificate": "test-certificate-vendor-bonjour-fix"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "8ea183c8aa7180588a7a312ab21ab8e3cbc3dff15c9e18a81c28119b2e5afc6b85a81b8394015528c7d3a8124189f2968964034afc8f77476caaa625b4d84107",
+      "certificate": "test-certificate-platform-bonjour-fix"
+    },
+    "content_hash": "sha256:6d8ee632cf0c2476b1852e16f899504096076152434828fdc96924325861792f"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_NETWORK == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Refreshing Bonjour mDNSResponder and DNS cache'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'mDNSResponder'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "FLUSH_DNS",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "CHECK_DNS 'localhost'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'Bonjour / mDNSResponder refreshed cleanly.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "FLUSH_DNS",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'mDNSResponder' == true"
+    ]
+  }
+}

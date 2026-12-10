@@ -28,13 +28,19 @@ import {
   createPublicKey,
   generateKeyPairSync,
   sign as cryptoSign,
+  timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
@@ -696,5 +702,359 @@ export function buildSignedCatalog(
     signatureDomain: ARTIFACT_SIG_DOMAINS.catalog,
     ed25519Sig,
     ...(hybridSigV2 ? { hybridSigV2 } : {}),
+  };
+}
+
+const MAX_CATALOG_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_SIG_FILE_BYTES = 64 * 1024;
+const SHA384_PREFIXED_RE = /^sha384:([0-9a-f]{96})$/;
+const ED25519_PUBLIC_KEY_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+/** Options controlling fail-closed static catalog verification (`BUG-061` / `#115`). */
+export interface VerifyCatalogOptions {
+  /** Raw 32-byte Ed25519 public key (64 hex chars) to verify `catalog.json.sig`. */
+  catalogPublicKeyHex?: string;
+  /** Optional Hybrid PQC v2 public key bundle to verify `catalog.json.sig.v2.json`. */
+  catalogHybridPublicKey?: HybridCatalogPublicKeyV2;
+  /**
+   * Explicit opt-in ONLY for unsigned local development catalogs when NO trusted
+   * public key (`catalogPublicKeyHex` / `catalogHybridPublicKey`) is configured.
+   * Defaults to `false` (fail-closed).
+   */
+  allowUnsignedCatalog?: boolean;
+}
+
+/** Verified static catalog contents and per-package SHA-384 digests (`BUG-061` / `#115`). */
+export interface VerifiedCatalogResult {
+  catalog: StaticCatalog;
+  catalogBytes: Buffer;
+  catalogSha384: string;
+  /** Pinned lowercase SHA-384 digest of `catalog.json.sig` when present at load, else `null`. */
+  catalogSigSha384: string | null;
+  /** Pinned lowercase SHA-384 digest of `catalog.json.sig.v2.json` when present at load, else `null`. */
+  catalogSigV2Sha384: string | null;
+  /** True when at least one configured trusted public key verified `catalog.json`. */
+  verifiedSignature: boolean;
+  /** Map of `"<packageId>/<version>"` to verified `.jfx` file bytes and lowercase SHA-384 hex digest. */
+  packageFiles: Map<string, { bytes: Buffer; sha384: string }>;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Safely read a regular, non-symlink file strictly contained inside `rootReal`,
+ * bounded to `maxBytes`. Uses `O_NOFOLLOW` (on POSIX) + `fstatSync(fd)` +
+ * bounded `readSync` chunks to prevent symlink TOCTOU swaps and file-growth
+ * overreads (`BUG-061`). Returns `null` if missing, symlinked, escaped, or oversized.
+ */
+export function readContainedRegularFileSafe(
+  rootReal: string,
+  targetPath: string,
+  maxBytes: number,
+): Buffer | null {
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(targetPath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytes) {
+      return null;
+    }
+    const realBefore = realpathSync(targetPath);
+    if (!isContainedPath(rootReal, realBefore)) {
+      return null;
+    }
+    const openFlags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    fd = openSync(realBefore, openFlags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size > maxBytes) {
+      return null;
+    }
+    const realAfter = realpathSync(targetPath);
+    if (realAfter !== realBefore || !isContainedPath(rootReal, realAfter)) {
+      return null;
+    }
+    const chunks: Buffer[] = [];
+    const chunkBuf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maxBytes + 1)));
+    let total = 0;
+    while (true) {
+      const toRead = Math.min(chunkBuf.length, maxBytes + 1 - total);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        return null;
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort descriptor cleanup.
+      }
+    }
+  }
+}
+
+/**
+ * Verify a static Cloud CE catalog directory fail-closed (`BUG-061` / `#115`):
+ *
+ * 1. Validates configured Ed25519 (`catalogPublicKeyHex`) and/or Hybrid PQC v2
+ *    (`catalogHybridPublicKey`) public key formats.
+ * 2. When any trusted key is configured, requires and verifies `catalog.json.sig`
+ *    under `justfixit-catalog-v2\n` (`verifyArtifactBytes`) and/or
+ *    `catalog.json.sig.v2.json` (`verifyArtifactHybridV2`).
+ * 3. When no trusted key is configured, refuses to load unless
+ *    `allowUnsignedCatalog: true` is explicitly set (for local development only).
+ * 4. Validates `catalog.json` structure and verifies EVERY listed package file
+ *    (`packages/<id>/<version>.jfx`) exists as a non-symlink regular file inside
+ *    `catalogDir` and matches its declared `sha384:<96-hex>` digest on disk.
+ *
+ * @throws Error on missing/tampered catalog, missing/invalid signature, unsafe
+ *   path segments, missing package files, or mismatched SHA-384 package digests.
+ */
+export function verifyCatalogDirectory(
+  catalogDir: string,
+  options: VerifyCatalogOptions = {},
+): VerifiedCatalogResult {
+  if (
+    options.catalogPublicKeyHex !== undefined &&
+    typeof options.catalogPublicKeyHex !== "string"
+  ) {
+    throw new Error(
+      "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX (catalogPublicKeyHex) must be a 64-character hex string",
+    );
+  }
+  const cleanEd25519Key = (options.catalogPublicKeyHex ?? "").trim();
+  if (cleanEd25519Key && !ED25519_PUBLIC_KEY_HEX_RE.test(cleanEd25519Key)) {
+    throw new Error(
+      "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX (catalogPublicKeyHex) must be a 64-character hex Ed25519 public key",
+    );
+  }
+
+  const hybridKey = options.catalogHybridPublicKey;
+  if (hybridKey !== undefined) {
+    if (
+      !isPlainRecord(hybridKey) ||
+      typeof hybridKey.key_id !== "string" ||
+      typeof hybridKey.p384_spki_b64 !== "string" ||
+      typeof hybridKey.ml_dsa_87_pub_b64 !== "string"
+    ) {
+      throw new Error(
+        "catalogHybridPublicKey must be an object with string key_id, p384_spki_b64, and ml_dsa_87_pub_b64",
+      );
+    }
+  }
+
+  const hasTrustedKey = Boolean(cleanEd25519Key) || Boolean(hybridKey);
+  const allowUnsigned = options.allowUnsignedCatalog === true;
+
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(resolve(catalogDir));
+  } catch (err) {
+    throw new Error(`Catalog directory does not exist or is unreadable: ${catalogDir}`, {
+      cause: err,
+    });
+  }
+
+  const catalogBytes = readContainedRegularFileSafe(
+    rootReal,
+    join(rootReal, "catalog.json"),
+    MAX_CATALOG_JSON_BYTES,
+  );
+  if (!catalogBytes) {
+    throw new Error(
+      `Refusing to load catalog: catalog.json is missing, symlinked, or exceeds size limit in ${catalogDir}`,
+    );
+  }
+
+  let verifiedSignature = false;
+  let catalogSigSha384: string | null = null;
+  let catalogSigV2Sha384: string | null = null;
+
+  if (hasTrustedKey) {
+    if (cleanEd25519Key) {
+      const sigBytes = readContainedRegularFileSafe(
+        rootReal,
+        join(rootReal, "catalog.json.sig"),
+        MAX_SIG_FILE_BYTES,
+      );
+      if (!sigBytes) {
+        throw new Error(
+          "Refusing to load catalog: catalog.json.sig is missing, symlinked, or unreadable",
+        );
+      }
+      const sigHex = sigBytes.toString("utf8").trim();
+      if (!verifyArtifactBytes(catalogBytes, sigHex, cleanEd25519Key, "catalog")) {
+        throw new Error(
+          "Refusing to load catalog: catalog.json.sig failed domain-separated Ed25519 verification",
+        );
+      }
+      catalogSigSha384 = computeArtifactSha384(sigBytes);
+    }
+
+    if (hybridKey) {
+      const sigV2Bytes = readContainedRegularFileSafe(
+        rootReal,
+        join(rootReal, "catalog.json.sig.v2.json"),
+        MAX_SIG_FILE_BYTES,
+      );
+      if (!sigV2Bytes) {
+        throw new Error(
+          "Refusing to load catalog: catalog.json.sig.v2.json is missing, symlinked, or unreadable",
+        );
+      }
+      let envelope: HybridSignatureEnvelopeV2;
+      try {
+        envelope = JSON.parse(
+          sigV2Bytes.toString("utf8"),
+        ) as HybridSignatureEnvelopeV2;
+      } catch (err) {
+        throw new Error(
+          "Refusing to load catalog: catalog.json.sig.v2.json is not valid JSON",
+          { cause: err },
+        );
+      }
+      if (!verifyArtifactHybridV2(catalogBytes, envelope, hybridKey, "catalog")) {
+        throw new Error(
+          "Refusing to load catalog: catalog.json.sig.v2.json failed Hybrid PQC v2 verification",
+        );
+      }
+      catalogSigV2Sha384 = computeArtifactSha384(sigV2Bytes);
+    }
+    verifiedSignature = true;
+  } else if (!allowUnsigned) {
+    throw new Error(
+      "Refusing to load unverified catalog: configure CLOUD_CE_CATALOG_PUBLIC_KEY_HEX (options.catalogPublicKeyHex) or options.catalogHybridPublicKey, or explicitly set CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true (options.allowUnsignedCatalog: true) for local development only",
+    );
+  }
+
+  // Also pin optional companion signature files present on disk at load time so
+  // post-startup disk tampering cannot alter them without detection.
+  if (catalogSigSha384 === null) {
+    const optionalSig = readContainedRegularFileSafe(
+      rootReal,
+      join(rootReal, "catalog.json.sig"),
+      MAX_SIG_FILE_BYTES,
+    );
+    if (optionalSig) {
+      catalogSigSha384 = computeArtifactSha384(optionalSig);
+    }
+  }
+  if (catalogSigV2Sha384 === null) {
+    const optionalSigV2 = readContainedRegularFileSafe(
+      rootReal,
+      join(rootReal, "catalog.json.sig.v2.json"),
+      MAX_SIG_FILE_BYTES,
+    );
+    if (optionalSigV2) {
+      catalogSigV2Sha384 = computeArtifactSha384(optionalSigV2);
+    }
+  }
+
+  let parsedCatalog: unknown;
+  try {
+    parsedCatalog = JSON.parse(catalogBytes.toString("utf8"));
+  } catch (err) {
+    throw new Error("Refusing to load catalog: catalog.json is not valid JSON", {
+      cause: err,
+    });
+  }
+  if (
+    !isPlainRecord(parsedCatalog) ||
+    !Object.hasOwn(parsedCatalog, "packages") ||
+    !isPlainRecord(parsedCatalog["packages"])
+  ) {
+    throw new Error(
+      "Refusing to load catalog: catalog.json must be a JSON object with a packages map",
+    );
+  }
+
+  const packageFiles = new Map<string, { bytes: Buffer; sha384: string }>();
+  for (const [pkgId, rawEntry] of Object.entries(parsedCatalog["packages"])) {
+    if (!isPlainRecord(rawEntry)) {
+      throw new Error(
+        `Refusing to load catalog: package entry '${pkgId}' must be a JSON object`,
+      );
+    }
+    const latest = typeof rawEntry["latest"] === "string" ? rawEntry["latest"] : "";
+    if (!isSafeCatalogSegment(pkgId) || !isSafeCatalogSegment(latest)) {
+      throw new Error(
+        `Refusing to load catalog: unsafe package_id or latest version '${pkgId}@${latest}'`,
+      );
+    }
+    const versionsMap = rawEntry["versions"];
+    if (
+      !isPlainRecord(versionsMap) ||
+      !Object.hasOwn(versionsMap, latest) ||
+      !isPlainRecord(versionsMap[latest])
+    ) {
+      throw new Error(
+        `Refusing to load catalog: package '${pkgId}' is missing version metadata for latest '${latest}'`,
+      );
+    }
+
+    for (const [ver, rawVerEntry] of Object.entries(versionsMap)) {
+      if (!isSafeCatalogSegment(ver) || !isPlainRecord(rawVerEntry)) {
+        throw new Error(
+          `Refusing to load catalog: unsafe or malformed version entry '${pkgId}@${ver}'`,
+        );
+      }
+      const declaredHash =
+        typeof rawVerEntry["hash"] === "string" ? rawVerEntry["hash"].trim() : "";
+      const hashMatch = SHA384_PREFIXED_RE.exec(declaredHash);
+      if (!hashMatch) {
+        throw new Error(
+          `Refusing to load catalog: package '${pkgId}@${ver}' must declare a valid sha384:<96-hex> hash`,
+        );
+      }
+      const expectedSha384 = hashMatch[1];
+
+      const pkgRelPath = join("packages", pkgId, `${ver}.jfx`);
+      const pkgBytes = readContainedRegularFileSafe(
+        rootReal,
+        join(rootReal, pkgRelPath),
+        MAX_JFX_BYTES,
+      );
+      if (!pkgBytes) {
+        throw new Error(
+          `Refusing to load catalog: package file '${pkgRelPath}' is missing, symlinked, or exceeds size limit`,
+        );
+      }
+      const actualSha384 = computeArtifactSha384(pkgBytes);
+      const expectedBuf = Buffer.from(expectedSha384, "hex");
+      const actualBuf = Buffer.from(actualSha384, "hex");
+      if (
+        expectedBuf.length !== actualBuf.length ||
+        !timingSafeEqual(expectedBuf, actualBuf)
+      ) {
+        throw new Error(
+          `Refusing to load catalog: SHA-384 hash mismatch for '${pkgId}@${ver}' (expected ${expectedSha384}, got ${actualSha384})`,
+        );
+      }
+
+      packageFiles.set(`${pkgId}/${ver}`, {
+        bytes: pkgBytes,
+        sha384: actualSha384,
+      });
+    }
+  }
+
+  return {
+    catalog: parsedCatalog as unknown as StaticCatalog,
+    catalogBytes,
+    catalogSha384: computeArtifactSha384(catalogBytes),
+    catalogSigSha384,
+    catalogSigV2Sha384,
+    verifiedSignature,
+    packageFiles,
   };
 }

@@ -1,32 +1,55 @@
 #!/usr/bin/env node
 /**
- * JFX CLI — Safe dry-run preview (default) and verified execution of a JFX package.
+ * JFX CLI — Safe dry-run preview (default), verified execution, and pure
+ * `node:crypto` Ed25519 keygen / sign / verify subcommands for JFX packages.
  *
  * Security invariants (fail-closed):
  *   1. Dry-run is the DEFAULT mode (`dryRun = true`). Running `jfx <fixture.json>`
- *      or `jfx --dry-run <fixture.json>` prints the execution plan and performs
- *      zero system mutations.
- *   2. Real execution requires ALL THREE gates in order:
+ *      or `jfx --dry-run <fixture.json>` validates schema/operations, checks
+ *      `signatures.content_hash` integrity whenever declared, prints the
+ *      execution plan, and performs zero system mutations.
+ *   2. Real execution requires ALL THREE gates in order BEFORE printing
+ *      `Mode: REAL` or constructing an executor:
  *      (a) explicit `--execute` flag (cannot be combined with `--dry-run`),
- *      (b) schema & zero-shell JFX vocabulary validation (`validatePackage`),
+ *      (b) schema & zero-shell JFX vocabulary validation (`validatePackage` +
+ *          step-level `dryRunPackage`),
  *      (c) cryptographic signature + canonical content-hash verification against
  *          a trusted public key (`--trusted-key <hex|path>`,
  *          `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled trust root
- *          `config/trust/jfx-production-public-key.hex`), supporting both
- *          Hybrid v2 (`ML-DSA-87 + ECDSA P-384` via `@justfixit/signing`) and
- *          Ed25519 v1 (`verifyPackage`), AND
+ *          `config/trust/jfx-production-public-key.hex`), supporting Hybrid v2
+ *          (`ML-DSA-87 + ECDSA P-384` via `@justfixit/signing`) and Ed25519 v1
+ *          (`.hex`, SPKI `.pem`, or inline 64-hex), AND
  *      (d) explicit interactive human confirmation (`"yes"` on a TTY, or an
  *          injected confirmation hook in tests). Non-interactive stdin fails
  *          closed without executing.
+ *   3. `jfx keygen`, `jfx sign`, and `jfx verify` use pure `node:crypto`
+ *      Ed25519 operations (zero `openssl` dependency — works identically on
+ *      stock macOS, Linux, and Windows).
  *
  * Usage:
- *   jfx <fixture.json>
- *   jfx --dry-run <fixture.json>
+ *   jfx [--dry-run] <fixture.json>
  *   jfx --execute [--trusted-key <hex|path>] [--no-sudo] [--verbose] <fixture.json>
+ *   jfx keygen --out <dir> [--force]
+ *   jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]
+ *   jfx verify <pkg.json> [--trusted-key <hex|path>]
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+} from "node:crypto";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+  existsSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import type { HybridPublicKeyV2, JfxPackage } from "@justfixit/shared-types";
@@ -36,7 +59,13 @@ import type { CommandExecutor, StepEvent } from "./interpreter.js";
 import { dryRunPackage } from "./dry-run.js";
 import type { DryRunPlatform } from "./dry-run.js";
 import { createRealExecutor } from "./executor.js";
-import { verifyPackage, verifyPackageHybridV2 } from "./signature.js";
+import {
+  computeContentHash,
+  derivePublicKeyHex,
+  signContentHash,
+  verifyPackage,
+  verifyPackageHybridV2,
+} from "./signature.js";
 
 // ── Constants & Types ────────────────────────────────────────────
 
@@ -92,18 +121,23 @@ export interface CliDeps {
 
 // ── Usage & Arg Parsing ──────────────────────────────────────────
 
-function printUsage(stderr: (line: string) => void): void {
-  stderr("Usage: jfx [--dry-run] [--execute] [--trusted-key <hex|path>] [--no-sudo] [--verbose] <fixture.json>");
-  stderr("");
-  stderr("Default mode is dry-run (no changes made). Real execution requires --execute,");
-  stderr("a valid cryptographic signature under a trusted key, and interactive confirmation.");
-  stderr("");
-  stderr("Flags:");
-  stderr("  --dry-run                  Show execution plan without running anything (default)");
-  stderr("  --execute                  Execute a verified JFX package after confirmation");
-  stderr("  --trusted-key <hex|path>   Trusted 64-hex Ed25519 key or key file (.hex or hybrid v2 .json)");
-  stderr("  --no-sudo                  Skip commands that require elevation");
-  stderr("  --verbose, -v              Print each command before execution");
+function printUsage(write: (line: string) => void): void {
+  write("Usage:");
+  write("  jfx [--dry-run] [--execute] [--trusted-key <hex|path>] [--no-sudo] [--verbose] <fixture.json>");
+  write("  jfx keygen --out <dir> [--force]");
+  write("  jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]");
+  write("  jfx verify <pkg.json> [--trusted-key <hex|path>]");
+  write("");
+  write("Default mode is dry-run (no changes made). Real execution requires --execute,");
+  write("a valid cryptographic signature under a trusted key, and interactive confirmation.");
+  write("");
+  write("Flags:");
+  write("  --dry-run                  Show execution plan without running anything (default)");
+  write("  --execute                  Execute a verified JFX package after confirmation");
+  write("  --trusted-key <hex|path>   Trusted 64-hex Ed25519 key or key file (.hex, SPKI .pem, or hybrid v2 .json)");
+  write("  --no-sudo                  Skip commands that require elevation");
+  write("  --verbose, -v              Print each command before execution");
+  write("  --help, -h                 Show this usage message");
 }
 
 /**
@@ -283,6 +317,15 @@ export function resolveTrustAnchor(options: {
       };
     }
 
+    if (content.startsWith("-----BEGIN PUBLIC KEY-----")) {
+      const pubHex = extractEd25519PublicKeyHexFromPem(content, keyPath);
+      return {
+        kind: "ed25519",
+        publicKeyHex: pubHex,
+        source: keyPath,
+      };
+    }
+
     const hybridKeys = parseHybridKeyJson(content, keyPath);
     return {
       kind: "hybrid-v2",
@@ -373,6 +416,476 @@ export function verifyPackageForExecution(
   };
 }
 
+/**
+ * Extract a raw 64-hex Ed25519 public key from a PEM-encoded SPKI public key
+ * using pure `node:crypto` (works cross-platform with zero `openssl` dependency).
+ */
+export function extractEd25519PublicKeyHexFromPem(pem: string, source: string): string {
+  let keyObj;
+  try {
+    keyObj = createPublicKey(pem);
+  } catch {
+    throw new Error(`Trusted key file '${source}' is not a valid PEM public key`);
+  }
+  if (keyObj.asymmetricKeyType !== "ed25519") {
+    throw new Error(
+      `Trusted key file '${source}' must be an Ed25519 public key (got ${keyObj.asymmetricKeyType ?? "unknown"})`,
+    );
+  }
+  const jwk = keyObj.export({ format: "jwk" }) as { x?: string };
+  if (!jwk.x) {
+    throw new Error(`Trusted key file '${source}' did not export an Ed25519 public key coordinate`);
+  }
+  const hex = Buffer.from(jwk.x, "base64url").toString("hex");
+  if (!HEX64_RE.test(hex)) {
+    throw new Error(`Trusted key file '${source}' exported an invalid Ed25519 public key length`);
+  }
+  return hex.toLowerCase();
+}
+
+/**
+ * Load a raw 64-hex Ed25519 private seed from either a 64-hex file or a
+ * PKCS#8 PEM Ed25519 private key file using pure `node:crypto`.
+ */
+export function loadEd25519PrivateKeyHex(keyFilePath: string): string {
+  const resolved = resolve(keyFilePath);
+  let stats;
+  try {
+    stats = statSync(resolved);
+  } catch {
+    throw new Error(`Cannot read private key file '${keyFilePath}'`);
+  }
+  if (!stats.isFile()) {
+    throw new Error(`Private key path '${keyFilePath}' is not a regular file`);
+  }
+  if (stats.size > MAX_TRUSTED_KEY_FILE_BYTES) {
+    throw new Error(
+      `Private key file '${keyFilePath}' exceeds maximum allowed size of ${MAX_TRUSTED_KEY_FILE_BYTES} bytes`,
+    );
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(resolved, "utf-8").trim();
+  } catch {
+    throw new Error(`Cannot read private key file '${keyFilePath}'`);
+  }
+
+  if (HEX64_RE.test(content)) {
+    return content.toLowerCase();
+  }
+
+  if (content.startsWith("-----BEGIN PRIVATE KEY-----")) {
+    let keyObj;
+    try {
+      keyObj = createPrivateKey(content);
+    } catch {
+      throw new Error(`Private key file '${keyFilePath}' is not a valid PKCS#8 PEM private key`);
+    }
+    if (keyObj.asymmetricKeyType !== "ed25519") {
+      throw new Error(
+        `Private key file '${keyFilePath}' must be an Ed25519 private key (got ${keyObj.asymmetricKeyType ?? "unknown"})`,
+      );
+    }
+    const jwk = keyObj.export({ format: "jwk" }) as { d?: string };
+    if (!jwk.d) {
+      throw new Error(`Private key file '${keyFilePath}' did not export an Ed25519 private seed`);
+    }
+    const hex = Buffer.from(jwk.d, "base64url").toString("hex");
+    if (!HEX64_RE.test(hex)) {
+      throw new Error(`Private key file '${keyFilePath}' exported an invalid Ed25519 seed length`);
+    }
+    return hex.toLowerCase();
+  }
+
+  throw new Error(
+    `Private key file '${keyFilePath}' must be a 64-hex Ed25519 seed or PKCS#8 Ed25519 PEM file`,
+  );
+}
+
+// ── Subcommands: keygen, sign, verify (`justfixit-jfx#12`) ───────
+
+function runKeygenSubcommand(
+  argv: readonly string[],
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+): number {
+  let outDir: string | undefined;
+  let force = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--out") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        stderr("Error: --out requires an output directory path");
+        return 1;
+      }
+      outDir = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--out=")) {
+      const val = arg.slice("--out=".length).trim();
+      if (!val) {
+        stderr("Error: --out requires a non-empty directory path");
+        return 1;
+      }
+      outDir = val;
+    } else if (arg === "--force") {
+      force = true;
+    } else if (arg === "--help" || arg === "-h") {
+      stdout("Usage: jfx keygen --out <dir> [--force]");
+      return 0;
+    } else {
+      stderr(`Error: Unknown argument for keygen: ${arg}`);
+      return 1;
+    }
+  }
+
+  if (!outDir) {
+    stderr("Error: keygen requires --out <dir>");
+    return 1;
+  }
+
+  const targetDir = resolve(outDir);
+  try {
+    mkdirSync(targetDir, { recursive: true });
+    const dirStats = lstatSync(targetDir);
+    if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) {
+      stderr(`Error: Output path '${targetDir}' is not a regular directory`);
+      return 1;
+    }
+  } catch (err) {
+    stderr(
+      `Error: Failed to prepare output directory '${targetDir}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+
+  const privatePemPath = join(targetDir, "jfx-dev-private.pem");
+  const privateHexPath = join(targetDir, "jfx-dev-private.hex");
+  const publicPemPath = join(targetDir, "jfx-dev-public.pem");
+  const publicHexPath = join(targetDir, "jfx-dev-public.hex");
+
+  const targets = [privatePemPath, privateHexPath, publicPemPath, publicHexPath];
+  for (const targetPath of targets) {
+    let existingStats;
+    try {
+      existingStats = lstatSync(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        continue;
+      }
+      stderr(
+        `Error: Cannot inspect key path '${targetPath}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 1;
+    }
+
+    // Always reject symlinks (including dangling symlinks) and non-regular files, even with --force.
+    if (existingStats.isSymbolicLink() || !existingStats.isFile()) {
+      stderr(
+        `Error: Refusing to write key file to symlink or non-regular path '${targetPath}'`,
+      );
+      return 1;
+    }
+
+    if (!force) {
+      stderr(
+        `Error: Refusing to overwrite existing key file '${targetPath}' (pass --force to overwrite)`,
+      );
+      return 1;
+    }
+  }
+
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privateJwk = privateKey.export({ format: "jwk" }) as { d: string; x: string };
+  const privateHex = Buffer.from(privateJwk.d, "base64url").toString("hex");
+  const publicHex = Buffer.from(privateJwk.x, "base64url").toString("hex");
+
+  if (derivePublicKeyHex(privateHex) !== publicHex) {
+    stderr("Error: Internal Ed25519 key derivation self-check failed");
+    return 1;
+  }
+
+  try {
+    writeFileSync(privatePemPath, privatePem, { encoding: "utf-8", mode: 0o600 });
+    writeFileSync(privateHexPath, `${privateHex}\n`, { encoding: "utf-8", mode: 0o600 });
+    writeFileSync(publicPemPath, publicPem, { encoding: "utf-8", mode: 0o644 });
+    writeFileSync(publicHexPath, `${publicHex}\n`, { encoding: "utf-8", mode: 0o644 });
+    // Enforce 0600 on private key files even when --force overwrote a pre-existing 0644 file.
+    if (process.platform !== "win32") {
+      chmodSync(privatePemPath, 0o600);
+      chmodSync(privateHexPath, 0o600);
+    }
+  } catch (err) {
+    stderr(
+      `Error: Failed to write keypair files in '${targetDir}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+
+  stdout("Generated Ed25519 developer keypair (pure node:crypto):");
+  stdout(`  Private PEM (0600): ${privatePemPath}`);
+  stdout(`  Private HEX (0600): ${privateHexPath}`);
+  stdout(`  Public  PEM (0644): ${publicPemPath}`);
+  stdout(`  Public  HEX (0644): ${publicHexPath}`);
+  stdout(`  Public key hex:     ${publicHex}`);
+  return 0;
+}
+
+function runSignSubcommand(
+  argv: readonly string[],
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+): number {
+  let privateKeyPath: string | undefined;
+  let outPath: string | undefined;
+  let signer = "local-dev";
+  const files: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--private-key") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        stderr("Error: --private-key requires a path to a 64-hex or PKCS#8 PEM Ed25519 private key");
+        return 1;
+      }
+      privateKeyPath = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--private-key=")) {
+      const val = arg.slice("--private-key=".length).trim();
+      if (!val) {
+        stderr("Error: --private-key requires a non-empty path");
+        return 1;
+      }
+      privateKeyPath = val;
+    } else if (arg === "--out") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        stderr("Error: --out requires an output file path");
+        return 1;
+      }
+      outPath = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--out=")) {
+      const val = arg.slice("--out=".length).trim();
+      if (!val) {
+        stderr("Error: --out requires a non-empty file path");
+        return 1;
+      }
+      outPath = val;
+    } else if (arg === "--signer") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        stderr("Error: --signer requires a non-empty signer label");
+        return 1;
+      }
+      signer = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--signer=")) {
+      const val = arg.slice("--signer=".length).trim();
+      if (!val) {
+        stderr("Error: --signer requires a non-empty signer label");
+        return 1;
+      }
+      signer = val;
+    } else if (arg === "--help" || arg === "-h") {
+      stdout("Usage: jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]");
+      return 0;
+    } else if (arg.startsWith("-")) {
+      stderr(`Error: Unknown flag for sign: ${arg}`);
+      return 1;
+    } else {
+      files.push(arg);
+    }
+  }
+
+  if (files.length !== 1) {
+    stderr("Error: sign requires exactly one <pkg.json> path");
+    return 1;
+  }
+  if (!privateKeyPath) {
+    stderr("Error: sign requires --private-key <path>");
+    return 1;
+  }
+
+  let privateKeyHex: string;
+  try {
+    privateKeyHex = loadEd25519PrivateKeyHex(privateKeyPath);
+  } catch (err) {
+    stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  const inputPath = resolve(files[0]);
+  let raw: string;
+  try {
+    raw = readFileSync(inputPath, "utf-8");
+  } catch {
+    stderr(`Error: Cannot read file: ${inputPath}`);
+    return 1;
+  }
+
+  let pkg: JfxPackage;
+  try {
+    pkg = JSON.parse(raw) as JfxPackage;
+  } catch {
+    stderr(`Error: Invalid JSON in ${inputPath}`);
+    return 1;
+  }
+
+  const validation = validatePackage(pkg);
+  if (!validation.valid) {
+    stderr("Validation errors (refusing to sign invalid package):");
+    for (const err of validation.errors) {
+      stderr(`  - [${err.path}] ${err.message}`);
+    }
+    return 1;
+  }
+
+  const contentHash = computeContentHash(pkg);
+  const sigHex = signContentHash(contentHash, privateKeyHex);
+  // Construct a clean Ed25519 v1 signatures block rather than carrying over
+  // stale v2/content_hash_sha384/vendor fields from a previously signed file.
+  const signedPkg: JfxPackage = {
+    ...pkg,
+    signatures: {
+      content_hash: contentHash,
+      signature_format: "ed25519",
+      platform: {
+        signer,
+        signature: sigHex,
+        certificate: "",
+      },
+    },
+  };
+
+  const destination = outPath ? resolve(outPath) : inputPath;
+  try {
+    try {
+      const destStats = lstatSync(destination);
+      if (destStats.isSymbolicLink() || !destStats.isFile()) {
+        stderr(`Error: Refusing to write signed package to symlink or non-regular path '${destination}'`);
+        return 1;
+      }
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw statErr;
+      }
+    }
+    mkdirSync(dirname(destination), { recursive: true });
+    writeFileSync(destination, `${JSON.stringify(signedPkg, null, 2)}\n`, "utf-8");
+  } catch (err) {
+    stderr(
+      `Error: Failed to write signed package '${destination}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+
+  stdout(`Signed JFX package: ${destination}`);
+  stdout(`  Package:      ${signedPkg.package_id} v${signedPkg.version}`);
+  stdout(`  Signer:       ${signer}`);
+  stdout(`  Content hash: ${contentHash}`);
+  return 0;
+}
+
+function runVerifySubcommand(
+  argv: readonly string[],
+  deps: CliDeps,
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+): number {
+  let trustedKey: string | undefined;
+  const files: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--trusted-key") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        stderr("Error: --trusted-key requires a 64-hex public key or file path");
+        return 1;
+      }
+      trustedKey = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--trusted-key=")) {
+      const val = arg.slice("--trusted-key=".length).trim();
+      if (!val) {
+        stderr("Error: --trusted-key requires a non-empty 64-hex public key or file path");
+        return 1;
+      }
+      trustedKey = val;
+    } else if (arg === "--help" || arg === "-h") {
+      stdout("Usage: jfx verify <pkg.json> [--trusted-key <hex|path>]");
+      return 0;
+    } else if (arg.startsWith("-")) {
+      stderr(`Error: Unknown flag for verify: ${arg}`);
+      return 1;
+    } else {
+      files.push(arg);
+    }
+  }
+
+  if (files.length !== 1) {
+    stderr("Error: verify requires exactly one <pkg.json> path");
+    return 1;
+  }
+
+  const inputPath = resolve(files[0]);
+  let raw: string;
+  try {
+    raw = readFileSync(inputPath, "utf-8");
+  } catch {
+    stderr(`Error: Cannot read file: ${inputPath}`);
+    return 1;
+  }
+
+  let pkg: JfxPackage;
+  try {
+    pkg = JSON.parse(raw) as JfxPackage;
+  } catch {
+    stderr(`Error: Invalid JSON in ${inputPath}`);
+    return 1;
+  }
+
+  const validation = validatePackage(pkg);
+  if (!validation.valid) {
+    stderr("Validation errors:");
+    for (const err of validation.errors) {
+      stderr(`  - [${err.path}] ${err.message}`);
+    }
+    return 1;
+  }
+
+  let trustAnchor: ResolvedTrustAnchor;
+  try {
+    trustAnchor = resolveTrustAnchor({
+      trustedKeyArg: trustedKey,
+      env: deps.env ?? process.env,
+      defaultTrustRootPaths: deps.defaultTrustRootPaths,
+    });
+  } catch (err) {
+    stderr(`Signature verification failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  const verification = verifyPackageForExecution(pkg, trustAnchor);
+  if (!verification.valid) {
+    stderr(
+      `Verification failed (${verification.scheme}): ${verification.error ?? "unverified package"}`,
+    );
+    return 1;
+  }
+
+  stdout(`Verified: ${pkg.package_id} v${pkg.version}`);
+  stdout(`  Scheme: ${verification.detail ?? verification.scheme}`);
+  stdout(`  Trust:  ${trustAnchor.source}`);
+  return 0;
+}
+
 // ── Interactive Confirmation ─────────────────────────────────────
 
 /**
@@ -415,12 +928,35 @@ function detectPlatform(): DryRunPlatform {
       : "linux";
 }
 
+function printPackageHeader(
+  stdout: (line: string) => void,
+  pkg: JfxPackage,
+  modeLabel: string,
+): void {
+  stdout("");
+  stdout("=".repeat(60));
+  stdout("  justfixit.AI — JFX Executor");
+  stdout("=".repeat(60));
+  stdout(`  Package:  ${pkg.package_id}`);
+  stdout(`  Name:     ${pkg.metadata.name}`);
+  stdout(`  Version:  ${pkg.version}`);
+  stdout(`  Platform: ${pkg.metadata.platform.join(", ")}`);
+  stdout(`  Risk:     ${pkg.metadata.risk_level}`);
+  stdout(`  Steps:    ${pkg.execution.steps.length}`);
+  stdout(`  Mode:     ${modeLabel}`);
+  stdout("=".repeat(60));
+  stdout("");
+}
+
 /**
  * Execute the JFX CLI workflow and return the process exit code (`0` or `1`).
  *
- * Dry-run is the default mode and never mutates the host. Real execution
+ * Subcommands: `keygen`, `sign`, `verify`.
+ * Default mode is dry-run and never mutates the host (verifying any declared
+ * `signatures.content_hash` against the canonical body). Real execution
  * (`--execute`) enforces package validation, fail-closed signature verification,
- * and explicit interactive human confirmation before invoking any executor.
+ * and explicit interactive human confirmation before printing `Mode: REAL` or
+ * invoking any executor.
  */
 export async function runCli(
   argv: readonly string[],
@@ -430,6 +966,21 @@ export async function runCli(
   const stderr = deps.stderr ?? ((line: string) => console.error(line));
   const env = deps.env ?? process.env;
   const detectedPlatform = deps.platform ?? detectPlatform();
+
+  // Handle top-level help & signing subcommands (`justfixit-jfx#12`)
+  if (argv[0] === "--help" || argv[0] === "-h") {
+    printUsage(stdout);
+    return 0;
+  }
+  if (argv[0] === "keygen") {
+    return runKeygenSubcommand(argv.slice(1), stdout, stderr);
+  }
+  if (argv[0] === "sign") {
+    return runSignSubcommand(argv.slice(1), stdout, stderr);
+  }
+  if (argv[0] === "verify") {
+    return runVerifySubcommand(argv.slice(1), deps, stdout, stderr);
+  }
 
   let parsedArgs: ParsedCliArgs;
   try {
@@ -473,27 +1024,13 @@ export async function runCli(
     return 1;
   }
 
-  // ── Header ──
-
-  stdout("");
-  stdout("=".repeat(60));
-  stdout("  justfixit.AI — JFX Executor");
-  stdout("=".repeat(60));
-  stdout(`  Package:  ${pkg.package_id}`);
-  stdout(`  Name:     ${pkg.metadata.name}`);
-  stdout(`  Version:  ${pkg.version}`);
-  stdout(`  Platform: ${pkg.metadata.platform.join(", ")}`);
-  stdout(`  Risk:     ${pkg.metadata.risk_level}`);
-  stdout(`  Steps:    ${pkg.execution.steps.length}`);
-  stdout(`  Mode:     ${dryRun ? "DRY RUN" : noSudo ? "REAL (no sudo)" : "REAL"}`);
-  stdout("=".repeat(60));
-  stdout("");
+  const dryRunResult = dryRunPackage(pkg, detectedPlatform);
 
   // ── Dry-run mode (default) ──
 
-  const dryRunResult = dryRunPackage(pkg, detectedPlatform);
-
   if (dryRun) {
+    printPackageHeader(stdout, pkg, "DRY RUN");
+
     if (dryRunResult.validation_errors.length > 0) {
       stdout("Validation warnings:");
       for (const err of dryRunResult.validation_errors) {
@@ -514,6 +1051,21 @@ export async function runCli(
     stdout(`Risk score: ${dryRunResult.risk_score}/100`);
     stdout(`Estimated time: ${dryRunResult.estimated_time_seconds}s`);
     stdout("");
+
+    // Verify canonical content_hash integrity whenever declared (`justfixit-jfx#13`)
+    const declaredHash = pkg.signatures?.content_hash;
+    if (typeof declaredHash === "string" && declaredHash.length > 0) {
+      const computedHash = computeContentHash(pkg);
+      if (computedHash !== declaredHash) {
+        stderr(
+          "Error: signatures.content_hash mismatch (package body was modified after hashing).",
+        );
+        stderr(`  Declared: ${declaredHash}`);
+        stderr(`  Computed: ${computedHash}`);
+        return 1;
+      }
+    }
+
     return 0;
   }
 
@@ -571,7 +1123,9 @@ export async function runCli(
     return 1;
   }
 
-  // ── Real execution ──
+  // ── Real execution (print Mode: REAL ONLY AFTER all gates pass — `justfixit-jfx#14`) ──
+
+  printPackageHeader(stdout, pkg, noSudo ? "REAL (no sudo)" : "REAL");
 
   const executor = deps.createExecutor
     ? deps.createExecutor({ verbose, skipElevated: noSudo })

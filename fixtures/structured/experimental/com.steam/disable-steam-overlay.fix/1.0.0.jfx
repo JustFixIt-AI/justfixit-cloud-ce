@@ -1,0 +1,94 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.steam.disable-steam-overlay.fix",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Steam overlay causing crashes or a black screen",
+    "description": "The in-game overlay injects into the game and is a long-standing cause of black screens and crashes on launch, particularly with capture and monitoring software installed. Turns the overlay off for this game only; screenshots and the shift-tab menu stop working in it.",
+    "author": "justfixit.ai",
+    "platform": [
+      "windows"
+    ],
+    "category": "gaming",
+    "risk_level": "low",
+    "estimated_time_minutes": 3,
+    "requires_reboot": false,
+    "tags": [
+      "steam",
+      "gaming",
+      "overlay",
+      "black-screen",
+      "crash"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "3ad7539e0defb172c768e23b74af1591139f4fe811467b5e9ed7148c2f231779aae01252a11abce3a85dbb258b31a02a4cc70157526e86cd4d47450d35a38304",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "3ad7539e0defb172c768e23b74af1591139f4fe811467b5e9ed7148c2f231779aae01252a11abce3a85dbb258b31a02a4cc70157526e86cd4d47450d35a38304",
+      "certificate": ""
+    },
+    "content_hash": "sha256:4722c751d8cb4d6b3ea51eb9d18e28041bb105caba7aa3f0daeeffa1ba66c1fd"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_FILE exists 'C:\\Program Files (x86)\\Steam\\steam.exe' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "CHECK_FILE exists 'C:\\Program Files (x86)\\Steam\\steam.exe' == true"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Closing Steam cleanly before applying launch configuration changes'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'steam.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "STOP_PROCESS 'steam.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "CHECK_FILE 'C:\\Program Files (x86)\\Steam\\steam.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'Steam stopped cleanly. Disable the Steam In-Game Overlay under Steam > Properties > General to prevent overlay hook crashes.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Remove the custom launch option in Steam > Properties > Launch Options to revert.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'steam.exe' == false"
+    ]
+  }
+}

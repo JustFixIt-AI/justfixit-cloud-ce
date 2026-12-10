@@ -1,0 +1,112 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.security.clear-quarantine",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Audit macOS Gatekeeper and Applications Security",
+    "description": "Audits macOS Gatekeeper enforcement status and verifies the /Applications directory without weakening system permissions or disabling security controls.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "security",
+    "risk_level": "low",
+    "estimated_time_minutes": 3,
+    "requires_reboot": false,
+    "tags": [
+      "quarantine",
+      "security",
+      "macos",
+      "xattr",
+      "gatekeeper",
+      "app-launch",
+      "permissions",
+      "damaged-app"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_FILE exists '/Applications' == true",
+      "CHECK_PERMISSION '/Applications' readable == true"
+    ],
+    "applies_when": "ALL"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']",
+    "CHECK_FILE exists '/Applications' == true"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting macOS Gatekeeper and /Applications security audit'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Checking current Gatekeeper status'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'spctl' '--status'",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 15
+      },
+      {
+        "step": 3,
+        "op": "CHECK_FILE exists '/Applications'",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 10
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Gatekeeper and /Applications security audit completed.'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Gatekeeper audit complete. No permissions were weakened.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'sw_vers'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Audit is read-only; no system state was modified.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_FILE exists '/Applications' == true"
+    ],
+    "timeout_minutes": 3
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "8a6539a14e3992492d0092293cf755ec84096c4f20342b753baf084011a2d4a7e61fefdd13fd8690aceab31ef4b7fc3368e71421b43d303c648f0ec4c3956008",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "8a6539a14e3992492d0092293cf755ec84096c4f20342b753baf084011a2d4a7e61fefdd13fd8690aceab31ef4b7fc3368e71421b43d303c648f0ec4c3956008",
+      "certificate": ""
+    },
+    "content_hash": "sha256:4e3a19af9c43ccfe1cc88522934e4a050d5e8cbbde6975768501c7ff88c37ce4",
+    "signature_format": "ed25519"
+  }
+}

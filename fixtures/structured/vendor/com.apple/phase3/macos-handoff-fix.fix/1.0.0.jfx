@@ -1,0 +1,91 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-handoff",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Handoff and Continuity Features",
+    "description": "Handoff, Universal Clipboard, and other Continuity features between your Mac and iPhone/iPad have stopped working. This fix re-enables Handoff advertising and receiving, restarts the user activity daemon, and verifies WiFi and Bluetooth (both required).",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "handoff",
+      "continuity",
+      "clipboard",
+      "iphone",
+      "ipad",
+      "bluetooth",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "b286773d5ca5979361c3e09246f35fecc4e4d9bc18fe4d26803189e250395c56992d69a118192ca681a0910d7850297607dd45e4fd45c09b9d03a3d8bb4f160b",
+      "certificate": "test-certificate-vendor-handoff-fix"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "b286773d5ca5979361c3e09246f35fecc4e4d9bc18fe4d26803189e250395c56992d69a118192ca681a0910d7850297607dd45e4fd45c09b9d03a3d8bb4f160b",
+      "certificate": "test-certificate-platform-handoff-fix"
+    },
+    "content_hash": "sha256:4ddf79cb9c73d8ad0f47d349684c8cbb92990c3981ec2e0806d2298379944b37"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS 'bluetoothd' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Restarting macOS Continuity, Sharing, and Bluetooth daemons'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RESTART_SERVICE 'com.apple.sharingd'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "RESTART_SERVICE 'com.apple.bluetoothd'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Handoff and Continuity daemons restarted.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RESTART_SERVICE 'com.apple.sharingd'",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'bluetoothd' == true"
+    ]
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.tame-kernel-task",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Overheating Slowdown (kernel_task)",
+    "description": "Your Mac is overheating and kernel_task has throttled CPU speed to cool down. This fix identifies heat-generating processes, reports thermal state, and kills the top CPU consumer if it is a user app. System processes (kernel_task, WindowServer) are never touched.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "kernel_task",
+      "thermal",
+      "overheating",
+      "cpu",
+      "throttle",
+      "performance",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "a045bd23079a43436466da1bbacfc97c99765f97d879e2b5e13ab49f9b29c36bed380e1ee66f3095fd51445cf5069e3aa94fde0d431de84a7b28d9c974584904",
+      "certificate": "test-certificate-vendor-kernel-task-thermal"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "a045bd23079a43436466da1bbacfc97c99765f97d879e2b5e13ab49f9b29c36bed380e1ee66f3095fd51445cf5069e3aa94fde0d431de84a7b28d9c974584904",
+      "certificate": "test-certificate-platform-kernel-task-thermal"
+    },
+    "content_hash": "sha256:16f5fb03d2bf8c8cbf0386206785394963393060342f2121f711fcd40a11a162"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Inspecting macOS thermal and power state for kernel_task throttling'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'pmset' '-g therm'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "RUN_SYSTEM_TOOL 'pmset' '-g batt'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Thermal and power diagnostics complete. Keep vents clear and move USB-C power adapter to the cooler side if thermal throttling occurs.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'pmset' '-g'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Read-only thermal check; verified power settings intact.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

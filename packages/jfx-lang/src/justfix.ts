@@ -1,200 +1,412 @@
 #!/usr/bin/env node
 /**
- * justfix CLI — Describe your problem, AI diagnoses it, executes a certified fix.
+ * justfix CLI — Describe your problem, AI matches a JFX fixture, previews by
+ * default, and only executes when explicitly authorized and verified.
+ *
+ * Security invariants (fail-closed, parity with `cli.ts` — `BUG-060` / `#116`):
+ *   1. Dry-run is the DEFAULT mode (`dryRun = true`). Running
+ *      `justfix "my printer isn't working"` or `justfix --dry-run "..."`
+ *      displays the diagnosis and execution plan with zero system mutations
+ *      and verifies any declared `signatures.content_hash` against the body.
+ *   2. Real execution requires ALL THREE gates in order BEFORE printing
+ *      `Mode: REAL` or constructing an executor:
+ *      (a) explicit `--execute` flag (cannot be combined with `--dry-run`;
+ *          `--auto-approve` is removed and rejected fail-closed),
+ *      (b) schema & zero-shell JFX validation (`validatePackage` + step-level
+ *          `dryRunPackage`),
+ *      (c) cryptographic signature + canonical content-hash verification
+ *          against an explicit/bundled trust anchor (`--trusted-key <hex|path>`,
+ *          `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled
+ *          `config/trust/jfx-production-public-key.hex`) — ZERO fallback to
+ *          `fixtures/dev-trusted-pubkey.hex`, AND
+ *      (d) explicit interactive human confirmation typing `"yes"` on a TTY
+ *          (no default-yes `[Y/n]`; non-interactive stdin fails closed).
  *
  * Usage:
- *   pnpm --filter @justfixit/jfx-lang justfix "my printer isn't working"
- *   pnpm --filter @justfixit/jfx-lang justfix --dry-run "dns is slow"
- *   pnpm --filter @justfixit/jfx-lang justfix --auto-approve "wifi keeps dropping"
+ *   justfix [--dry-run] "describe your problem"
+ *   justfix --execute [--trusted-key <hex|path>] [--no-sudo] [--verbose] "describe your problem"
  */
 
-import { createInterface } from "node:readline";
-import { readFileSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import type { JfxPackage } from "@justfixit/shared-types";
-import { verifyPackage } from "./signature-contract.js";
 import { diagnoseWithAI } from "./ai-diagnose.js";
+import type { DiagnoseComplete, Diagnosis } from "./ai-diagnose.js";
 import { loadFixtureCatalog, loadFixtureById } from "./fixture-catalog.js";
+import type { FixtureSummary } from "./fixture-catalog.js";
 import { validatePackage } from "./validator.js";
 import { dryRunPackage } from "./dry-run.js";
+import type { DryRunPlatform } from "./dry-run.js";
 import { createInterpreter } from "./interpreter.js";
+import type { CommandExecutor, StepEvent } from "./interpreter.js";
 import { createRealExecutor } from "./executor.js";
-import type { StepEvent } from "./interpreter.js";
+import { computeContentHash } from "./signature.js";
+import {
+  resolveTrustAnchor,
+  verifyPackageForExecution,
+  type ResolvedTrustAnchor,
+} from "./cli.js";
 
-// ── Platform detection ──
+// ── Types ────────────────────────────────────────────────────────
 
-type Platform = "windows" | "macos" | "linux";
+/** Parsed CLI arguments for `justfix`. */
+export interface ParsedJustfixArgs {
+  dryRun: boolean;
+  execute: boolean;
+  noSudo: boolean;
+  verbose: boolean;
+  trustedKey?: string;
+  problemDescription: string;
+}
 
-function detectPlatform(): Platform {
+/** Injectable runtime dependencies for deterministic testing of {@link runJustfix}. */
+export interface JustfixDeps {
+  env?: NodeJS.ProcessEnv;
+  platform?: DryRunPlatform;
+  fixturesDir?: string;
+  stdout?: (line: string) => void;
+  stderr?: (line: string) => void;
+  /** Optional custom diagnosis function for deterministic unit tests. */
+  diagnose?: (
+    problemDescription: string,
+    platform: DryRunPlatform,
+    catalog: FixtureSummary[],
+  ) => Promise<Diagnosis>;
+  /** Optional AI completion override passed to `diagnoseWithAI`. */
+  complete?: DiagnoseComplete;
+  /**
+   * Explicit confirmation hook for testing or embedding.
+   * When omitted, {@link promptStrictConfirmation} prompts on a TTY for
+   * literal `"yes"` and fails closed when `stdin` is non-interactive.
+   */
+  confirm?: (pkg: JfxPackage) => Promise<boolean> | boolean;
+  /** Executor factory override for deterministic unit testing. */
+  createExecutor?: (opts: { verbose: boolean; skipElevated: boolean }) => CommandExecutor;
+  /** Override bundled trust root lookup paths for deterministic unit testing. */
+  defaultTrustRootPaths?: readonly string[];
+}
+
+// ── Constants & Helpers ──────────────────────────────────────────
+
+const JUSTFIX_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_FIXTURES_DIR = resolve(JUSTFIX_DIR, "../../../fixtures/packages");
+
+function detectPlatform(): DryRunPlatform {
   const p = process.platform;
   if (p === "win32") return "windows";
   if (p === "darwin") return "macos";
   return "linux";
 }
 
-// ── Parse CLI args ──
-
-const args = process.argv.slice(2);
-const flags = new Set(args.filter((a) => a.startsWith("--")));
-const positional = args.filter((a) => !a.startsWith("--"));
-
-const dryRun = flags.has("--dry-run");
-const noSudo = flags.has("--no-sudo");
-const verbose = flags.has("--verbose") || flags.has("-v");
-const autoApprove = flags.has("--auto-approve");
-
-const problemDescription = positional.join(" ").trim();
-
-if (!problemDescription) {
-  console.error("Usage: justfix [flags] \"describe your problem\"");
-  console.error("");
-  console.error("Flags:");
-  console.error("  --dry-run       Show fix plan without executing");
-  console.error("  --no-sudo       Skip commands requiring elevation");
-  console.error("  --verbose       Print each command before execution");
-  console.error("  --auto-approve  Skip confirmation prompt");
-  console.error("");
-  console.error("Examples:");
-  console.error("  justfix \"my printer isn't working\"");
-  console.error("  justfix --dry-run \"dns is slow\"");
-  console.error("  justfix \"wifi keeps dropping\"");
-  process.exit(1);
+function printUsage(write: (line: string) => void): void {
+  write('Usage: justfix [--dry-run] [--execute] [--trusted-key <hex|path>] [--no-sudo] [--verbose] "describe your problem"');
+  write("");
+  write("Default mode is dry-run (no changes made). Real execution requires --execute,");
+  write("a valid cryptographic signature under a trusted key (never the dev test key by default),");
+  write('and interactive TTY confirmation typing "yes".');
+  write("");
+  write("Flags:");
+  write("  --dry-run                  Show fix plan without executing (default)");
+  write("  --execute                  Execute a verified fix package after confirmation");
+  write("  --trusted-key <hex|path>   Trusted 64-hex Ed25519 key or key file (.hex, SPKI .pem, or hybrid v2 .json)");
+  write("  --no-sudo                  Skip commands requiring elevation");
+  write("  --verbose, -v              Print diagnostic reasoning and each command");
+  write("  --help, -h                 Show this usage message");
 }
 
-// ── Locate fixtures ──
+/**
+ * Parse and validate `justfix` CLI arguments fail-closed.
+ *
+ * Defaults to dry-run (`dryRun: true`, `execute: false`) unless `--execute` is
+ * explicitly passed. Rejects `--auto-approve`, unknown flags, conflicting
+ * `--dry-run` + `--execute`, missing `--trusted-key` values, and missing
+ * problem descriptions.
+ */
+export function parseJustfixArgs(argv: readonly string[]): ParsedJustfixArgs {
+  let explicitDryRun = false;
+  let execute = false;
+  let noSudo = false;
+  let verbose = false;
+  let trustedKey: string | undefined;
+  const positional: string[] = [];
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-const fixturesDir = resolve(__dirname, "../../../fixtures/packages");
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--dry-run") {
+      explicitDryRun = true;
+    } else if (arg === "--execute") {
+      execute = true;
+    } else if (arg === "--no-sudo") {
+      noSudo = true;
+    } else if (arg === "--verbose" || arg === "-v") {
+      verbose = true;
+    } else if (arg === "--trusted-key") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        throw new Error("--trusted-key requires a 64-hex public key or file path");
+      }
+      trustedKey = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--trusted-key=")) {
+      const val = arg.slice("--trusted-key=".length).trim();
+      if (!val) {
+        throw new Error("--trusted-key requires a non-empty 64-hex public key or file path");
+      }
+      trustedKey = val;
+    } else if (arg === "--auto-approve") {
+      throw new Error(
+        "--auto-approve is not supported: explicit interactive TTY confirmation is required for --execute",
+      );
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown flag: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
 
-// ── Signature verification ──
+  if (explicitDryRun && execute) {
+    throw new Error("Conflicting flags: --dry-run and --execute cannot be combined");
+  }
 
-function trustedPubKeyHex(): string | undefined {
-  const env = process.env.JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX?.trim();
-  if (env) return env;
+  const problemDescription = positional.join(" ").trim();
+  if (!problemDescription) {
+    throw new Error("Missing required problem description");
+  }
+
+  return {
+    dryRun: !execute,
+    execute,
+    noSudo,
+    verbose,
+    trustedKey,
+    problemDescription,
+  };
+}
+
+/**
+ * Prompt a human operator on an interactive TTY to explicitly type `"yes"`.
+ * Fails closed when stdin is not a TTY or when the user enters anything other
+ * than literal `"yes"` (never defaults to yes on Enter or `"y"`).
+ */
+async function promptStrictConfirmation(
+  pkg: JfxPackage,
+  stderr: (line: string) => void,
+): Promise<boolean> {
+  if (!process.stdin.isTTY) {
+    stderr(
+      "Execution rejected: interactive TTY confirmation is required to run with --execute (stdin is not a TTY).",
+    );
+    return false;
+  }
+
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+  });
   try {
-    return readFileSync(resolve(__dirname, "../../../fixtures/dev-trusted-pubkey.hex"), "utf8").trim();
-  } catch {
-    return undefined;
+    const answer = await rl.question(
+      `Type "yes" to execute ${pkg.package_id} v${pkg.version} (risk: ${pkg.metadata.risk_level}, ${pkg.execution.steps.length} step(s)): `,
+    );
+    return answer.trim().toLowerCase() === "yes";
+  } finally {
+    rl.close();
   }
 }
 
-function verifySignature(pkg: JfxPackage): { valid: boolean; reason?: string } {
-  const pub = trustedPubKeyHex();
-  if (!pub) return { valid: false, reason: "no trusted public key (set JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX)" };
-  const res = verifyPackage(pkg, pub);
-  return res.valid ? { valid: true } : { valid: false, reason: res.error };
-}
+// ── Main Runner ──────────────────────────────────────────────────
 
-// ── Main ──
+/**
+ * Execute the `justfix` CLI workflow and return the process exit code (`0` or `1`).
+ */
+export async function runJustfix(
+  argv: readonly string[],
+  deps: JustfixDeps = {},
+): Promise<number> {
+  const stdout = deps.stdout ?? ((line: string) => console.log(line));
+  const stderr = deps.stderr ?? ((line: string) => console.error(line));
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? detectPlatform();
+  const fixturesDir = deps.fixturesDir ?? DEFAULT_FIXTURES_DIR;
 
-async function main() {
-  const platform = detectPlatform();
-  const platformLabel = platform === "windows" ? "Windows" : platform === "macos" ? "macOS" : "Linux";
+  if (argv[0] === "--help" || argv[0] === "-h") {
+    printUsage(stdout);
+    return 0;
+  }
 
-  console.log("");
-  console.log(`Analyzing your problem...`);
-  console.log(`  Platform: ${platformLabel}`);
-  console.log("");
+  let parsedArgs: ParsedJustfixArgs;
+  try {
+    parsedArgs = parseJustfixArgs(argv);
+  } catch (err) {
+    stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    stderr("");
+    printUsage(stderr);
+    return 1;
+  }
 
-  // Load fixture catalog for this platform
+  const { dryRun, noSudo, verbose, trustedKey, problemDescription } = parsedArgs;
+  const platformLabel =
+    platform === "windows" ? "Windows" : platform === "macos" ? "macOS" : "Linux";
+
+  stdout("");
+  stdout("Analyzing your problem...");
+  stdout(`  Platform: ${platformLabel}`);
+  stdout("");
+
   const catalog = loadFixtureCatalog(fixturesDir, platform);
   if (verbose) {
-    console.log(`  Loaded ${catalog.length} fixtures for ${platform}`);
+    stdout(`  Loaded ${catalog.length} fixtures for ${platform}`);
   }
 
-  // Call Claude for diagnosis
-  let diagnosis;
+  let diagnosis: Diagnosis;
   try {
-    diagnosis = await diagnoseWithAI(problemDescription, platform, catalog);
+    diagnosis = deps.diagnose
+      ? await deps.diagnose(problemDescription, platform, catalog)
+      : await diagnoseWithAI(problemDescription, platform, catalog, deps.complete);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`Error: ${msg}`);
-    process.exit(1);
+    stderr(`Error: ${msg}`);
+    return 1;
   }
 
-  // Display diagnosis
-  console.log("Diagnosis:");
-  console.log(`  ${diagnosis.problem}`);
-  console.log(`  Confidence: ${Math.round(diagnosis.confidence * 100)}%`);
+  stdout("Diagnosis:");
+  stdout(`  ${diagnosis.problem}`);
+  stdout(`  Confidence: ${Math.round(diagnosis.confidence * 100)}%`);
   if (verbose) {
-    console.log(`  Reasoning: ${diagnosis.reasoning}`);
+    stdout(`  Reasoning: ${diagnosis.reasoning}`);
   }
-  console.log("");
+  stdout("");
 
-  // Check if we have a matching fixture
   if (!diagnosis.suggested_fixture_id) {
-    console.log("No certified fix available for this problem yet.");
-    console.log("Category: " + diagnosis.category);
-    console.log("");
-    console.log("This problem may require manual intervention or a custom fix.");
-    process.exit(0);
+    stdout("No certified fix available for this problem yet.");
+    stdout(`Category: ${diagnosis.category}`);
+    stdout("");
+    stdout("This problem may require manual intervention or a custom fix.");
+    return 0;
   }
 
-  // Load the matched fixture
   const pkg = loadFixtureById(fixturesDir, diagnosis.suggested_fixture_id);
   if (!pkg) {
-    console.error(`Error: Fixture '${diagnosis.suggested_fixture_id}' not found in catalog.`);
-    process.exit(1);
+    stderr(`Error: Fixture '${diagnosis.suggested_fixture_id}' not found in catalog.`);
+    return 1;
   }
 
-  // Validate the package
+  // Validate schema & JFX vocabulary constraints
   const validation = validatePackage(pkg);
   if (!validation.valid) {
-    console.error("Fixture validation failed:");
+    stderr("Fixture validation failed:");
     for (const err of validation.errors) {
-      console.error(`  - [${err.path}] ${err.message}`);
+      stderr(`  - [${err.path}] ${err.message}`);
     }
-    process.exit(1);
+    return 1;
   }
 
-  // *** SIGNATURE VERIFICATION GATE ***
-  // This is THE gate. Failed signature = no execution.
-  const sigResult = verifySignature(pkg);
-  if (!sigResult.valid) {
-    console.error(`Signature verification failed: ${sigResult.reason}`);
-    console.error("Refusing to execute unsigned or improperly signed package.");
-    process.exit(1);
-  }
-  if (verbose) {
-    console.log("  Signature verification: PASS");
-  }
-
-  // Display matched fix
-  console.log(`Matched fix: ${pkg.metadata.name} (${pkg.package_id})`);
-  console.log(`  Risk: ${pkg.metadata.risk_level} | Time: ~${pkg.metadata.estimated_time_minutes} min | Steps: ${pkg.execution.steps.length}`);
-  console.log("");
-
-  // Generate and display plan
   const plan = dryRunPackage(pkg, platform);
-  console.log("Plan:");
+
+  // Display matched fix & plan
+  stdout(`Matched fix: ${pkg.metadata.name} (${pkg.package_id})`);
+  stdout(
+    `  Risk: ${pkg.metadata.risk_level} | Time: ~${pkg.metadata.estimated_time_minutes} min | Steps: ${pkg.execution.steps.length}`,
+  );
+  stdout("");
+  stdout("Plan:");
   for (const step of plan.plan) {
-    console.log(`  ${step.step_number}. ${step.human_description}`);
+    stdout(`  ${step.step_number}. ${step.human_description}`);
   }
-  console.log("");
+  stdout("");
 
-  // Dry-run mode stops here
+  // ── Dry-run mode (default) ──
+
   if (dryRun) {
-    console.log(`Risk score: ${plan.risk_score}/100`);
-    console.log(`Estimated time: ${plan.estimated_time_seconds}s`);
-    console.log("");
-    console.log("(dry run — nothing was executed)");
-    process.exit(0);
-  }
+    stdout("Mode: DRY RUN");
+    stdout(`Risk score: ${plan.risk_score}/100`);
+    stdout(`Estimated time: ${plan.estimated_time_seconds}s`);
+    stdout("");
 
-  // Confirmation
-  if (!autoApprove) {
-    const confirmed = await askConfirmation("Execute this fix? [Y/n] ");
-    if (!confirmed) {
-      console.log("Cancelled.");
-      process.exit(0);
+    const declaredHash = pkg.signatures?.content_hash;
+    if (typeof declaredHash === "string" && declaredHash.length > 0) {
+      const computedHash = computeContentHash(pkg);
+      if (computedHash !== declaredHash) {
+        stderr(
+          "Error: signatures.content_hash mismatch (package body was modified after hashing).",
+        );
+        stderr(`  Declared: ${declaredHash}`);
+        stderr(`  Computed: ${computedHash}`);
+        return 1;
+      }
     }
-    console.log("");
+
+    stdout("(dry run — nothing was executed; pass --execute with a trusted key to run)");
+    return 0;
   }
 
-  // Execute for real
-  const executor = createRealExecutor({ verbose, skipElevated: noSudo });
+  // ── Real execution gate 1: Step-level validation ──
+
+  if (!plan.valid) {
+    stderr("Execution rejected: package failed step validation:");
+    for (const err of plan.validation_errors) {
+      stderr(`  - ${err}`);
+    }
+    return 1;
+  }
+
+  // ── Real execution gate 2: Cryptographic signature verification (fail-closed, NO dev key fallback) ──
+
+  let trustAnchor: ResolvedTrustAnchor;
+  try {
+    trustAnchor = resolveTrustAnchor({
+      trustedKeyArg: trustedKey,
+      env,
+      defaultTrustRootPaths: deps.defaultTrustRootPaths,
+    });
+  } catch (err) {
+    stderr(
+      `Signature verification failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+
+  const verification = verifyPackageForExecution(pkg, trustAnchor);
+  if (!verification.valid) {
+    stderr(
+      `Execution rejected: cryptographic signature verification failed (${verification.scheme}): ${verification.error ?? "unverified package"}`,
+    );
+    stderr("Refusing to execute unsigned or improperly signed package.");
+    return 1;
+  }
+
+  stdout(`Signature verified: ${verification.detail ?? verification.scheme}`);
+  stdout("");
+
+  // ── Real execution gate 3: Explicit human confirmation (fail-closed) ──
+
+  let confirmed = false;
+  try {
+    confirmed = deps.confirm
+      ? Boolean(await deps.confirm(pkg))
+      : await promptStrictConfirmation(pkg, stderr);
+  } catch (err) {
+    stderr(
+      `Execution rejected: confirmation prompt failed (${err instanceof Error ? err.message : "unknown error"})`,
+    );
+    return 1;
+  }
+
+  if (!confirmed) {
+    stderr("Execution cancelled: explicit human confirmation was not granted.");
+    return 1;
+  }
+
+  // ── Real execution (print Mode: REAL only after all gates pass) ──
+
+  stdout(`Mode: ${noSudo ? "REAL (no sudo)" : "REAL"}`);
+  stdout("Executing...");
+  stdout("");
+
+  const executor = deps.createExecutor
+    ? deps.createExecutor({ verbose, skipElevated: noSudo })
+    : createRealExecutor({ verbose, skipElevated: noSudo });
 
   const totalSteps = pkg.execution.steps.length;
   const interpreter = createInterpreter({
@@ -210,57 +422,68 @@ async function main() {
       }[event.kind];
 
       if (event.kind === "start") {
-        process.stdout.write(`  [${icon.padEnd(4)}] Step ${event.stepNumber}/${totalSteps}: ${event.op}`);
+        stdout(`  [${icon.padEnd(4)}] Step ${event.stepNumber}/${totalSteps}: ${event.op}`);
       } else if (event.kind === "success") {
-        // Overwrite the line
-        process.stdout.write(`\r  [${icon.padEnd(4)}] Step ${event.stepNumber}/${totalSteps}: done\n`);
+        stdout(`  [${icon.padEnd(4)}] Step ${event.stepNumber}/${totalSteps}: done`);
       } else if (event.kind === "fail") {
-        process.stdout.write(`\r  [${icon}] Step ${event.stepNumber}/${totalSteps}: ${event.error}\n`);
+        stdout(`  [${icon}] Step ${event.stepNumber}/${totalSteps}: ${event.error}`);
       } else if (event.kind === "skip") {
-        process.stdout.write(`\r  [${icon}] Step ${event.stepNumber}/${totalSteps}: skipped\n`);
+        stdout(`  [${icon}] Step ${event.stepNumber}/${totalSteps}: skipped`);
       } else if (event.kind === "rollback") {
-        console.log(`  [${icon}] Rolling back: ${event.op}`);
+        stdout(`  [${icon}] Rolling back: ${event.op}`);
       }
     },
   });
 
-  console.log("Running...");
   const result = await interpreter.execute(pkg);
 
-  console.log("");
+  stdout("");
   if (result.outcome === "success") {
-    console.log(`Fixed! ${result.steps_completed}/${result.steps_total} steps completed in ${result.execution_time_seconds.toFixed(1)}s`);
+    stdout(
+      `Fixed! ${result.steps_completed}/${result.steps_total} steps completed in ${result.execution_time_seconds.toFixed(1)}s`,
+    );
   } else {
-    console.log(`Result: ${result.outcome.toUpperCase()}`);
-    console.log(`Steps completed: ${result.steps_completed}/${result.steps_total}`);
-    console.log(`Time: ${result.execution_time_seconds.toFixed(1)}s`);
+    stdout(`Result: ${result.outcome.toUpperCase()}`);
+    stdout(`Steps completed: ${result.steps_completed}/${result.steps_total}`);
+    stdout(`Time: ${result.execution_time_seconds.toFixed(1)}s`);
     if (result.rollback_performed) {
-      console.log("Rollback: performed");
+      stdout("Rollback: performed");
     }
     if (result.error) {
-      console.log(`Error: ${result.error}`);
+      stdout(`Error: ${result.error}`);
     }
   }
-  console.log("");
+  stdout("");
 
-  process.exit(result.outcome === "success" ? 0 : 1);
+  return result.outcome === "success" ? 0 : 1;
 }
 
-// ── Confirmation prompt ──
+// ── Direct CLI Entrypoint Guard ──────────────────────────────────
 
-function askConfirmation(prompt: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const rl = createInterface({
-      input: process.stdin,
-      output: process.stdout,
-    });
-
-    rl.question(prompt, (answer) => {
-      rl.close();
-      const a = answer.trim().toLowerCase();
-      resolve(a === "" || a === "y" || a === "yes");
-    });
-  });
+function isMainModule(argv1: string | undefined, metaUrl: string): boolean {
+  if (!argv1) {
+    return false;
+  }
+  const canonical = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  const a = canonical(argv1);
+  const b = canonical(fileURLToPath(metaUrl));
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-main();
+if (isMainModule(process.argv[1], import.meta.url)) {
+  runJustfix(process.argv.slice(2)).then(
+    (code) => {
+      process.exit(code);
+    },
+    (err) => {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    },
+  );
+}

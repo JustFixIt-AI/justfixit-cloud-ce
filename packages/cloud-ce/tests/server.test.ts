@@ -1,12 +1,15 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AddressInfo } from "node:net";
 import {
+  API_KEY_MIN_LENGTH,
   ARTIFACT_SIG_DOMAINS,
   DEFAULT_CLOUD_CE_HOST,
+  SECRET_MIN_DISTINCT_CHARS,
+  buildCloudCeOptionsFromEnv,
   buildSignedCatalog,
   computePackageRiskScore,
   createCloudCeApp,
@@ -14,12 +17,14 @@ import {
   extractPackageRiskLevel,
   generateHybridSigningKeypairV2,
   generateSigningKeypair,
+  parseApiKeysJson,
   resolveBindHost,
   signArtifactBytes,
   signArtifactHybridV2,
   validateOllamaUrl,
   verifyArtifactBytes,
   verifyArtifactHybridV2,
+  verifyCatalogDirectory,
   type HybridSignatureEnvelopeV2,
 } from "../src/index.js";
 
@@ -394,75 +399,48 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
     expect(computePackageRiskScore([])).toBe(0.45);
   });
 
-  it("handles malformed catalog.json and null/non-object .jfx package files gracefully without crashing", async () => {
-    // 1. Malformed non-object catalog.json
+  it("fails closed on malformed catalog.json and rejects non-object .jfx package files in verified mode", async () => {
+    // 1. Malformed non-object catalog.json fails closed even with allowUnsignedCatalog: true
     const badCatDir = makeTempDir("jfx-bad-cat-");
     writeFileSync(join(badCatDir, "catalog.json"), "null\n", "utf8");
-    const srvBadCat = await startServer({
-      catalogDir: badCatDir,
-      allowAnonymous: true,
-      confirmationSecret: makeTestSecret(),
-    });
-    try {
-      const health = await fetch(`${srvBadCat.baseUrl}/health`);
-      expect(health.status).toBe(200);
-      expect(await health.json()).toMatchObject({ catalog_packages: 0 });
-    } finally {
-      await srvBadCat.close();
-    }
-
-    // 2. Valid catalog.json pointing to a .jfx file containing JSON `null` or array `[]`
-    const nullPkgDir = makeTempDir("jfx-null-pkg-");
-    mkdirSync(join(nullPkgDir, "packages", "com.example.nullpkg"), { recursive: true });
-    mkdirSync(join(nullPkgDir, "packages", "com.example.arrpkg"), { recursive: true });
-    writeFileSync(
-      join(nullPkgDir, "packages", "com.example.nullpkg", "1.0.0.jfx"),
-      "null\n",
-      "utf8",
-    );
-    writeFileSync(
-      join(nullPkgDir, "packages", "com.example.arrpkg", "1.0.0.jfx"),
-      "[1,2,3]\n",
-      "utf8",
-    );
-    writeFileSync(
-      join(nullPkgDir, "catalog.json"),
-      JSON.stringify({
-        version: 2,
-        updated_at: "2026-12-09T00:00:00Z",
-        packages: {
-          "com.example.nullpkg": {
-            latest: "1.0.0",
-            tier: 2,
-            name: "Null Package",
-            description: "Tests null .jfx handling",
-            category: "other",
-            tags: ["nullpkg"],
-            versions: {},
-          },
-          "com.example.arrpkg": {
-            latest: "1.0.0",
-            tier: 2,
-            name: "Array Package",
-            description: "Tests array .jfx handling",
-            category: "other",
-            tags: ["arrpkg"],
-          },
-        },
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: badCatDir,
+        allowAnonymous: true,
+        allowUnsignedCatalog: true,
+        confirmationSecret: makeTestSecret(),
       }),
-      "utf8",
-    );
-    const srvNullPkg = await startServer({
-      catalogDir: nullPkgDir,
+    ).toThrow(/catalog\.json must be a JSON object/);
+
+    // 2. Empty catalog dir (no catalog.json, e.g. fresh Docker mount with only .gitkeep)
+    //    starts cleanly with 0 packages when no trusted key is configured, and MUST NOT
+    //    serve any unverified catalog files dropped into the directory later.
+    const emptyCatDir = makeTempDir("jfx-empty-cat-");
+    writeFileSync(join(emptyCatDir, ".gitkeep"), "", "utf8");
+    const srvEmpty = await startServer({
+      catalogDir: emptyCatDir,
       allowAnonymous: true,
       confirmationSecret: makeTestSecret(),
     });
     try {
-      const health = await fetch(`${srvNullPkg.baseUrl}/health`);
+      const health = await fetch(`${srvEmpty.baseUrl}/health`);
       expect(health.status).toBe(200);
-      expect(await health.json()).toMatchObject({ catalog_packages: 2 });
+      expect(await health.json()).toMatchObject({
+        catalog_packages: 0,
+        catalog_verified: false,
+      });
+
+      // Dropping an unverified catalog.json + .sig later MUST still return 404 (fail-closed)
+      writeFileSync(
+        join(emptyCatDir, "catalog.json"),
+        JSON.stringify({ version: 2, updated_at: "2026-12-09T00:00:00Z", packages: {} }),
+        "utf8",
+      );
+      writeFileSync(join(emptyCatDir, "catalog.json.sig"), `${"aa".repeat(64)}\n`, "utf8");
+      expect((await fetch(`${srvEmpty.baseUrl}/catalog.json`)).status).toBe(404);
+      expect((await fetch(`${srvEmpty.baseUrl}/catalog.json.sig`)).status).toBe(404);
     } finally {
-      await srvNullPkg.close();
+      await srvEmpty.close();
     }
   });
 
@@ -494,7 +472,8 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
       requiresReboot: true,
       tags: ["firewall"],
     });
-    buildSignedCatalog(src, cat);
+    const kp = generateSigningKeypair();
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
 
     let currentNow = Date.parse("2026-12-09T12:00:00.000Z");
     const confirmationSecret = makeTestSecret();
@@ -503,6 +482,7 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
 
     const srv = await startServer({
       catalogDir: cat,
+      catalogPublicKeyHex: kp.publicKeyHex,
       apiKeys: { alice: aliceKey, bob: bobKey },
       confirmationSecret,
       confirmationTtlMs: 60_000,
@@ -715,6 +695,8 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
     const apiKey = randomBytes(24).toString("hex");
     const srv = await startServer({
       catalogDir: cat,
+      catalogPublicKeyHex: kp.publicKeyHex,
+      catalogHybridPublicKey: hybridKp.publicKey,
       apiKey,
       confirmationSecret: makeTestSecret(),
       ollamaBaseUrl: "http://127.0.0.1:11434",
@@ -922,6 +904,7 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
     const srv = await startServer({
       catalogDir: cat,
       allowAnonymous: true,
+      allowUnsignedCatalog: true,
       confirmationSecret: makeTestSecret(),
     });
     try {
@@ -936,6 +919,432 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
 
       const symlinkResp = await fetch(`${srv.baseUrl}/catalog.json.sig`);
       expect(symlinkResp.status).toBe(404);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+describe("Cloud CE fail-closed server-side catalog verification (BUG-061 / #115)", () => {
+  it("refuses startup when catalog.json is present without a trusted public key unless allowUnsignedCatalog is explicitly true", () => {
+    const src = makeTempDir("jfx-v115-src-");
+    const cat = makeTempDir("jfx-v115-cat-");
+    writeSampleJfx(src);
+    const kp = generateSigningKeypair();
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+
+    // No trusted key & default allowUnsignedCatalog=false -> fail closed
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/Refusing to load unverified catalog/);
+
+    // Explicit allowUnsignedCatalog=true with no trusted key -> allowed for local dev
+    const devSrv = createCloudCeServer({
+      catalogDir: cat,
+      allowAnonymous: true,
+      allowUnsignedCatalog: true,
+      confirmationSecret: makeTestSecret(),
+    });
+    devSrv.close();
+  });
+
+  it("refuses startup on missing catalog.json.sig, tampered catalog.json, wrong key, cross-domain signature, or tampered .jfx package hash", () => {
+    const src = makeTempDir("jfx-v115-tamper-src-");
+    const cat = makeTempDir("jfx-v115-tamper-cat-");
+    writeSampleJfx(src);
+    const kp = generateSigningKeypair();
+    const otherKp = generateSigningKeypair();
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+
+    // 1. Wrong trusted public key -> fail closed
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: otherKp.publicKeyHex,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/failed domain-separated Ed25519 verification/);
+
+    // 2. Trusted key takes precedence even if allowUnsignedCatalog: true is also passed
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: otherKp.publicKeyHex,
+        allowUnsignedCatalog: true,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/failed domain-separated Ed25519 verification/);
+
+    // 3. Cross-domain signature (signed under 'jfx' instead of 'catalog') -> fail closed
+    const catBytes = readFileSync(join(cat, "catalog.json"));
+    const wrongDomainSig = signArtifactBytes(catBytes, kp.privateKeyPem, "jfx");
+    const origSig = readFileSync(join(cat, "catalog.json.sig"), "utf8");
+    writeFileSync(join(cat, "catalog.json.sig"), `${wrongDomainSig}\n`, "utf8");
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: kp.publicKeyHex,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/failed domain-separated Ed25519 verification/);
+    writeFileSync(join(cat, "catalog.json.sig"), origSig, "utf8");
+
+    // 4. Tampered .jfx package file (valid catalog.json.sig, mismatched sha384) -> fail closed
+    const pkgPath = join(cat, "packages", "com.example.dns.flush", "1.0.0.jfx");
+    const origPkg = readFileSync(pkgPath);
+    writeFileSync(pkgPath, `${origPkg.toString("utf8")}\n`, "utf8");
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: kp.publicKeyHex,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/SHA-384 hash mismatch/);
+    // Even in unsigned dev mode, mismatched package sha384 is still rejected
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        allowUnsignedCatalog: true,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/SHA-384 hash mismatch/);
+    writeFileSync(pkgPath, origPkg);
+
+    // 5. Tampered catalog.json bytes -> fail closed
+    const origCatText = catBytes.toString("utf8");
+    writeFileSync(join(cat, "catalog.json"), `${origCatText} `, "utf8");
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: kp.publicKeyHex,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/failed domain-separated Ed25519 verification/);
+    writeFileSync(join(cat, "catalog.json"), origCatText, "utf8");
+
+    // 6. Deleted catalog.json.sig -> fail closed
+    unlinkSync(join(cat, "catalog.json.sig"));
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: kp.publicKeyHex,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/catalog\.json\.sig is missing/);
+  });
+
+  it("verifies Hybrid PQC v2 catalog.json.sig.v2.json when catalogHybridPublicKey is configured and fails closed when missing or tampered", () => {
+    const src = makeTempDir("jfx-v115-hyb-src-");
+    const cat = makeTempDir("jfx-v115-hyb-cat-");
+    writeSampleJfx(src);
+    const kp = generateSigningKeypair();
+    const hybridKp = generateHybridSigningKeypairV2("ce-test-v2");
+    buildSignedCatalog(src, cat, kp.privateKeyPem, {
+      hybridSigner: hybridKp.signer,
+    });
+
+    const verified = verifyCatalogDirectory(cat, {
+      catalogPublicKeyHex: kp.publicKeyHex,
+      catalogHybridPublicKey: hybridKp.publicKey,
+    });
+    expect(verified.verifiedSignature).toBe(true);
+    expect(verified.packageFiles.size).toBe(1);
+
+    // Delete hybrid signature envelope -> fail closed
+    unlinkSync(join(cat, "catalog.json.sig.v2.json"));
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: kp.publicKeyHex,
+        catalogHybridPublicKey: hybridKp.publicKey,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/catalog\.json\.sig\.v2\.json is missing/);
+  });
+
+  it("refuses to serve static catalog, detached .sig/.sig.v2.json, or package files if tampered on disk after startup", async () => {
+    const src = makeTempDir("jfx-v115-post-src-");
+    const cat = makeTempDir("jfx-v115-post-cat-");
+    writeSampleJfx(src);
+    const kp = generateSigningKeypair();
+    const hybridKp = generateHybridSigningKeypairV2("ce-post-tamper-v2");
+    buildSignedCatalog(src, cat, kp.privateKeyPem, {
+      hybridSigner: hybridKp.signer,
+    });
+
+    const srv = await startServer({
+      catalogDir: cat,
+      catalogPublicKeyHex: kp.publicKeyHex,
+      catalogHybridPublicKey: hybridKp.publicKey,
+      allowAnonymous: true,
+      confirmationSecret: makeTestSecret(),
+    });
+    try {
+      const health = (await (await fetch(`${srv.baseUrl}/health`)).json()) as {
+        catalog_verified: boolean;
+      };
+      expect(health.catalog_verified).toBe(true);
+
+      // Tamper package on disk after startup
+      const pkgPath = join(cat, "packages", "com.example.dns.flush", "1.0.0.jfx");
+      writeFileSync(pkgPath, '{"tampered":true}\n', "utf8");
+      const tamperedPkgResp = await fetch(
+        `${srv.baseUrl}/packages/com.example.dns.flush/1.0.0.jfx`,
+      );
+      expect(tamperedPkgResp.status).toBe(500);
+      expect(await tamperedPkgResp.json()).toMatchObject({
+        code: "CATALOG_INTEGRITY_ERROR",
+      });
+
+      // Tamper catalog.json on disk after startup
+      writeFileSync(join(cat, "catalog.json"), '{"tampered":true}\n', "utf8");
+      const tamperedCatResp = await fetch(`${srv.baseUrl}/catalog.json`);
+      expect(tamperedCatResp.status).toBe(500);
+      expect(await tamperedCatResp.json()).toMatchObject({
+        code: "CATALOG_INTEGRITY_ERROR",
+      });
+
+      // Tamper catalog.json.sig on disk after startup
+      writeFileSync(join(cat, "catalog.json.sig"), `${"ff".repeat(64)}\n`, "utf8");
+      const tamperedSigResp = await fetch(`${srv.baseUrl}/catalog.json.sig`);
+      expect(tamperedSigResp.status).toBe(500);
+      expect(await tamperedSigResp.json()).toMatchObject({
+        code: "CATALOG_INTEGRITY_ERROR",
+      });
+
+      // Tamper catalog.json.sig.v2.json on disk after startup
+      writeFileSync(join(cat, "catalog.json.sig.v2.json"), '{"tampered":true}\n', "utf8");
+      const tamperedSigV2Resp = await fetch(`${srv.baseUrl}/catalog.json.sig.v2.json`);
+      expect(tamperedSigV2Resp.status).toBe(500);
+      expect(await tamperedSigV2Resp.json()).toMatchObject({
+        code: "CATALOG_INTEGRITY_ERROR",
+      });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("rejects non-string catalogPublicKeyHex fail-closed", () => {
+    const src = makeTempDir("jfx-v115-nonstring-src-");
+    const cat = makeTempDir("jfx-v115-nonstring-cat-");
+    writeSampleJfx(src);
+    const kp = generateSigningKeypair();
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+
+    expect(() =>
+      verifyCatalogDirectory(cat, {
+        catalogPublicKeyHex: 12345 as unknown as string,
+      }),
+    ).toThrow(/64-character hex string/);
+    expect(() =>
+      createCloudCeServer({
+        catalogDir: cat,
+        catalogPublicKeyHex: 12345 as unknown as string,
+        allowAnonymous: true,
+        confirmationSecret: makeTestSecret(),
+      }),
+    ).toThrow(/64-character hex string/);
+  });
+});
+
+describe("Cloud CE exact fix lookup, secret/API-key entropy, and multi-actor env (BUG-061 / justfixit-cloud-ce#17)", () => {
+  it("returns 404 FIX_NOT_FOUND on GET /api/v1/fix/:id for unknown IDs instead of fuzzy fallback", async () => {
+    const src = makeTempDir("jfx-exact-src-");
+    const cat = makeTempDir("jfx-exact-cat-");
+    // Description intentionally includes 'not' so old substring splitting of 'no.such.thing.zzz' would have matched.
+    writeSampleJfx(src, {
+      packageId: "com.example.dns.flush",
+      description: "Fixes websites that are not resolving over DNS",
+    });
+    const kp = generateSigningKeypair();
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+
+    const apiKey = randomBytes(24).toString("hex");
+    const srv = await startServer({
+      catalogDir: cat,
+      catalogPublicKeyHex: kp.publicKeyHex,
+      apiKey,
+      confirmationSecret: makeTestSecret(),
+    });
+    try {
+      const unknownResp = await fetch(
+        `${srv.baseUrl}/api/v1/fix/no.such.thing.zzz?agent_id=agent-1`,
+        { headers: { Authorization: `Bearer ${apiKey}` } },
+      );
+      expect(unknownResp.status).toBe(404);
+      expect(await unknownResp.json()).toMatchObject({
+        code: "FIX_NOT_FOUND",
+      });
+
+      const partialResp = await fetch(
+        `${srv.baseUrl}/api/v1/fix/dns?agent_id=agent-1`,
+        { headers: { Authorization: `Bearer ${apiKey}` } },
+      );
+      expect(partialResp.status).toBe(404);
+
+      // Exact package_id match succeeds
+      const exactResp = await fetch(
+        `${srv.baseUrl}/api/v1/fix/com.example.dns.flush?agent_id=agent-1`,
+        { headers: { Authorization: `Bearer ${apiKey}` } },
+      );
+      expect(exactResp.status).toBe(200);
+      const body = (await exactResp.json()) as {
+        recommended: { package_id: string };
+        alternatives: unknown[];
+        confirmation_token: string;
+      };
+      expect(body.recommended.package_id).toBe("com.example.dns.flush");
+      expect(body.alternatives).toEqual([]);
+      expect(body.confirmation_token).toMatch(/^v2\./);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("rejects short API keys and trivially low-entropy confirmation secrets or API keys", () => {
+    expect(API_KEY_MIN_LENGTH).toBe(16);
+    expect(SECRET_MIN_DISTINCT_CHARS).toBe(8);
+
+    // 32 repeated 'a' chars has length >= 32 but only 1 distinct char -> rejected
+    expect(() =>
+      createCloudCeServer({ confirmationSecret: "a".repeat(32) }),
+    ).toThrow(/insufficient entropy/);
+    expect(() =>
+      createCloudCeServer({ confirmationSecret: "ab".repeat(20) }),
+    ).toThrow(/insufficient entropy/);
+
+    // 1-char and 15-char API keys -> rejected
+    expect(() =>
+      createCloudCeServer({
+        confirmationSecret: makeTestSecret(),
+        apiKey: "k",
+      }),
+    ).toThrow(/at least 16 characters/);
+    expect(() =>
+      createCloudCeServer({
+        confirmationSecret: makeTestSecret(),
+        apiKey: "abcdefghijklmno",
+      }),
+    ).toThrow(/at least 16 characters/);
+
+    // 32-char low-entropy API key -> rejected
+    expect(() =>
+      createCloudCeServer({
+        confirmationSecret: makeTestSecret(),
+        apiKey: "a".repeat(32),
+      }),
+    ).toThrow(/insufficient entropy/);
+
+    // Low-entropy, duplicate key, or whitespace-colliding duplicate actor IDs -> rejected
+    const sharedKey = randomBytes(24).toString("hex");
+    const otherKey = randomBytes(24).toString("hex");
+    expect(() =>
+      createCloudCeServer({
+        confirmationSecret: makeTestSecret(),
+        apiKeys: { alice: "z".repeat(24) },
+      }),
+    ).toThrow(/insufficient entropy/);
+    expect(() =>
+      createCloudCeServer({
+        confirmationSecret: makeTestSecret(),
+        apiKeys: { alice: sharedKey, bob: sharedKey },
+      }),
+    ).toThrow(/Duplicate API key/);
+    expect(() =>
+      createCloudCeServer({
+        confirmationSecret: makeTestSecret(),
+        apiKeys: { alice: sharedKey, " alice ": otherKey },
+      }),
+    ).toThrow(/Duplicate actor ID/);
+  });
+
+  it("parses CLOUD_CE_API_KEYS_JSON and catalog verification env vars via buildCloudCeOptionsFromEnv and isolates actor tokens", async () => {
+    const src = makeTempDir("jfx-env-src-");
+    const cat = makeTempDir("jfx-env-cat-");
+    writeSampleJfx(src);
+    const kp = generateSigningKeypair();
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+
+    const aliceKey = randomBytes(24).toString("hex");
+    const bobKey = randomBytes(24).toString("hex");
+    const secret = makeTestSecret();
+
+    // Malformed CLOUD_CE_API_KEYS_JSON rejected fail-closed
+    expect(() => parseApiKeysJson("not-json")).toThrow(/valid JSON/);
+    expect(() => parseApiKeysJson("[]")).toThrow(/JSON object/);
+    expect(() => parseApiKeysJson("{}")).toThrow(/at least one actor/);
+    expect(() => parseApiKeysJson('{"alice":123}')).toThrow(/non-empty string/);
+    expect(() => parseApiKeysJson('{"constructor":"abcdefghijklmnop"}')).toThrow(
+      /Invalid actor ID/,
+    );
+    expect(() =>
+      parseApiKeysJson(
+        JSON.stringify({ alice: aliceKey, " alice ": bobKey }),
+      ),
+    ).toThrow(/Duplicate actor ID/);
+
+    const opts = buildCloudCeOptionsFromEnv({
+      CLOUD_CE_CATALOG_DIR: cat,
+      CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: kp.publicKeyHex,
+      CLOUD_CE_CONFIRMATION_SECRET: secret,
+      CLOUD_CE_API_KEYS_JSON: JSON.stringify({ alice: aliceKey, bob: bobKey }),
+    });
+    const srv = await startServer(opts);
+    try {
+      const fixResp = await fetch(
+        `${srv.baseUrl}/api/v1/fix/com.example.dns.flush?agent_id=agent-env`,
+        { headers: { Authorization: `Bearer ${aliceKey}` } },
+      );
+      expect(fixResp.status).toBe(200);
+      const { confirmation_token } = (await fixResp.json()) as {
+        confirmation_token: string;
+      };
+
+      // Bob cannot execute Alice's token
+      const bobExec = await fetch(`${srv.baseUrl}/api/v1/fix/execute`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bobKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          package_id: "com.example.dns.flush",
+          version: "1.0.0",
+          agent_id: "agent-env",
+          user_confirmed: true,
+          confirmation_token,
+        }),
+      });
+      expect(bobExec.status).toBe(403);
+
+      // Alice can execute her own token once
+      const aliceExec = await fetch(`${srv.baseUrl}/api/v1/fix/execute`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${aliceKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          package_id: "com.example.dns.flush",
+          version: "1.0.0",
+          agent_id: "agent-env",
+          user_confirmed: true,
+          confirmation_token,
+        }),
+      });
+      expect(aliceExec.status).toBe(200);
     } finally {
       await srv.close();
     }

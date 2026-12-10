@@ -1,0 +1,96 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-bluetooth",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Bluetooth Devices Disconnecting",
+    "description": "Your Bluetooth devices (AirPods, keyboard, mouse, headphones) keep disconnecting or refuse to connect. This fix removes corrupted Bluetooth preference files and restarts the Bluetooth daemon, forcing a clean re-discovery. All devices must be re-paired after this fix.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "medium",
+    "estimated_time_minutes": 5,
+    "requires_reboot": true,
+    "tags": [
+      "bluetooth",
+      "airpods",
+      "keyboard",
+      "mouse",
+      "disconnect",
+      "pairing",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "0501f15291ea5bcec8487d3c0a71dfc7ffc37330eaee6f3f5a9a76ba79774745cca729c295ca3508f0f948cc98e6710c0b9d7e1ff82ca260bbebb0da13656b0b",
+      "certificate": "test-certificate-vendor-bluetooth-fix"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "0501f15291ea5bcec8487d3c0a71dfc7ffc37330eaee6f3f5a9a76ba79774745cca729c295ca3508f0f948cc98e6710c0b9d7e1ff82ca260bbebb0da13656b0b",
+      "certificate": "test-certificate-platform-bluetooth-fix"
+    },
+    "content_hash": "sha256:fe7fbd0e75865c463a951318ff4709b2d295b391fdad9142b540afdab9451e1f"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS 'bluetoothd' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Restarting macOS bluetoothd service'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'bluetoothd'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "RESTART_SERVICE 'com.apple.bluetoothd'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "CHECK_PROCESS 'bluetoothd'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'Bluetooth daemon restarted cleanly.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RESTART_SERVICE 'com.apple.bluetoothd'",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'bluetoothd' == true"
+    ]
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.optimize-energy-settings",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Optimize Power Settings for Speed",
+    "description": "Your Mac may be in Low Power Mode when plugged in, limiting CPU and GPU performance. This fix inspects active power settings and disables Low Power Mode on AC power without modifying battery behavior.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "power",
+      "energy",
+      "low-power-mode",
+      "performance",
+      "gpu",
+      "battery",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "e618a65a629e40bfd41c0c6eece114bbb847e80d26adec246f9432a4c275873af000d4db95fea2bd7dd3d351346a0aa4fa1f6bd35d5ec50fa14d5f8668798706",
+      "certificate": "test-certificate-vendor-energy-optimize"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "e618a65a629e40bfd41c0c6eece114bbb847e80d26adec246f9432a4c275873af000d4db95fea2bd7dd3d351346a0aa4fa1f6bd35d5ec50fa14d5f8668798706",
+      "certificate": "test-certificate-platform-energy-optimize"
+    },
+    "content_hash": "sha256:15b7770333fdf52fc24663df9d060d83a3109e92ab466fd3fd399ddab17a69e5"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Inspecting macOS power settings and disabling Low Power Mode on AC power'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'pmset' '-g custom'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "RUN_SYSTEM_TOOL 'pmset' '-c lowpowermode 0'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Disabled Low Power Mode on AC power without changing battery settings.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'pmset' '-c lowpowermode 1'",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

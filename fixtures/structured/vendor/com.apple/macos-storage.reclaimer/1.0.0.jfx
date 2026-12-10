@@ -1,0 +1,109 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.apple.macos-storage.reclaimer",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "macOS Storage Reclaimer",
+    "description": "Safely clears regenerable macOS temporary files, thumbnail caches, and browser caches without touching user documents or system files.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "disk",
+    "risk_level": "low",
+    "estimated_time_minutes": 5,
+    "requires_reboot": false,
+    "tags": [
+      "storage",
+      "caches",
+      "disk-space",
+      "cleanup",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "2bc48439da10484108cfb73b715209ce89cff32f5af94898490a9916671895485053a6b166a9608bb987cd90951a0955984eb08e43c366e7cca2c6ec48f8fe0d",
+      "certificate": "test-certificate-vendor-macos-storage-reclaimer"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "2bc48439da10484108cfb73b715209ce89cff32f5af94898490a9916671895485053a6b166a9608bb987cd90951a0955984eb08e43c366e7cca2c6ec48f8fe0d",
+      "certificate": "test-certificate-platform-macos-storage-reclaimer"
+    },
+    "content_hash": "sha256:849833dd100ac1467bd71c49c3ece284164866a927ed471d21c6806d9ec1fbf7"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK space / 10 == false"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']",
+    "CHECK_DISK space / 1"
+  ],
+  "execution": {
+    "pre_flight": [
+      "LOG 'Starting macOS Storage Reclaimer'",
+      "CHECK_DISK space / 1"
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "action": "CLEAR_TEMP_FILES",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 120
+      },
+      {
+        "step": 2,
+        "action": "CLEAR_THUMBNAIL_CACHE",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 3,
+        "action": "CLEAR_BROWSER_CACHE 'safari'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 4,
+        "action": "CLEAR_BROWSER_CACHE 'chrome'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 5,
+        "action": "CLEAR_BROWSER_CACHE 'firefox'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 6,
+        "action": "LOG 'Storage reclamation complete'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      "CHECK_DISK space / 1",
+      "LOG 'Storage reclaimer finished. Regenerable caches have been cleared.'"
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "action": "LOG 'Caches are regenerated automatically by applications on next use.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK space / 1 == true"
+    ],
+    "timeout_minutes": 5
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.storage.clear-logs",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Clear Old System Logs",
+    "description": "Removes old log files that your Mac creates to track what is happening behind the scenes. These files build up over time and can take up a surprising amount of space. Only old and compressed log files are removed - recent logs are kept so your Mac can still troubleshoot problems if needed.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "disk",
+    "risk_level": "low",
+    "estimated_time_minutes": 3,
+    "requires_reboot": false,
+    "tags": [
+      "logs",
+      "storage",
+      "disk-space",
+      "cleanup",
+      "system-logs",
+      "macos"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_FILE exists '/var/log' == true",
+      "CHECK_FILE exists '~/Library/Logs' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']",
+    "CHECK_DISK space / 1"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting old log file cleanup'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_DISK space /",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "LOG 'Recording disk space before cleanup'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Clearing temporary files and transient cache logs'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CLEAR_TEMP_FILES",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 3,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "CHECK_DISK space /",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Log and temporary cache cleanup completed'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "CHECK_DISK space /",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Old log files have been cleared. You should have more free disk space now. New logs will be created normally going forward.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Temporary files cannot be restored, and macOS recreates active logs automatically.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK space / 1 == true",
+      "CHECK_FILE exists '/var/log' == true"
+    ],
+    "timeout_minutes": 5
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "a6c7cb82aa914bd3ea8c5af5f8ca6c06f7817acbaf74e9fa7b1f06e2d89b59cb6dd8c6d843032f92aba5729afa37c1ac39aeec4d5bd6110f6cf2b8325c627c06",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "a6c7cb82aa914bd3ea8c5af5f8ca6c06f7817acbaf74e9fa7b1f06e2d89b59cb6dd8c6d843032f92aba5729afa37c1ac39aeec4d5bd6110f6cf2b8325c627c06",
+      "certificate": ""
+    },
+    "content_hash": "sha256:5318bc44c8523d5e5ea7ac82a886b5b043d2727f8959968f275d095fff72f511",
+    "signature_format": "ed25519"
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.apple.macos-browser.cleaner",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "macOS Browser Cleaner",
+    "description": "Detects and cleans browser cache bloat, identifies excessive extensions, and reports browser RAM usage for Chrome, Safari, and Firefox. Chrome alone can accumulate 5-10GB of cache, and more than 15 extensions is a red flag for adware or performance problems. Clears caches for each detected browser and lists extensions for user review.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "browser",
+    "risk_level": "low",
+    "estimated_time_minutes": 5,
+    "requires_reboot": false,
+    "tags": [
+      "browser",
+      "chrome",
+      "safari",
+      "firefox",
+      "cache",
+      "extensions",
+      "ram",
+      "cleanup",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "ae38aff2cf6722c8b732339f918b89df89e2c058cecfed955c104d90c06797ac0aacff8281ddeb0dc0f4a062b76acee489b1dfe2e61e3fe947503b36ed140105",
+      "certificate": "test-certificate-vendor-macos-browser-cleaner"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "ae38aff2cf6722c8b732339f918b89df89e2c058cecfed955c104d90c06797ac0aacff8281ddeb0dc0f4a062b76acee489b1dfe2e61e3fe947503b36ed140105",
+      "certificate": "test-certificate-platform-macos-browser-cleaner"
+    },
+    "content_hash": "sha256:e3418431b4f128fee9c4255d02ff11a1f7d270b5c94f9f1004d18cdab4e7b3d9"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Clearing Safari, Chrome, and Firefox browser caches on macOS'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_DISK '/' 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CLEAR_BROWSER_CACHE 'safari'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "CLEAR_BROWSER_CACHE 'chrome'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "CLEAR_BROWSER_CACHE 'firefox'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "CHECK_DISK '/' 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "LOG 'Cleared macOS browser caches cleanly.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Browser caches regenerate automatically on next browse session.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

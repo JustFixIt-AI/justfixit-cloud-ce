@@ -11,7 +11,16 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { JfxPackage } from "@justfixit/shared-types";
@@ -520,5 +529,273 @@ describe("JFX CLI fail-closed execution gates (#89)", () => {
         delete (process.stdin as { isTTY?: boolean }).isTTY;
       }
     }
+  });
+
+  it("reports signatures.content_hash mismatch in --dry-run and exits non-zero (justfixit-jfx#13)", async () => {
+    const dir = makeTempDir();
+    const base = buildBasePackage();
+    const tampered: JfxPackage = {
+      ...base,
+      metadata: {
+        ...base.metadata,
+        description: "Edited after content_hash was computed",
+      },
+    };
+    const pkgPath = writeJsonFile(dir, "tampered-dry-run.json", tampered);
+    const out: string[] = [];
+    const err: string[] = [];
+
+    const code = await runCli(["--dry-run", pkgPath], {
+      platform: "macos",
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line),
+      env: {},
+    });
+
+    expect(code).toBe(1);
+    expect(out.join("\n")).toContain("Execution Plan:");
+    expect(err.join("\n")).toContain("content_hash mismatch");
+  });
+
+  it("never prints Mode: REAL before signature and confirmation gates succeed (justfixit-jfx#14)", async () => {
+    const dir = makeTempDir();
+    const unsignedPath = writeJsonFile(dir, "unsigned.json", buildBasePackage());
+    const keyHex = derivePublicKeyHex(randomBytes(32).toString("hex"));
+    const rejectedOut: string[] = [];
+
+    const rejectedCode = await runCli(["--execute", "--trusted-key", keyHex, unsignedPath], {
+      platform: "macos",
+      stdout: (line) => rejectedOut.push(line),
+      stderr: () => {},
+      confirm: () => true,
+      env: {},
+    });
+
+    expect(rejectedCode).toBe(1);
+    expect(rejectedOut.join("\n")).not.toContain("Mode:");
+    expect(rejectedOut.join("\n")).not.toContain("REAL");
+
+    // Also verify declined confirmation never prints Mode: REAL
+    const { signed, publicKeyHex } = signEd25519Package(buildBasePackage());
+    const signedPath = writeJsonFile(dir, "signed.json", signed);
+    const declinedOut: string[] = [];
+
+    const declinedCode = await runCli(["--execute", "--trusted-key", publicKeyHex, signedPath], {
+      platform: "macos",
+      stdout: (line) => declinedOut.push(line),
+      stderr: () => {},
+      confirm: () => false,
+      env: {},
+    });
+
+    expect(declinedCode).toBe(1);
+    expect(declinedOut.join("\n")).not.toContain("REAL");
+  });
+});
+
+describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jfx#12)", () => {
+  it("runs keygen -> sign (PEM & HEX) -> verify (HEX & PEM) -> tamper-reject -> wrong-key-reject", async () => {
+    const dir = makeTempDir();
+    const keysDir = join(dir, "keys");
+    const otherKeysDir = join(dir, "other-keys");
+    const keygenOut: string[] = [];
+    const keygenErr: string[] = [];
+
+    // 1. Keygen
+    const kgCode = await runCli(["keygen", "--out", keysDir], {
+      stdout: (l) => keygenOut.push(l),
+      stderr: (l) => keygenErr.push(l),
+    });
+    expect(kgCode).toBe(0);
+    expect(keygenErr).toEqual([]);
+
+    const privPem = join(keysDir, "jfx-dev-private.pem");
+    const privHex = join(keysDir, "jfx-dev-private.hex");
+    const pubPem = join(keysDir, "jfx-dev-public.pem");
+    const pubHex = join(keysDir, "jfx-dev-public.hex");
+
+    expect(existsSync(privPem)).toBe(true);
+    expect(existsSync(privHex)).toBe(true);
+    expect(existsSync(pubPem)).toBe(true);
+    expect(existsSync(pubHex)).toBe(true);
+    // Private key material must never be printed to stdout
+    const privHexContent = readFileSync(privHex, "utf-8").trim();
+    expect(keygenOut.join("\n")).not.toContain(privHexContent);
+
+    // Refuses overwrite without --force
+    const overwriteCode = await runCli(["keygen", "--out", keysDir], {
+      stdout: () => {},
+      stderr: () => {},
+    });
+    expect(overwriteCode).toBe(1);
+
+    // Generate a second distinct keypair for wrong-key rejection check
+    expect(
+      await runCli(["keygen", "--out", otherKeysDir], {
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    ).toBe(0);
+    const wrongPubHex = join(otherKeysDir, "jfx-dev-public.hex");
+
+    // 2. Sign with PKCS#8 PEM private key -> verify with both .hex and .pem public keys
+    const unsignedPath = writeJsonFile(dir, "draft.json", buildBasePackage());
+    const signedFromPemPath = join(dir, "signed-from-pem.json");
+    const signPemCode = await runCli(
+      ["sign", unsignedPath, "--private-key", privPem, "--out", signedFromPemPath, "--signer", "dev-tester"],
+      { stdout: () => {}, stderr: () => {} },
+    );
+    expect(signPemCode).toBe(0);
+
+    const verifyHexOut: string[] = [];
+    const verifyHexCode = await runCli(["verify", signedFromPemPath, "--trusted-key", pubHex], {
+      stdout: (l) => verifyHexOut.push(l),
+      stderr: () => {},
+      env: {},
+    });
+    expect(verifyHexCode).toBe(0);
+    expect(verifyHexOut.join("\n")).toContain("Verified:");
+
+    const verifyPemCode = await runCli(["verify", signedFromPemPath, "--trusted-key", pubPem], {
+      stdout: () => {},
+      stderr: () => {},
+      env: {},
+    });
+    expect(verifyPemCode).toBe(0);
+
+    // 3. Sign with raw .hex private key and verify
+    const signedFromHexPath = join(dir, "signed-from-hex.json");
+    const signHexCode = await runCli(
+      ["sign", unsignedPath, "--private-key", privHex, "--out", signedFromHexPath],
+      { stdout: () => {}, stderr: () => {} },
+    );
+    expect(signHexCode).toBe(0);
+    expect(
+      await runCli(["verify", signedFromHexPath, "--trusted-key", pubHex], {
+        stdout: () => {},
+        stderr: () => {},
+        env: {},
+      }),
+    ).toBe(0);
+
+    // 4. Execute signed package with SPKI .pem public key
+    const { executed, factory } = createRecordingExecutor();
+    const execOut: string[] = [];
+    const execCode = await runCli(["--execute", "--trusted-key", pubPem, signedFromPemPath], {
+      platform: "macos",
+      stdout: (l) => execOut.push(l),
+      stderr: () => {},
+      confirm: () => true,
+      createExecutor: factory,
+      env: {},
+    });
+    expect(execCode).toBe(0);
+    expect(executed.length).toBeGreaterThan(0);
+    expect(execOut.join("\n")).toContain("Mode:     REAL");
+
+    // 5. Wrong-key reject
+    const wrongKeyErr: string[] = [];
+    const wrongKeyCode = await runCli(["verify", signedFromPemPath, "--trusted-key", wrongPubHex], {
+      stdout: () => {},
+      stderr: (l) => wrongKeyErr.push(l),
+      env: {},
+    });
+    expect(wrongKeyCode).toBe(1);
+    expect(wrongKeyErr.join("\n")).toContain("signature does not verify");
+
+    // 6. Tamper-reject
+    const tamperedPkg = JSON.parse(readFileSync(signedFromPemPath, "utf-8")) as JfxPackage;
+    tamperedPkg.metadata.name = "Tampered After Sign";
+    const tamperedPath = writeJsonFile(dir, "tampered-after-sign.json", tamperedPkg);
+    const tamperErr: string[] = [];
+    const tamperCode = await runCli(["verify", tamperedPath, "--trusted-key", pubHex], {
+      stdout: () => {},
+      stderr: (l) => tamperErr.push(l),
+      env: {},
+    });
+    expect(tamperCode).toBe(1);
+    expect(tamperErr.join("\n")).toContain("content_hash does not match");
+  });
+
+  it("enforces 0600 on private keys initially and after --force overwrite of a 0644 file, and rejects symlinks", async () => {
+    const dir = makeTempDir();
+    const keysDir = join(dir, "perm-keys");
+
+    expect(
+      await runCli(["keygen", "--out", keysDir], { stdout: () => {}, stderr: () => {} }),
+    ).toBe(0);
+
+    const privPem = join(keysDir, "jfx-dev-private.pem");
+    const privHex = join(keysDir, "jfx-dev-private.hex");
+
+    if (process.platform !== "win32") {
+      expect(statSync(privPem).mode & 0o777).toBe(0o600);
+      expect(statSync(privHex).mode & 0o777).toBe(0o600);
+
+      // Widen permissions to 0644, then overwrite with --force: must re-tighten to 0600!
+      chmodSync(privPem, 0o644);
+      chmodSync(privHex, 0o644);
+      expect(statSync(privPem).mode & 0o777).toBe(0o644);
+
+      expect(
+        await runCli(["keygen", "--out", keysDir, "--force"], {
+          stdout: () => {},
+          stderr: () => {},
+        }),
+      ).toBe(0);
+
+      expect(statSync(privPem).mode & 0o777).toBe(0o600);
+      expect(statSync(privHex).mode & 0o777).toBe(0o600);
+    }
+
+    // Dangling symlink at private key output path must be rejected even under --force
+    const symDir = join(dir, "sym-keys");
+    const outsideTarget = join(dir, "do-not-touch.txt");
+    const symErr: string[] = [];
+    expect(
+      await runCli(["keygen", "--out", symDir], { stdout: () => {}, stderr: () => {} }),
+    ).toBe(0);
+    rmSync(join(symDir, "jfx-dev-private.pem"));
+    symlinkSync(outsideTarget, join(symDir, "jfx-dev-private.pem"));
+
+    const symCode = await runCli(["keygen", "--out", symDir, "--force"], {
+      stdout: () => {},
+      stderr: (l) => symErr.push(l),
+    });
+    expect(symCode).toBe(1);
+    expect(symErr.join("\n")).toContain("symlink");
+    expect(existsSync(outsideTarget)).toBe(false);
+  });
+
+  it("emits a clean Ed25519 v1 signatures object on jfx sign without carrying stale v2 or vendor fields", async () => {
+    const dir = makeTempDir();
+    const keysDir = join(dir, "clean-keys");
+    expect(
+      await runCli(["keygen", "--out", keysDir], { stdout: () => {}, stderr: () => {} }),
+    ).toBe(0);
+
+    // Start from a hybrid-v2 signed package with an additional vendor signature
+    const kp = generateHybridKeyPairV2("stale-v2-key");
+    const hybridPkg = signPackageHybridV2(buildBasePackage(), kp);
+    hybridPkg.signatures.vendor = {
+      signer: "stale-vendor",
+      signature: "ab".repeat(64),
+      certificate: "",
+    };
+    const inPath = writeJsonFile(dir, "with-stale-sigs.json", hybridPkg);
+    const outPath = join(dir, "clean-signed.json");
+
+    const code = await runCli(
+      ["sign", inPath, "--private-key", join(keysDir, "jfx-dev-private.hex"), "--out", outPath],
+      { stdout: () => {}, stderr: () => {} },
+    );
+    expect(code).toBe(0);
+
+    const signed = JSON.parse(readFileSync(outPath, "utf-8")) as Record<string, unknown>;
+    const sigs = signed["signatures"] as Record<string, unknown>;
+    expect(Object.keys(sigs).sort()).toEqual(["content_hash", "platform", "signature_format"]);
+    expect(sigs["v2"]).toBeUndefined();
+    expect(sigs["content_hash_sha384"]).toBeUndefined();
+    expect(sigs["vendor"]).toBeUndefined();
   });
 });

@@ -1,0 +1,119 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.apps.reset-launchpad",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Refresh macOS Dock and Launchpad",
+    "description": "Restarts the macOS Dock process to refresh Launchpad and clear hung app launcher state without modifying desktop wallpaper databases.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "software-repair",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "launchpad",
+      "dock",
+      "icons",
+      "layout",
+      "apps",
+      "macos"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS running 'Dock' == true",
+      "CHECK_FILE exists '~/Library/Application Support/Dock' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']",
+    "CHECK_FILE exists '~/Library/Application Support/Dock' == true"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Refreshing macOS Dock and Launchpad process'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Restarting the Dock process to refresh Launchpad'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "KILL_PROCESS 'Dock'",
+        "on_fail": "ROLLBACK",
+        "timeout_seconds": 10
+      },
+      {
+        "step": 3,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "VERIFY CHECK_PROCESS running 'Dock' == true ON_FAIL LOG_WARNING",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Dock and Launchpad refresh complete.'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "VERIFY CHECK_PROCESS running 'Dock' == true ON_FAIL LOG_WARNING",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "KILL_PROCESS 'Dock'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "LOG 'Rollback complete - Dock restarted.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS running 'Dock' == true"
+    ],
+    "timeout_minutes": 3
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "af63b3a1bee0316f10ac1d758a37fa8e27d1506f758fa9ea98a4fc2a172720ffab5345d3b5dcec80d7037c142225f8e81a9d2bcadc587a3b9ac03f68aa238301",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "af63b3a1bee0316f10ac1d758a37fa8e27d1506f758fa9ea98a4fc2a172720ffab5345d3b5dcec80d7037c142225f8e81a9d2bcadc587a3b9ac03f68aa238301",
+      "certificate": ""
+    },
+    "content_hash": "sha256:89950b386059eec8c955f66d57e2cdef2febee149dfb5c35b7765ed72611b506",
+    "signature_format": "ed25519"
+  }
+}

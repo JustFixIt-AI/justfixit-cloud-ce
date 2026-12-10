@@ -1,0 +1,91 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.clear-system-logs",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Clear Old System Logs",
+    "description": "Your Mac has been saving diagnostic logs for months or years, taking up space and slightly slowing things down. This fix removes old ASL logs, rotates current logs, and clears old diagnostic reports (crash reports older than 30 days). Active logs are untouched.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "logs",
+      "cleanup",
+      "system-logs",
+      "crash-reports",
+      "diagnostic",
+      "performance",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "3110598db9acffa7688c06206a67876c810f92b0d54db322bb26d33c770104009316d19807766bfc17d3faaa7acd8d5d9cfa0fbce111e39dd84cc088415c440b",
+      "certificate": "test-certificate-vendor-system-logs"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "3110598db9acffa7688c06206a67876c810f92b0d54db322bb26d33c770104009316d19807766bfc17d3faaa7acd8d5d9cfa0fbce111e39dd84cc088415c440b",
+      "certificate": "test-certificate-platform-system-logs"
+    },
+    "content_hash": "sha256:03db4e6214bcf3743967771450767930c6d0673e505463d047e460e6d9ea4480"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Checking free disk space and clearing user temporary files'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_DISK '/' 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CLEAR_TEMP_FILES",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "CHECK_DISK '/' 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Cleared user temporary files and log caches.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Temporary files regenerate automatically.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

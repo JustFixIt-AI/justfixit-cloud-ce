@@ -1,0 +1,171 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.hardware.reset-bluetooth",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Reset Bluetooth Module",
+    "description": "Resets the macOS Bluetooth module by stopping the Bluetooth daemon, removing its preferences file, and restarting the service. Resolves issues where Bluetooth devices fail to pair, drop connections frequently, show as connected but produce no audio, or where the Bluetooth icon shows as unavailable. After the reset you will need to re-pair all Bluetooth devices.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "driver",
+    "risk_level": "medium",
+    "estimated_time_minutes": 3,
+    "requires_reboot": false,
+    "tags": [
+      "bluetooth",
+      "hardware",
+      "pairing",
+      "wireless",
+      "bluetoothd",
+      "macos"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_SERVICE status 'com.apple.bluetoothd' == running",
+      "CHECK_FILE exists '/Library/Preferences/com.apple.Bluetooth.plist' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting Bluetooth module reset'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'All paired Bluetooth devices will need to be re-paired after this fix'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Backing up Bluetooth preferences'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "BACKUP_FILE '/Library/Preferences/com.apple.Bluetooth.plist'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 3,
+        "op": "LOG 'Stopping Bluetooth daemon'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "STOP_PROCESS 'bluetoothd'",
+        "on_fail": "ROLLBACK",
+        "timeout_seconds": 15
+      },
+      {
+        "step": 5,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'Removing Bluetooth preferences file'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "DELETE_FILE '/Library/Preferences/com.apple.Bluetooth.plist'",
+        "on_fail": "ROLLBACK",
+        "timeout_seconds": 10
+      },
+      {
+        "step": 8,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 9,
+        "op": "LOG 'Restarting Bluetooth service'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 10,
+        "op": "RESTART_SERVICE 'com.apple.bluetoothd'",
+        "on_fail": "ROLLBACK",
+        "timeout_seconds": 30
+      },
+      {
+        "step": 11,
+        "op": "WAIT 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 12,
+        "op": "VERIFY CHECK_SERVICE status 'com.apple.bluetoothd' == running ON_FAIL LOG_WARNING",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 13,
+        "op": "LOG 'Bluetooth module has been reset. Please re-pair your devices.'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "VERIFY CHECK_SERVICE status 'com.apple.bluetoothd' == running ON_FAIL LOG_WARNING",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Bluetooth reset complete. Open System Settings > Bluetooth to re-pair your devices.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RESTORE_FILE '/Library/Preferences/com.apple.Bluetooth.plist'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "RESTART_SERVICE 'com.apple.bluetoothd'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 3,
+        "op": "LOG 'Rollback complete - Bluetooth preferences restored and service restarted'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_SERVICE status 'com.apple.bluetoothd' == running",
+      "CHECK_FILE exists '/Library/Preferences/com.apple.Bluetooth.plist' == false"
+    ],
+    "timeout_minutes": 5
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "0a77a8e8d5905563f3006f9823e7125c7d09f5ef90e9bde39e8d8996b90673018da2209ec7434afe3bb579254c0ac0b110f9494cd16b3bfc0b781689164f9308",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "0a77a8e8d5905563f3006f9823e7125c7d09f5ef90e9bde39e8d8996b90673018da2209ec7434afe3bb579254c0ac0b110f9494cd16b3bfc0b781689164f9308",
+      "certificate": ""
+    },
+    "content_hash": "sha256:38cda614a706439b9df92a9496dc7035d0c031abc7f224f126c5743c4068e929",
+    "signature_format": "ed25519"
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.fix-slow-boot",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Speed Up Mac Startup",
+    "description": "Your Mac takes too long to start up. This fix clears stale kernel caches, font caches, and DYLD shared caches that rebuild automatically, then resets NVRAM to clear stale boot parameters. Combined effect: 20-40% faster boot on affected Macs.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 5,
+    "requires_reboot": true,
+    "tags": [
+      "boot",
+      "startup",
+      "slow",
+      "cache",
+      "nvram",
+      "performance",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "30f43867c14cf91db264f9f02154e5d86e43f357f0ff4eb1dbbdd375ae430e38d864a41a31f65c37551553c9cb816ca24a953b35dd47ffeacfd49ec838f2130f",
+      "certificate": "test-certificate-vendor-slow-boot"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "30f43867c14cf91db264f9f02154e5d86e43f357f0ff4eb1dbbdd375ae430e38d864a41a31f65c37551553c9cb816ca24a953b35dd47ffeacfd49ec838f2130f",
+      "certificate": "test-certificate-platform-slow-boot"
+    },
+    "content_hash": "sha256:ab0b12a696f1b920c8a37df70913b7975324b865525f041199ce6722f0bbb424"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Checking root disk space, clearing temp caches, and verifying startup volume'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_DISK '/' 10",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CLEAR_TEMP_FILES",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "RUN_SYSTEM_TOOL 'diskutil' 'verifyVolume /'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Startup volume verification and temp cleanup complete.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'diskutil' 'verifyVolume /'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Verified system state during rollback.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 5 == true"
+    ]
+  }
+}

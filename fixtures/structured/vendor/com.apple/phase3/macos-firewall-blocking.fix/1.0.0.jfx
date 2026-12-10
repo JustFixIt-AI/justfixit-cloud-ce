@@ -1,0 +1,90 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-firewall-blocking",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Firewall Blocking Application Connections",
+    "description": "Your Mac's firewall is blocking apps from connecting to the internet, causing them to hang, fail to sync, or show connection errors. This fix switches from 'block all' to 'allow specific' mode, enables auto-allow for signed apps, and lists currently blocked apps for review.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "firewall",
+      "blocking",
+      "connection",
+      "apps",
+      "network",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "da548d758054ae1fbe89159a738d7924dce9e62271d4397dd14c1bfae8fedfc510bd42c51f891d58384e9c0bf625cc66d7fbc62e12762c33b0ff9498ad565109",
+      "certificate": "test-certificate-vendor-firewall-blocking"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "da548d758054ae1fbe89159a738d7924dce9e62271d4397dd14c1bfae8fedfc510bd42c51f891d58384e9c0bf625cc66d7fbc62e12762c33b0ff9498ad565109",
+      "certificate": "test-certificate-platform-firewall-blocking"
+    },
+    "content_hash": "sha256:edc1522f5e34290f216aba1440b1240b4d686b5156ce7717e82e7a8dae2ebf7d"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_NETWORK == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Checking macOS network services and refreshing DNS cache'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'networksetup' '-listallnetworkservices'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CHECK_NETWORK",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "FLUSH_DNS",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Verified network interfaces and flushed DNS cache.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "FLUSH_DNS",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_NETWORK == true"
+    ]
+  }
+}

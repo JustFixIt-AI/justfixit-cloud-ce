@@ -1,0 +1,2 @@
+# Placeholder so docker-compose.yml (`./catalog:/data/catalog:ro`) mounts an existing directory.
+# Populate this directory with `cloud-ce-catalog build --source ./examples/sample-fixes --out ./catalog --private-key <path>`.

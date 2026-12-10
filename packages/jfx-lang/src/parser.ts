@@ -135,6 +135,9 @@ function tokenizeArgs(raw: string): string[] {
  * Throws no exceptions — returns an object with errors for malformed input.
  */
 export function parseOperation(line: string): JFXOperation {
+  if (typeof line !== "string") {
+    throw new Error("Operation must be a non-empty string");
+  }
   const trimmed = line.trim();
 
   if (!trimmed) {

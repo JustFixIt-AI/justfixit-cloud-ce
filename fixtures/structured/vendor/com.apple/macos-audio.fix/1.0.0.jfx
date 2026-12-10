@@ -1,0 +1,106 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.apple.macos-audio.fix",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "macOS Audio Fix",
+    "description": "Diagnoses and fixes the most common 'no sound' problems on macOS: volume muted, wrong output device selected, and coreaudiod process crashed or consuming high CPU. 'No sound' is one of the most common Mac complaint, and most cases are resolved by restarting coreaudiod, unmuting, or resetting the output device to built-in speakers.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "audio",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "audio",
+      "sound",
+      "coreaudiod",
+      "mute",
+      "speakers",
+      "output-device",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "21e4391ff45b0e18c3dc52bbab4da8eec7315370c19e28c3fb7be1c118b77926f7de4533d7d5c94c469cc8b4037d1febf75250078ba001dc6241623227e09d07",
+      "certificate": "test-certificate-vendor-macos-audio-fix"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "21e4391ff45b0e18c3dc52bbab4da8eec7315370c19e28c3fb7be1c118b77926f7de4533d7d5c94c469cc8b4037d1febf75250078ba001dc6241623227e09d07",
+      "certificate": "test-certificate-platform-macos-audio-fix"
+    },
+    "content_hash": "sha256:f63371aabee19562835d9305343c18a4d7fb712be08654b3a437e039bf576693"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS 'coreaudiod' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Inspecting macOS audio hardware and coreaudiod daemon'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'system_profiler' 'SPAudioDataType'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CHECK_PROCESS 'coreaudiod'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "KILL_PROCESS 'coreaudiod'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 5,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "CHECK_PROCESS 'coreaudiod'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "LOG 'Restarted coreaudiod audio subsystem cleanly.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "KILL_PROCESS 'coreaudiod'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Triggered coreaudiod launchd respawn.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'coreaudiod' == true"
+    ]
+  }
+}

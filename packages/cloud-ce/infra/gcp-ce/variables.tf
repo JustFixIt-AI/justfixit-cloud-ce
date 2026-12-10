@@ -22,8 +22,31 @@ variable "container_image" {
 
 variable "api_key_secret_id" {
   type        = string
-  default     = "justfixit-cloud-ce-api-key"
-  description = "Secret ID in your GCP project containing CLOUD_CE_API_KEY (never stored in Terraform state)."
+  default     = "cloud-ce-api-key"
+  description = "Secret ID in your GCP project containing CLOUD_CE_API_KEY (>= 16 chars, high entropy; never stored in Terraform state)."
+}
+
+variable "confirmation_secret_id" {
+  type        = string
+  default     = "cloud-ce-confirmation-secret"
+  description = "Secret ID in your GCP project containing CLOUD_CE_CONFIRMATION_SECRET (>= 32 bytes, high entropy; never stored in Terraform state)."
+}
+
+variable "catalog_public_key_hex" {
+  type        = string
+  default     = ""
+  description = "Optional 64-character hex Ed25519 public key for server-side catalog.json.sig verification (CLOUD_CE_CATALOG_PUBLIC_KEY_HEX)."
+
+  validation {
+    condition     = var.catalog_public_key_hex == "" || can(regex("^[0-9a-fA-F]{64}$", var.catalog_public_key_hex))
+    error_message = "catalog_public_key_hex must be empty or a 64-character hex Ed25519 public key."
+  }
+}
+
+variable "allow_unauthenticated" {
+  type        = bool
+  default     = false
+  description = "Explicit opt-in to allow unauthenticated Cloud Run ingress (allUsers roles/run.invoker). Defaults to false (IAM-authenticated). Note: Cloud CE still enforces CLOUD_CE_API_KEY Bearer auth on /api/v1/*."
 }
 
 variable "max_instances" {

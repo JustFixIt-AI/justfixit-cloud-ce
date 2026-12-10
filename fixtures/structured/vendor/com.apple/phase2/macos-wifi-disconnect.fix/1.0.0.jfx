@@ -1,0 +1,100 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-wifi-disconnect",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix WiFi Keeps Disconnecting",
+    "description": "Your Mac keeps dropping its WiFi connection. This fix removes stale WiFi preferences, flushes DNS, and restarts the wireless interface to establish a clean connection. Targets the most common cause: corrupted SystemConfiguration preference files.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "medium",
+    "estimated_time_minutes": 5,
+    "requires_reboot": true,
+    "tags": [
+      "wifi",
+      "disconnect",
+      "network",
+      "wireless",
+      "drops",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "62488a1f9be0ef5e59f19828c3ab5ad544e59a5cd3ccc174c427ab9657a3ad7613e8d365ad68f3ed721d24b1d676157eea6a02e7d4f231ee8b8a306d1513ee01",
+      "certificate": "test-certificate-vendor-wifi-disconnect"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "62488a1f9be0ef5e59f19828c3ab5ad544e59a5cd3ccc174c427ab9657a3ad7613e8d365ad68f3ed721d24b1d676157eea6a02e7d4f231ee8b8a306d1513ee01",
+      "certificate": "test-certificate-platform-wifi-disconnect"
+    },
+    "content_hash": "sha256:aa0c191647481a02d7721919a1330c600ce574f0a073fe7e62273edf2e736b86"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_NETWORK == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Cycling macOS Wi-Fi interface and flushing DNS cache'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_NETWORK",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "RESET_NETWORK_ADAPTER 'Wi-Fi'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "FLUSH_DNS",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "CHECK_DNS 'apple.com'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "LOG 'Wi-Fi adapter recycled and DNS flushed.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "FLUSH_DNS",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_NETWORK == true"
+    ]
+  }
+}

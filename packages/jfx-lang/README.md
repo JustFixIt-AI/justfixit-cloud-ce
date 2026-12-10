@@ -1,11 +1,30 @@
 # JFX --- Domain-Specific Fix Language
 
-> **Runtime Role:** `@justfixit/jfx-lang` provides TypeScript schema validation,
-> operation parsing, canonical JCS utilities, and the embedded GBNF grammar used
-> by backend services and CI/tooling. The local desktop agent executes
-> packages via the Rust `justfixit-jfx` crate in
+> **Runtime Role:** `@justfixit/jfx-lang` (`"private": false`, bin `jfx` -> `dist/cli.js`; not published to npm yet — build from source) provides TypeScript schema validation,
+> operation parsing, canonical JCS utilities, cross-platform pure `node:crypto` Ed25519
+> signing/verification subcommands (`jfx keygen`, `jfx sign`, `jfx verify`), dry-run planning,
+> and the embedded GBNF grammar used by backend services and CI/tooling. The local desktop agent
+> executes packages via the Rust `justfixit-jfx` crate in
 > `packages/local-agent/crates/justfixit-jfx/`; both implementations enforce the
-> exact same 52-operation constrained vocabulary.
+> exact same **52-operation** constrained vocabulary.
+
+## CLI Safety & Signing Workflow (`jfx` and `justfix`)
+
+Both `jfx` (`src/cli.ts`) and `justfix` (`src/justfix.ts`) enforce the same fail-closed contract:
+
+- **Dry-run is the default:** running `jfx <pkg.json>` (or `jfx --dry-run <pkg.json>`) validates schema/operations, verifies `signatures.content_hash` against the canonical body (exiting non-zero on tamper/mismatch), and prints the translated OS execution plan with zero host mutations.
+- **Explicit `--execute` gate:** real execution requires `--execute` (cannot be combined with `--dry-run`), full schema + step validation, cryptographic signature verification against `--trusted-key <hex|path>`, `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled `config/trust/jfx-production-public-key.hex` (zero fallback to `fixtures/dev-trusted-pubkey.hex`), and interactive TTY confirmation typing literal `"yes"` (non-interactive stdin fails closed; `--auto-approve` and default-yes `[Y/n]` are not supported). `Mode: REAL` is printed only after every gate passes.
+- **Cross-platform signing (`node:crypto`, zero `openssl` dependency):**
+  ```bash
+  # Generate a local developer Ed25519 keypair (.pem + .hex) on macOS, Linux, or Windows
+  pnpm --filter @justfixit/jfx-lang cli keygen --out ./tmp-keys
+  # Sign a validated JFX package (recomputes canonical content_hash + signatures.platform)
+  pnpm --filter @justfixit/jfx-lang cli sign my-fix.jfx.json --private-key ./tmp-keys/jfx-dev-private.pem --out my-fix.signed.json
+  # Verify against a .hex or SPKI .pem public key
+  pnpm --filter @justfixit/jfx-lang cli verify my-fix.signed.json --trusted-key ./tmp-keys/jfx-dev-public.hex
+  ```
+
+Requires **Node.js 22–26** (Node 24 LTS recommended) and standalone **pnpm 10.34.5+** (Node 25+ no longer ships Corepack).
 
 **Priority:** P1
 **Layer:** Core language used across all layers of the justfixit.AI platform
@@ -204,7 +223,7 @@ The following capabilities are deliberately absent from JFX. They cannot be expr
 
 ## JFX Package Structure
 
-A JFX package is a JSON document with a strictly defined schema. Every package follows this structure:
+A JFX 1.0 package is a JSON document conforming strictly to `src/schema/jfx-package.schema.json`. Every step uses an `op` line from the 52-operation vocabulary (legacy `"action"` fields are rejected):
 
 ```json
 {
@@ -217,457 +236,129 @@ A JFX package is a JSON document with a strictly defined schema. Every package f
     "description": "What this fix does, in plain English.",
     "author": "author@justfixit.ai",
     "platform": ["windows", "macos", "linux"],
-    "category": "category-slug",
-    "risk_level": "low | medium | high",
-    "estimated_time": "30s | 2m | 5m",
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
     "requires_reboot": false,
-    "tags": ["tag1", "tag2"]
+    "tags": ["dns", "network"]
   },
 
   "signatures": {
-    "vendor": "base64-encoded-ed25519-signature",
-    "platform": "base64-encoded-platform-specific-signature",
-    "content_hash": "sha256-hex-digest-of-execution-section"
+    "content_hash": "sha256:<64-lowercase-hex-of-rfc8785-canonical-package-minus-signatures>",
+    "signature_format": "ed25519",
+    "platform": {
+      "signer": "your-org-signer",
+      "signature": "<128-lowercase-hex-ed25519-signature-over-content_hash-utf8>",
+      "certificate": ""
+    }
   },
 
   "diagnostics": {
     "detection_rules": [
-      {
-        "type": "CHECK_SERVICE | CHECK_PROCESS | CHECK_FILE | ...",
-        "params": { },
-        "expected": "value or pattern",
-        "description": "Human-readable explanation of what we are checking"
-      }
+      "CHECK_DNS example.com"
     ],
-    "applies_when": "any | all"
+    "applies_when": "ANY"
   },
 
   "prerequisites": [
-    {
-      "type": "CHECK_DISK | GET_OS_VERSION | CHECK_FILE | ...",
-      "params": { },
-      "expected": "value or pattern",
-      "description": "Why this prerequisite is needed"
-    }
+    "CHECK_NETWORK reachable 1.1.1.1"
   ],
 
   "execution": {
     "pre_flight": [
       {
-        "action": "LOG | CHECK_* | ...",
-        "params": { },
-        "description": "Pre-flight check or log entry"
+        "step": 1,
+        "op": "GET_OS_VERSION → $os_version",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 15
       }
     ],
     "steps": [
       {
         "step": 1,
-        "action": "OPERATION_NAME",
-        "params": { },
-        "description": "Human-readable explanation of this step",
-        "on_fail": "CONTINUE | ABORT | ROLLBACK | LOG_WARNING | RETRY",
-        "retry": {
-          "max_retries": 3,
-          "delay_seconds": 5
-        },
-        "timeout": 60
+        "op": "FLUSH_DNS",
+        "on_fail": "ABORT",
+        "timeout_seconds": 30
       }
     ],
-    "post_flight": [
-      {
-        "action": "LOG | CHECK_* | ...",
-        "params": { },
-        "description": "Post-flight verification or log entry"
-      }
-    ]
+    "post_flight": []
   },
 
   "rollback": {
-    "steps": [
-      {
-        "step": 1,
-        "action": "OPERATION_NAME",
-        "params": { },
-        "description": "How to undo step N of execution"
-      }
-    ]
+    "steps": []
   },
 
   "verification": {
     "success_criteria": [
-      {
-        "type": "CHECK_SERVICE | CHECK_PROCESS | CHECK_FILE | ...",
-        "params": { },
-        "expected": "value or pattern",
-        "description": "How we know the fix worked"
-      }
+      "CHECK_DNS example.com"
     ],
-    "timeout": 120
+    "timeout_minutes": 1
   }
 }
 ```
 
 ### Field Reference
 
-| Field                        | Required | Description                                                              |
-|------------------------------|----------|--------------------------------------------------------------------------|
-| `jfx_version`               | Yes      | JFX language version (currently `"1.0"`)                                 |
-| `package_id`                 | Yes      | Reverse-domain unique identifier                                         |
-| `version`                    | Yes      | Semantic version of this package                                         |
-| `metadata.name`             | Yes      | Human-readable name (max 100 chars)                                      |
-| `metadata.description`      | Yes      | Plain-English description (max 500 chars)                                |
-| `metadata.author`           | Yes      | Author email or identifier                                               |
-| `metadata.platform`         | Yes      | Array of target platforms: `windows`, `macos`, `linux`                   |
-| `metadata.category`         | Yes      | Category slug (e.g., `network`, `performance`, `software`, `security`)   |
-| `metadata.risk_level`       | Yes      | `low`, `medium`, or `high`                                               |
-| `metadata.estimated_time`   | Yes      | Estimated execution time (human-readable string)                         |
-| `metadata.requires_reboot`  | Yes      | Boolean: does this fix require a system reboot?                          |
-| `metadata.tags`             | No       | Array of searchable tags                                                 |
-| `signatures.vendor`         | Yes      | Ed25519 signature from the package author                                |
-| `signatures.platform`       | No       | Optional platform-specific co-signature                                  |
-| `signatures.content_hash`   | Yes      | SHA-256 hash of the `execution` section (JSON-canonicalized)             |
-| `diagnostics`               | No       | Detection rules for auto-matching this fix to a problem                  |
-| `prerequisites`             | No       | Conditions that must be true before execution begins                     |
-| `execution.pre_flight`      | No       | Read-only checks run before the main steps                               |
-| `execution.steps`           | Yes      | Ordered list of operations to execute                                    |
-| `execution.post_flight`     | No       | Read-only checks run after the main steps                                |
-| `rollback.steps`            | No       | Explicit rollback steps (supplements implicit rollback)                  |
-| `verification`              | Yes      | How to confirm the fix succeeded                                         |
-
----
-
-## Example: Microsoft Office Repair
-
-A complete JFX package that diagnoses and repairs a broken Microsoft Office installation.
-
-```json
-{
-  "jfx_version": "1.0",
-  "package_id": "com.justfixit.fix.ms-office-repair",
-  "version": "1.2.0",
-
-  "metadata": {
-    "name": "Microsoft Office Repair",
-    "description": "Detects and repairs common Microsoft Office issues including corrupted installations, broken Click-to-Run service, and damaged Office files. Attempts service restart and built-in repair before escalating to full reinstall.",
-    "author": "fixes@justfixit.ai",
-    "platform": ["windows"],
-    "category": "software",
-    "risk_level": "medium",
-    "estimated_time": "5m",
-    "requires_reboot": false,
-    "tags": ["office", "microsoft", "word", "excel", "outlook", "click-to-run"]
-  },
-
-  "signatures": {
-    "vendor": "c2lnbmF0dXJlLXBsYWNlaG9sZGVyLWJhc2U2NC1lZDI1NTE5...",
-    "platform": "d2luZG93cy1jb3NpZ25hdHVyZS1wbGFjZWhvbGRlci4uLg==",
-    "content_hash": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-  },
-
-  "diagnostics": {
-    "detection_rules": [
-      {
-        "type": "CHECK_SERVICE",
-        "params": { "service_name": "ClickToRunSvc" },
-        "expected": "running",
-        "description": "Office Click-to-Run service should be running"
-      },
-      {
-        "type": "CHECK_FILE",
-        "params": { "path": "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE" },
-        "expected": "exists",
-        "description": "Word executable should exist at the default installation path"
-      },
-      {
-        "type": "CHECK_REGISTRY",
-        "params": {
-          "path": "HKLM\\SOFTWARE\\Microsoft\\Office\\ClickToRun\\Configuration",
-          "value_name": "VersionToReport"
-        },
-        "expected": "exists",
-        "description": "Office version registry key should be present"
-      }
-    ],
-    "applies_when": "any"
-  },
-
-  "prerequisites": [
-    {
-      "type": "GET_OS_VERSION",
-      "params": {},
-      "expected": "windows >= 10",
-      "description": "Requires Windows 10 or later"
-    },
-    {
-      "type": "LIST_INSTALLED_SOFTWARE",
-      "params": { "filter": "Microsoft Office" },
-      "expected": "found",
-      "description": "Microsoft Office must be installed"
-    },
-    {
-      "type": "CHECK_DISK",
-      "params": { "drive": "C:" },
-      "expected": "free_space >= 2GB",
-      "description": "At least 2GB free disk space required for repair"
-    }
-  ],
-
-  "execution": {
-    "pre_flight": [
-      {
-        "action": "LOG",
-        "params": { "message": "Starting Microsoft Office repair sequence" },
-        "description": "Log the start of the repair"
-      },
-      {
-        "action": "CHECK_SERVICE",
-        "params": { "service_name": "ClickToRunSvc" },
-        "description": "Record current state of Click-to-Run service"
-      },
-      {
-        "action": "READ_REGISTRY",
-        "params": {
-          "path": "HKLM\\SOFTWARE\\Microsoft\\Office\\ClickToRun\\Configuration",
-          "value_name": "VersionToReport"
-        },
-        "description": "Record current Office version before repair"
-      }
-    ],
-    "steps": [
-      {
-        "step": 1,
-        "action": "KILL_PROCESS",
-        "params": { "process_name": "WINWORD.EXE" },
-        "description": "Close Microsoft Word if running",
-        "on_fail": "CONTINUE",
-        "timeout": 15
-      },
-      {
-        "step": 2,
-        "action": "KILL_PROCESS",
-        "params": { "process_name": "EXCEL.EXE" },
-        "description": "Close Microsoft Excel if running",
-        "on_fail": "CONTINUE",
-        "timeout": 15
-      },
-      {
-        "step": 3,
-        "action": "KILL_PROCESS",
-        "params": { "process_name": "OUTLOOK.EXE" },
-        "description": "Close Microsoft Outlook if running",
-        "on_fail": "CONTINUE",
-        "timeout": 15
-      },
-      {
-        "step": 4,
-        "action": "KILL_PROCESS",
-        "params": { "process_name": "POWERPNT.EXE" },
-        "description": "Close Microsoft PowerPoint if running",
-        "on_fail": "CONTINUE",
-        "timeout": 15
-      },
-      {
-        "step": 5,
-        "action": "WAIT",
-        "params": { "seconds": 3 },
-        "description": "Wait for Office processes to fully terminate"
-      },
-      {
-        "step": 6,
-        "action": "RESTART_SERVICE",
-        "params": { "service_name": "ClickToRunSvc", "timeout": 30 },
-        "description": "Restart the Office Click-to-Run service",
-        "on_fail": "LOG_WARNING",
-        "timeout": 45
-      },
-      {
-        "step": 7,
-        "action": "WAIT",
-        "params": { "seconds": 5 },
-        "description": "Wait for Click-to-Run service to stabilize"
-      },
-      {
-        "step": 8,
-        "action": "REPAIR_PACKAGE",
-        "params": {
-          "package_name": "Microsoft Office",
-          "source": "click-to-run"
-        },
-        "description": "Run Office built-in Quick Repair via Click-to-Run",
-        "on_fail": "CONTINUE",
-        "timeout": 300
-      },
-      {
-        "step": 9,
-        "action": "CLEAR_TEMP_FILES",
-        "params": {
-          "path": "%LOCALAPPDATA%\\Microsoft\\Office\\16.0\\OfficeFileCache"
-        },
-        "description": "Clear the Office file cache to remove potentially corrupted cached data",
-        "on_fail": "CONTINUE",
-        "timeout": 30
-      },
-      {
-        "step": 10,
-        "action": "SET_REGISTRY",
-        "params": {
-          "path": "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Common\\Identity",
-          "value_name": "EnableADAL",
-          "value_type": "REG_DWORD",
-          "value_data": 1
-        },
-        "description": "Ensure modern authentication is enabled (common fix for activation issues)",
-        "on_fail": "LOG_WARNING",
-        "timeout": 10
-      },
-      {
-        "step": 11,
-        "action": "WAIT",
-        "params": { "seconds": 5 },
-        "description": "Wait for repair operations to complete"
-      }
-    ],
-    "post_flight": [
-      {
-        "action": "CHECK_SERVICE",
-        "params": { "service_name": "ClickToRunSvc" },
-        "description": "Verify Click-to-Run service is running after repair"
-      },
-      {
-        "action": "CHECK_FILE",
-        "params": { "path": "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE" },
-        "description": "Verify Word executable is present after repair"
-      },
-      {
-        "action": "LOG",
-        "params": { "message": "Microsoft Office repair sequence completed" },
-        "description": "Log completion of the repair"
-      }
-    ]
-  },
-
-  "rollback": {
-    "steps": [
-      {
-        "step": 1,
-        "action": "SET_REGISTRY",
-        "params": {
-          "path": "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Common\\Identity",
-          "value_name": "EnableADAL",
-          "value_type": "REG_DWORD",
-          "value_data": "${pre_step_10_value}"
-        },
-        "description": "Restore the EnableADAL registry value to its pre-repair state"
-      },
-      {
-        "step": 2,
-        "action": "RESTART_SERVICE",
-        "params": { "service_name": "ClickToRunSvc" },
-        "description": "Restart Click-to-Run service to restore stable state"
-      },
-      {
-        "step": 3,
-        "action": "LOG",
-        "params": { "message": "Rollback of Microsoft Office repair completed" },
-        "description": "Log that rollback has been performed"
-      }
-    ]
-  },
-
-  "verification": {
-    "success_criteria": [
-      {
-        "type": "CHECK_SERVICE",
-        "params": { "service_name": "ClickToRunSvc" },
-        "expected": "running",
-        "description": "Click-to-Run service must be running"
-      },
-      {
-        "type": "CHECK_FILE",
-        "params": { "path": "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE" },
-        "expected": "exists",
-        "description": "Word executable must exist"
-      },
-      {
-        "type": "CHECK_REGISTRY",
-        "params": {
-          "path": "HKLM\\SOFTWARE\\Microsoft\\Office\\ClickToRun\\Configuration",
-          "value_name": "VersionToReport"
-        },
-        "expected": "exists",
-        "description": "Office version registry key must be present"
-      }
-    ],
-    "timeout": 120
-  }
-}
-```
+| Field | Required | Description |
+| --- | --- | --- |
+| `jfx_version` | Yes | JFX language version (currently `"1.0"`) |
+| `package_id` | Yes | Reverse-domain unique identifier (`^[a-z0-9./-]+$`) |
+| `version` | Yes | Semantic version (`X.Y.Z`) |
+| `metadata.name` | Yes | Human-readable name |
+| `metadata.description` | Yes | Plain-English description |
+| `metadata.author` | Yes | Author name or email |
+| `metadata.platform` | Yes | Non-empty array of `windows`, `macos`, `linux` |
+| `metadata.category` | Yes | Category enum (`software-repair`, `system-update`, `network`, `disk`, `performance`, `driver`, `security`, `printer`, `browser`, `other`) |
+| `metadata.risk_level` | Yes | `low`, `medium`, `high`, or `critical` |
+| `metadata.estimated_time_minutes` | Yes | Non-negative number of minutes |
+| `metadata.requires_reboot` | Yes | Boolean: whether a reboot is required |
+| `metadata.tags` | Yes | Array of searchable tags |
+| `signatures.content_hash` | Yes | `sha256:<64-hex>` over the RFC 8785 (JCS) canonical JSON of the entire package minus `signatures` |
+| `signatures.platform` / `vendor` | No (unsigned drafts) | Hex-encoded Ed25519 signature object `{ signer, signature, certificate? }` (128-hex signature over the UTF-8 bytes of `content_hash`) |
+| `signatures.v2` / `content_hash_sha384` | No | Optional Hybrid PQC v2 (`ML-DSA-87 + ECDSA P-384 / SHA-384`) signature envelope |
+| `diagnostics` | Yes | `{ detection_rules: string[], applies_when: "ALL" \| "ANY" }` |
+| `prerequisites` | Yes | Array of JFX diagnostic operation strings |
+| `execution.pre_flight` / `post_flight` | No | Optional arrays of `Step` objects (`{ step, op, on_fail, timeout_seconds? }`) |
+| `execution.steps` | Yes | Non-empty ordered array of `Step` objects using `op` |
+| `rollback.steps` | Yes | Array of `Step` objects that undo the fix |
+| `verification` | Yes | `{ success_criteria: string[], timeout_minutes?: number }` |
+| `provenance` | No | Optional `{ generated_by: "human" \| "worker-farm", ... }` |
 
 ---
 
 ## Implementation Notes
 
-**JFX interpreter implementation: Pure Rust for the interpreter core.**
-
-| Approach                 | Pros                                                   | Cons                                              |
-|--------------------------|--------------------------------------------------------|---------------------------------------------------|
-| **Pure Rust**            | Full control over execution, no escape hatches, best security posture, single binary | More code to write, slower iteration              |
-| **Rhai (Rust-embedded)** | Rust-native scripting, sandboxed by default, easy to extend | Less mature ecosystem, another dependency          |
-| **Lua (mlua crate)**     | Battle-tested embedding story, tiny runtime, fast      | Lua has `os.execute` etc. that must be disabled    |
-
-**Recommendation:** Pure Rust for the interpreter core. The entire value proposition of JFX is that the interpreter cannot be tricked into executing arbitrary operations. An embedded scripting language introduces an attack surface (however small) that pure Rust avoids. The JFX operation set is finite and well-defined --- there is no need for a general-purpose scripting runtime.
+**Production local runtime:** The desktop agent executes fixes via the pure-Rust `justfixit-jfx` crate (`packages/local-agent/crates/justfixit-jfx/` in the monorepo, published in `JustFixIt-AI/justfixit-agent`), enforcing the exact same 52-operation constrained vocabulary and signature contract (verified byte-for-byte against `fixtures/signing/golden-vector.json`).
 
 ---
 
-## Project Structure
+## Package Structure
 
-```
-jfx/
-├── README.md                  # This file
-├── INSTRUCTIONS.md            # Implementation instructions
-├── spec/
-│   ├── language-spec.md       # Formal language specification (EBNF grammar)
-│   ├── operations.md          # Complete operations reference with all parameters
-│   └── package-schema.json    # JSON Schema for JFX packages (machine-readable)
-├── interpreter/               # JFX interpreter (Rust)
-│   ├── Cargo.toml
-│   ├── src/
-│   │   ├── main.rs            # CLI entry point (jfx run, jfx validate, jfx rollback)
-│   │   ├── lib.rs             # Library root
-│   │   ├── parser.rs          # JFX package JSON parser and deserialization
-│   │   ├── validator.rs       # Schema validation, signature verification, vocabulary check
-│   │   ├── executor.rs        # Cross-platform execution engine (step runner)
-│   │   ├── rollback.rs        # Rollback state tracking and execution
-│   │   ├── health.rs          # Health monitoring between steps
-│   │   ├── types.rs           # Core types: Operation, Step, Package, etc.
-│   │   ├── error.rs           # Error types and result aliases
-│   │   └── platform/
-│   │       ├── mod.rs         # Platform trait definition
-│   │       ├── windows.rs     # Windows-specific operation implementations
-│   │       ├── macos.rs       # macOS-specific operation implementations
-│   │       └── linux.rs       # Linux-specific operation implementations
-│   └── tests/
-│       ├── parser_tests.rs    # Parser unit tests
-│       ├── validator_tests.rs # Validation unit tests
-│       ├── executor_tests.rs  # Execution unit tests (mocked platform)
-│       ├── rollback_tests.rs  # Rollback unit tests
-│       └── fixtures/          # Sample JFX packages for testing
-│           ├── valid/
-│           │   ├── ms-office-repair.json
-│           │   ├── dns-flush.json
-│           │   └── browser-cache-clear.json
-│           └── invalid/
-│               ├── missing-signature.json
-│               ├── unknown-operation.json
-│               └── wildcard-delete.json
-├── validator/                 # Standalone validator (for CI/CD pipelines)
-│   ├── Cargo.toml
-│   ├── src/
-│   │   └── main.rs            # CLI: jfx-validate <package.json>
-│   └── tests/
-└── examples/                  # Example JFX packages
-    ├── dns-flush.json
-    ├── browser-cache-clear.json
-    ├── windows-update-fix.json
-    └── ms-office-repair.json
+```text
+packages/jfx-lang/
+├── package.json                       # "@justfixit/jfx-lang", "private": false, bin "jfx" -> dist/cli.js
+├── README.md                          # This file
+├── CHANGELOG.md                       # Package changelog
+├── grammar/
+│   └── jfx.gbnf                       # Constrained-generation GBNF grammar
+├── src/
+│   ├── index.ts                       # Public library API
+│   ├── schema/
+│   │   └── jfx-package.schema.json    # Canonical JFX 1.0 JSON Schema
+│   ├── validator.ts                   # Schema + semantic + signature-shape validation
+│   ├── parser.ts                      # One-line JFX operation parser & safety checks
+│   ├── operations/                    # 52-operation frozen registry by category
+│   ├── config/
+│   │   └── denied-paths.ts            # Denied/sensitive filesystem path rules
+│   ├── platform/                      # windows.ts, macos.ts, linux.ts translators + validate.ts
+│   ├── dry-run.ts                     # Cross-platform plan preview & risk scoring
+│   ├── interpreter.ts                 # Reference JFX step runner & rollback engine
+│   ├── executor.ts                    # Allowlisted execFile runner (no shell)
+│   ├── signature-contract.ts          # RFC 8785 JCS content_hash + Ed25519 v1 + Hybrid v2
+│   ├── signature.ts                   # Signature re-exports + verifyContentHash
+│   ├── fixture-catalog.ts             # Loads fixtures/packages with structured failure reporting
+│   ├── ai-diagnose.ts                 # Optional AI fixture matcher
+│   ├── cli.ts                         # `jfx` CLI (dry-run default, --execute, keygen/sign/verify)
+│   └── justfix.ts                     # `justfix` natural-language CLI (fail-closed parity with cli.ts)
+└── tests/                             # Deterministic Vitest suites (cli, justfix, validator, parser, golden vectors, etc.)
 ```

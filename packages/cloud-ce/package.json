@@ -6,9 +6,24 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "cloud-ce-catalog": "dist/catalog-cli.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "catalog/.gitkeep",
+    "Dockerfile",
+    "docker-compose.yml",
+    "infra",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
+    "catalog": "node dist/catalog-cli.js",
     "test": "vitest run",
     "clean": "rm -rf dist"
   },

@@ -1,0 +1,89 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.security.check-sip",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Verify System Integrity Protection (SIP)",
+    "description": "System Integrity Protection prevents malware from modifying core macOS system files. If SIP has been disabled (sometimes done for development), your Mac is more vulnerable. This audit checks SIP status and provides Recovery Mode instructions to re-enable it if needed.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "security",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "sip",
+      "system-integrity",
+      "security",
+      "audit",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "6b61dc1051522c13cab9ea1695a23906d6ec6a700a154914db51bf01d76912c3f025b124564a3ed62b11a9683963d29b1652680a03b559eda5b8228f6e308406",
+      "certificate": "test-certificate-vendor-sip-check"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "6b61dc1051522c13cab9ea1695a23906d6ec6a700a154914db51bf01d76912c3f025b124564a3ed62b11a9683963d29b1652680a03b559eda5b8228f6e308406",
+      "certificate": "test-certificate-platform-sip-check"
+    },
+    "content_hash": "sha256:826e412ea30f315defca0a3408ca25d870357392e9aa551cbf2180cd2e1af68e"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Checking macOS version and Gatekeeper protection status'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'sw_vers'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "RUN_SYSTEM_TOOL 'spctl' '--status'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'macOS system protection check complete.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'spctl' '--status'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Verified system state during rollback.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

@@ -2,6 +2,22 @@
 # One-command BYO-GCP Cloud Run Free-Tier deploy for JustFixIt Cloud CE.
 # Builds packages/cloud-ce/Dockerfile from the repository root and deploys
 # strictly into your own GCP_PROJECT (min-instances=0, max-instances=1).
+#
+# Required GCP Secret Manager secrets in YOUR project:
+#   - CLOUD_CE_API_KEY_SECRET            (default: cloud-ce-api-key; >= 16 chars, high entropy)
+#   - CLOUD_CE_CONFIRMATION_SECRET_NAME  (default: cloud-ce-confirmation-secret; >= 32 bytes, high entropy)
+#
+# Optional environment variables:
+#   - CLOUD_CE_CATALOG_PUBLIC_KEY_HEX    (optional 64-hex Ed25519 public key for server-side catalog verification)
+#   - ALLOW_UNAUTHENTICATED=true         (or pass `--allow-unauthenticated` flag)
+#
+# Security note:
+#   By default this script deploys with `--no-allow-unauthenticated` (Cloud Run IAM
+#   `roles/run.invoker` required in addition to Cloud CE's `CLOUD_CE_API_KEY` Bearer auth).
+#   Pass `--allow-unauthenticated` or set `ALLOW_UNAUTHENTICATED=true` ONLY if you
+#   intentionally want public HTTPS ingress (all `/api/v1/*` routes still enforce
+#   `Authorization: Bearer <CLOUD_CE_API_KEY>`, while `/`, `/health`, and signed
+#   `/catalog.json*` endpoints become reachable without GCP IAM).
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -9,12 +25,36 @@ die() { echo "error: $*" >&2; exit 1; }
 GCP_PROJECT="${GCP_PROJECT:-}"
 GCP_REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-justfixit-cloud-ce}"
-API_KEY_SECRET="${CLOUD_CE_API_KEY_SECRET:-justfixit-cloud-ce-api-key}"
+API_KEY_SECRET="${CLOUD_CE_API_KEY_SECRET:-cloud-ce-api-key}"
+CONFIRMATION_SECRET="${CLOUD_CE_CONFIRMATION_SECRET_NAME:-cloud-ce-confirmation-secret}"
+CATALOG_PUBLIC_KEY_HEX="${CLOUD_CE_CATALOG_PUBLIC_KEY_HEX:-}"
+ALLOW_UNAUTHENTICATED="${ALLOW_UNAUTHENTICATED:-false}"
 DRY_RUN="${DRY_RUN:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --allow-unauthenticated)
+      ALLOW_UNAUTHENTICATED="true"
+      ;;
+    --no-allow-unauthenticated)
+      ALLOW_UNAUTHENTICATED="false"
+      ;;
+    -h|--help)
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      die "Unknown argument: $arg (supported: --allow-unauthenticated, --no-allow-unauthenticated, --help)"
+      ;;
+  esac
+done
 
 [ -n "$GCP_PROJECT" ] || die "GCP_PROJECT is required (e.g. GCP_PROJECT=my-gcp-project $0)"
 if [[ ! "$GCP_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
   die "GCP_PROJECT does not look like a valid Google Cloud project ID: $GCP_PROJECT"
+fi
+if [[ ! "$GCP_REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]]; then
+  die "GCP_REGION does not look like a valid Google Cloud region: $GCP_REGION"
 fi
 if [[ ! "$SERVICE_NAME" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
   die "SERVICE_NAME must be a valid Cloud Run service name: $SERVICE_NAME"
@@ -22,6 +62,26 @@ fi
 if [[ ! "$API_KEY_SECRET" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$ ]]; then
   die "CLOUD_CE_API_KEY_SECRET must be a valid secret identifier: $API_KEY_SECRET"
 fi
+if [[ ! "$CONFIRMATION_SECRET" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$ ]]; then
+  die "CLOUD_CE_CONFIRMATION_SECRET_NAME must be a valid secret identifier: $CONFIRMATION_SECRET"
+fi
+if [ -n "$CATALOG_PUBLIC_KEY_HEX" ] && [[ ! "$CATALOG_PUBLIC_KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  die "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX must be a 64-character hex Ed25519 public key"
+fi
+
+AUTH_FLAG="--no-allow-unauthenticated"
+if [ "$ALLOW_UNAUTHENTICATED" = "true" ]; then
+  AUTH_FLAG="--allow-unauthenticated"
+elif [ "$ALLOW_UNAUTHENTICATED" != "false" ]; then
+  die "ALLOW_UNAUTHENTICATED must be 'true' or 'false' (got: $ALLOW_UNAUTHENTICATED)"
+fi
+
+ENV_VARS="CLOUD_CE_HOST=0.0.0.0"
+if [ -n "$CATALOG_PUBLIC_KEY_HEX" ]; then
+  ENV_VARS="${ENV_VARS},CLOUD_CE_CATALOG_PUBLIC_KEY_HEX=${CATALOG_PUBLIC_KEY_HEX}"
+fi
+
+SECRETS_ARG="CLOUD_CE_API_KEY=${API_KEY_SECRET}:latest,CLOUD_CE_CONFIRMATION_SECRET=${CONFIRMATION_SECRET}:latest"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -31,10 +91,12 @@ echo "▸ project  $GCP_PROJECT"
 echo "▸ region   $GCP_REGION"
 echo "▸ service  $SERVICE_NAME"
 echo "▸ image    $IMAGE_URI"
-echo "▸ secret   CLOUD_CE_API_KEY=${API_KEY_SECRET}:latest"
+echo "▸ secrets  $SECRETS_ARG"
+echo "▸ env      $ENV_VARS"
+echo "▸ access   $AUTH_FLAG"
 
 if [ "$DRY_RUN" = "1" ]; then
-  echo "▸ DRY_RUN=1: validated project/region/service/secret; skipping Cloud Build and Cloud Run deploy"
+  echo "▸ DRY_RUN=1: validated project/region/service/secrets/env/access; skipping Cloud Build and Cloud Run deploy"
   exit 0
 fi
 
@@ -60,5 +122,6 @@ gcloud run deploy "$SERVICE_NAME" \
   --max-instances 1 \
   --memory 512Mi \
   --cpu 1 \
-  --set-secrets "CLOUD_CE_API_KEY=${API_KEY_SECRET}:latest" \
-  --allow-unauthenticated
+  --set-env-vars "$ENV_VARS" \
+  --set-secrets "$SECRETS_ARG" \
+  "$AUTH_FLAG"

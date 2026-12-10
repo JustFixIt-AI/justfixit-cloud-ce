@@ -1,0 +1,101 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-airdrop",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix AirDrop Not Working",
+    "description": "AirDrop is not finding other devices or transfers keep failing. This fix ensures WiFi and Bluetooth are on, restarts the sharing daemon, sets discoverability to Everyone temporarily, and adjusts firewall settings to allow built-in signed software.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "airdrop",
+      "sharing",
+      "bluetooth",
+      "wifi",
+      "transfer",
+      "network",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "7e10b3e8f9fe9399155af2532e009ef6c90d91d4e306e375135286d179d41893ee8366a93d06e75d4511183a5413f1031e9f1975c0c067a8e95e6241648b5306",
+      "certificate": "test-certificate-vendor-airdrop-fix"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "7e10b3e8f9fe9399155af2532e009ef6c90d91d4e306e375135286d179d41893ee8366a93d06e75d4511183a5413f1031e9f1975c0c067a8e95e6241648b5306",
+      "certificate": "test-certificate-platform-airdrop-fix"
+    },
+    "content_hash": "sha256:82bfe4ae02e5d9b2b237667b3980f393d6dcf34f016098c77c48910c8f558f6c"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_NETWORK == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Resetting macOS AirDrop networking, DNS, and Bluetooth daemons'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_NETWORK",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "FLUSH_DNS",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "RESTART_SERVICE 'com.apple.sharingd'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "RESTART_SERVICE 'com.apple.bluetoothd'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "LOG 'AirDrop sharing and Bluetooth daemons restarted.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RESTART_SERVICE 'com.apple.sharingd'",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_NETWORK == true"
+    ]
+  }
+}

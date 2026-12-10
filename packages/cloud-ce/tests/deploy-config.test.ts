@@ -1,18 +1,10 @@
 /**
- * Deterministic contract tests for `packages/cloud-ce/Dockerfile` and
- * `packages/cloud-ce/docker-compose.yml` (`BUG-052`, `justfixit-cloud-ce#11`,
- * `justfixit-cloud-ce#12`).
- *
- * Ensures:
- * - `Dockerfile` copies `package.json` for every `cloud-ce` workspace package
- *   so `pnpm install --frozen-lockfile` succeeds from the curated repo root.
- * - `Dockerfile` copies `packages/signing` and builds `@justfixit/signing`
- *   before `@justfixit/jfx-lang`.
- * - `docker-compose.yml` defaults `OLLAMA_BASE_URL` to empty when the `ollama`
- *   profile is off, binds host port strictly to `127.0.0.1`, and requires
- *   `CLOUD_CE_CONFIRMATION_SECRET`.
+ * Deterministic contract tests for `packages/cloud-ce/Dockerfile`,
+ * `packages/cloud-ce/docker-compose.yml`, and BYO-GCP deployment assets
+ * (`packages/cloud-ce/infra/gcp-ce/{deploy-gcp-ce.sh,main.tf,variables.tf}`).
  */
 import { describe, it, expect } from "vitest";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +14,10 @@ const cloudCeRoot = resolve(here, "..");
 const repoRoot = resolve(cloudCeRoot, "../..");
 const dockerfilePath = resolve(cloudCeRoot, "Dockerfile");
 const composePath = resolve(cloudCeRoot, "docker-compose.yml");
+const catalogGitkeepPath = resolve(cloudCeRoot, "catalog/.gitkeep");
+const deployScriptPath = resolve(cloudCeRoot, "infra/gcp-ce/deploy-gcp-ce.sh");
+const mainTfPath = resolve(cloudCeRoot, "infra/gcp-ce/main.tf");
+const variablesTfPath = resolve(cloudCeRoot, "infra/gcp-ce/variables.tf");
 const targetsJsonPath = resolve(repoRoot, "scripts/oss-export/targets.json");
 
 const REQUIRED_CLOUD_CE_WORKSPACES = [
@@ -33,7 +29,7 @@ const REQUIRED_CLOUD_CE_WORKSPACES = [
   "packages/cloud-ce",
 ] as const;
 
-describe("packages/cloud-ce/Dockerfile contract (BUG-052 / justfixit-cloud-ce#12)", () => {
+describe("packages/cloud-ce/Dockerfile contract", () => {
   const dockerfile = readFileSync(dockerfilePath, "utf8");
   const lines = dockerfile
     .split(/\r?\n/)
@@ -106,7 +102,7 @@ describe("packages/cloud-ce/Dockerfile contract (BUG-052 / justfixit-cloud-ce#12
   });
 });
 
-describe("packages/cloud-ce/docker-compose.yml contract (BUG-052 / justfixit-cloud-ce#11)", () => {
+describe("packages/cloud-ce/docker-compose.yml contract", () => {
   const compose = readFileSync(composePath, "utf8");
 
   it("defaults OLLAMA_BASE_URL to empty when the ollama profile is off", () => {
@@ -115,10 +111,144 @@ describe("packages/cloud-ce/docker-compose.yml contract (BUG-052 / justfixit-clo
     expect(compose).toMatch(/profiles:\s*\["ollama"\]/);
   });
 
-  it("binds host port to loopback 127.0.0.1 and requires CLOUD_CE_CONFIRMATION_SECRET", () => {
+  it("binds host port to loopback 127.0.0.1, requires CLOUD_CE_CONFIRMATION_SECRET, wires catalog key env, and mounts existing ./catalog", () => {
     expect(compose).toContain('"127.0.0.1:8080:8080"');
     expect(compose).toMatch(
       /CLOUD_CE_CONFIRMATION_SECRET:\s*["']\$\{CLOUD_CE_CONFIRMATION_SECRET:\?[^}]+\}["']/,
+    );
+    expect(compose).toMatch(/CLOUD_CE_CATALOG_PUBLIC_KEY_HEX:/);
+    expect(compose).toMatch(/CLOUD_CE_ALLOW_UNSIGNED_CATALOG:/);
+    expect(existsSync(catalogGitkeepPath)).toBe(true);
+  });
+});
+
+describe("BYO-GCP deploy-gcp-ce.sh & Terraform contract", () => {
+  const script = readFileSync(deployScriptPath, "utf8");
+  const mainTf = readFileSync(mainTfPath, "utf8");
+  const variablesTf = readFileSync(variablesTfPath, "utf8");
+
+  it("configures CLOUD_CE_CONFIRMATION_SECRET from Secret Manager, CLOUD_CE_HOST=0.0.0.0, optional catalog key, and defaults to --no-allow-unauthenticated in deploy-gcp-ce.sh", () => {
+    expect(script).toContain("CLOUD_CE_HOST=0.0.0.0");
+    expect(script).toContain("CLOUD_CE_CONFIRMATION_SECRET=");
+    expect(script).toContain("--set-secrets");
+    expect(script).toContain("--set-env-vars");
+    expect(script).toContain("CLOUD_CE_CATALOG_PUBLIC_KEY_HEX");
+    expect(script).toContain('AUTH_FLAG="--no-allow-unauthenticated"');
+    expect(script).toContain("--allow-unauthenticated");
+    // Must not hardcode an unconditional --allow-unauthenticated flag on gcloud run deploy
+    expect(script).not.toMatch(/gcloud run deploy[\s\S]*\n\s*--allow-unauthenticated\s*$/);
+  });
+
+  it("validates deploy-gcp-ce.sh DRY_RUN behavior for default authenticated mode, opt-in public mode, optional catalog key, and fail-closed inputs", () => {
+    if (process.platform === "win32") return;
+
+    // Default DRY_RUN: --no-allow-unauthenticated, CLOUD_CE_HOST=0.0.0.0, both secrets wired
+    const defaultOut = execFileSync("bash", [deployScriptPath], {
+      env: {
+        PATH: process.env.PATH,
+        GCP_PROJECT: "my-byo-project-123",
+        DRY_RUN: "1",
+      },
+      encoding: "utf8",
+    });
+    expect(defaultOut).toContain("CLOUD_CE_API_KEY=cloud-ce-api-key:latest");
+    expect(defaultOut).toContain(
+      "CLOUD_CE_CONFIRMATION_SECRET=cloud-ce-confirmation-secret:latest",
+    );
+    expect(defaultOut).toContain("CLOUD_CE_HOST=0.0.0.0");
+    expect(defaultOut).toContain("--no-allow-unauthenticated");
+
+    // Opt-in public access + optional 64-hex catalog public key
+    const samplePubHex = "ab".repeat(32);
+    const optInOut = execFileSync(
+      "bash",
+      [deployScriptPath, "--allow-unauthenticated"],
+      {
+        env: {
+          PATH: process.env.PATH,
+          GCP_PROJECT: "my-byo-project-123",
+          CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: samplePubHex,
+          DRY_RUN: "1",
+        },
+        encoding: "utf8",
+      },
+    );
+    expect(optInOut).toContain("--allow-unauthenticated");
+    expect(optInOut).toContain(`CLOUD_CE_CATALOG_PUBLIC_KEY_HEX=${samplePubHex}`);
+
+    // Malformed catalog public key fails closed
+    expect(() =>
+      execFileSync("bash", [deployScriptPath], {
+        env: {
+          PATH: process.env.PATH,
+          GCP_PROJECT: "my-byo-project-123",
+          CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: "not-a-64-hex-key",
+          DRY_RUN: "1",
+        },
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    ).toThrow();
+
+    // Unknown CLI flag fails closed
+    expect(() =>
+      execFileSync("bash", [deployScriptPath, "--unknown-flag"], {
+        env: {
+          PATH: process.env.PATH,
+          GCP_PROJECT: "my-byo-project-123",
+          DRY_RUN: "1",
+        },
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    ).toThrow();
+
+    // --help prints header comments cleanly without leaking set -euo pipefail
+    const helpOut = execFileSync("bash", [deployScriptPath, "--help"], {
+      env: { PATH: process.env.PATH },
+      encoding: "utf8",
+    });
+    expect(helpOut).toContain("BYO-GCP Cloud Run Free-Tier deploy");
+    expect(helpOut).not.toContain("set -euo pipefail");
+
+    // Malformed GCP_REGION fails closed
+    expect(() =>
+      execFileSync("bash", [deployScriptPath], {
+        env: {
+          PATH: process.env.PATH,
+          GCP_PROJECT: "my-byo-project-123",
+          GCP_REGION: "us-central1; rm -rf /",
+          DRY_RUN: "1",
+        },
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    ).toThrow();
+  });
+
+  it("configures Secret Manager CLOUD_CE_CONFIRMATION_SECRET, CLOUD_CE_HOST=0.0.0.0, optional catalog key, least-privilege IAM, and authenticated default in Terraform", () => {
+    expect(mainTf).toContain('"secretmanager.googleapis.com"');
+    expect(mainTf).toMatch(/name\s*=\s*"CLOUD_CE_HOST"[\s\S]*value\s*=\s*"0\.0\.0\.0"/);
+    expect(mainTf).toMatch(
+      /name\s*=\s*"CLOUD_CE_CONFIRMATION_SECRET"[\s\S]*secret\s*=\s*var\.confirmation_secret_id/,
+    );
+    expect(mainTf).toContain("CLOUD_CE_CATALOG_PUBLIC_KEY_HEX");
+    expect(mainTf).toContain("roles/secretmanager.secretAccessor");
+    expect(mainTf).toMatch(
+      /resource\s+"google_cloud_run_v2_service_iam_member"\s+"public_invoker"[\s\S]*count\s*=\s*var\.allow_unauthenticated\s*\?\s*1\s*:\s*0/,
+    );
+
+    expect(variablesTf).toMatch(
+      /variable\s+"api_key_secret_id"[\s\S]*default\s*=\s*"cloud-ce-api-key"/,
+    );
+    expect(variablesTf).toMatch(
+      /variable\s+"confirmation_secret_id"[\s\S]*default\s*=\s*"cloud-ce-confirmation-secret"/,
+    );
+    expect(variablesTf).toMatch(
+      /variable\s+"allow_unauthenticated"[\s\S]*default\s*=\s*false/,
+    );
+    expect(variablesTf).toMatch(
+      /variable\s+"catalog_public_key_hex"[\s\S]*\^\[0-9a-fA-F\]\{64\}\$/,
     );
   });
 });

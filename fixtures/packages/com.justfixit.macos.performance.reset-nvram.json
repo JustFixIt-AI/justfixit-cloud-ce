@@ -1,0 +1,109 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.reset-nvram",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Inspect NVRAM/PRAM Configuration",
+    "description": "Reads current macOS NVRAM/PRAM values for diagnostic inspection without clearing firmware settings or requiring a reboot.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "nvram",
+      "pram",
+      "firmware",
+      "startup",
+      "boot",
+      "display",
+      "volume",
+      "macos"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting read-only NVRAM configuration inspection'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Reading current NVRAM values for diagnostic reference'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'nvram' '-xp'",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 15
+      },
+      {
+        "step": 3,
+        "op": "VERIFY CHECK_PROCESS running 'launchd' == true ON_FAIL LOG_WARNING",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Read-only NVRAM inspection completed.'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'NVRAM inspection complete. No firmware variables were cleared.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'sw_vers'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Read-only inspection requires no state restoration.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS running 'launchd' == true"
+    ],
+    "timeout_minutes": 3
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "503feaf291ecde5ea8546b97d00a8eb40597eef1d4dabe6c3b1a1302c66b5f586a9b83ec0fcffc780b1d2444095f619f012f33ad92eae9f5d8a2fa6e42854108",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "503feaf291ecde5ea8546b97d00a8eb40597eef1d4dabe6c3b1a1302c66b5f586a9b83ec0fcffc780b1d2444095f619f012f33ad92eae9f5d8a2fa6e42854108",
+      "certificate": ""
+    },
+    "content_hash": "sha256:23c606bb5b7a743bf5cb35d7c1030289cc8cfe242a7b4c48ec9dcdfb9e55dfc8",
+    "signature_format": "ed25519"
+  }
+}

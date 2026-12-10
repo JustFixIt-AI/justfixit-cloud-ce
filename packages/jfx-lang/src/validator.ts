@@ -5,7 +5,7 @@
  * performs semantic checks (operation validity, safety constraints).
  */
 
-import type { JfxPackage, JfxStep } from "@justfixit/shared-types";
+import type { JfxPackage } from "@justfixit/shared-types";
 import schema from "./schema/jfx-package.schema.json" with { type: "json" };
 import { parseOperation, validateOperation } from "./parser.js";
 
@@ -170,25 +170,38 @@ function validateSchema(
 // ─── Semantic validation ────────────────────────────────────────
 
 function validateOperationsInList(
-  operations: string[],
+  operations: unknown,
   sectionPath: string,
   errors: PackageValidationError[],
 ): void {
+  if (!Array.isArray(operations)) {
+    return;
+  }
   operations.forEach((line, i) => {
+    const itemPath = `${sectionPath}[${i}]`;
+    if (typeof line !== "string") {
+      if (!errors.some((e) => e.path === itemPath)) {
+        errors.push({
+          path: itemPath,
+          message: "Operation must be a non-empty string",
+        });
+      }
+      return;
+    }
     try {
       const op = parseOperation(line);
       const result = validateOperation(op);
       if (!result.valid) {
         for (const err of result.errors) {
           errors.push({
-            path: `${sectionPath}[${i}]`,
+            path: itemPath,
             message: err,
           });
         }
       }
     } catch (e: unknown) {
       errors.push({
-        path: `${sectionPath}[${i}]`,
+        path: itemPath,
         message: e instanceof Error ? e.message : String(e),
       });
     }
@@ -327,25 +340,53 @@ export function validateProvenance(
 }
 
 function validateSteps(
-  steps: JfxStep[],
+  steps: unknown,
   sectionPath: string,
   errors: PackageValidationError[],
 ): void {
+  if (!Array.isArray(steps)) {
+    return;
+  }
   steps.forEach((step, i) => {
+    const stepPath = `${sectionPath}[${i}]`;
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      if (!errors.some((e) => e.path === stepPath)) {
+        errors.push({
+          path: stepPath,
+          message: "Step must be an object",
+        });
+      }
+      return;
+    }
+    const record = step as Record<string, unknown>;
+    const opValue = record["op"];
+    const opPath = `${stepPath}.op`;
+    if (typeof opValue !== "string") {
+      if (!errors.some((e) => e.path === opPath)) {
+        errors.push({
+          path: opPath,
+          message:
+            "action" in record
+              ? 'Step is missing required string property "op" (legacy "action" field is not supported)'
+              : 'Step must define a non-empty string "op" property',
+        });
+      }
+      return;
+    }
     try {
-      const op = parseOperation(step.op);
+      const op = parseOperation(opValue);
       const result = validateOperation(op);
       if (!result.valid) {
         for (const err of result.errors) {
           errors.push({
-            path: `${sectionPath}[${i}].op`,
+            path: opPath,
             message: err,
           });
         }
       }
     } catch (e: unknown) {
       errors.push({
-        path: `${sectionPath}[${i}].op`,
+        path: opPath,
         message: e instanceof Error ? e.message : String(e),
       });
     }

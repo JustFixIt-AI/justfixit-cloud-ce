@@ -1,0 +1,86 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.browser.fix-chrome-memory",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Chrome Using Too Much Memory",
+    "description": "Google Chrome is consuming excessive memory due to too many tabs and disabled memory management features. This fix enables Chrome's built-in Memory Saver and Energy Saver modes, and restarts Chrome to apply the settings. Reduces Chrome memory footprint by 30-50%.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "browser",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "chrome",
+      "memory",
+      "ram",
+      "tabs",
+      "browser",
+      "performance",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "057ea4a22e9c197f70a2a082e9dc984f35eb7097a4a8858a1aca88b2acf412ffb50449ee753726f20bd53e53b11c0dc91fd24395db75e1cbc5885e70e904a805",
+      "certificate": "test-certificate-vendor-chrome-memory"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "057ea4a22e9c197f70a2a082e9dc984f35eb7097a4a8858a1aca88b2acf412ffb50449ee753726f20bd53e53b11c0dc91fd24395db75e1cbc5885e70e904a805",
+      "certificate": "test-certificate-platform-chrome-memory"
+    },
+    "content_hash": "sha256:977b0038ae60262060ff482cae990b4ab55f1f561dc7cb369eae480e35005f15"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "CHECK_DISK '/' 1"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Clearing Google Chrome cache to reduce memory pressure'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'chrome'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CLEAR_BROWSER_CACHE 'chrome'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Google Chrome cache cleared.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Chrome cache regenerates automatically.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

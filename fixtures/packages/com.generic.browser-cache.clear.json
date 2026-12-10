@@ -1,0 +1,167 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.generic.browser-cache.clear",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Clear Browser Caches",
+    "description": "Clears cached data from all detected browsers (Chrome, Firefox, Edge, Safari) across platforms. Resolves issues where websites display outdated content, browser performance has degraded, pages fail to load correctly, or browser storage is consuming excessive disk space. Detects which browsers are installed and clears only those caches.",
+    "author": "justfixit.ai",
+    "platform": [
+      "windows",
+      "macos",
+      "linux"
+    ],
+    "category": "browser",
+    "risk_level": "low",
+    "estimated_time_minutes": 5,
+    "requires_reboot": false,
+    "tags": [
+      "browser",
+      "cache",
+      "chrome",
+      "firefox",
+      "edge",
+      "safari",
+      "clear",
+      "cleanup"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS running 'chrome' == true",
+      "CHECK_PROCESS running 'firefox' == true",
+      "CHECK_PROCESS running 'msedge' == true",
+      "CHECK_PROCESS running 'Safari' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "CHECK_NETWORK connectivity '1.1.1.1' == true"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting browser cache cleanup'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Open browser tabs will not be affected, but cached content will be re-downloaded'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Closing browser processes for safe cache clearing'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "KILL_PROCESS 'chrome.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "KILL_PROCESS 'chrome'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "KILL_PROCESS 'firefox.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "KILL_PROCESS 'firefox'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "KILL_PROCESS 'msedge.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "KILL_PROCESS 'msedge'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 8,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 9,
+        "op": "CLEAR_BROWSER_CACHE 'chrome'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 10,
+        "op": "CLEAR_BROWSER_CACHE 'firefox'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 11,
+        "op": "CLEAR_BROWSER_CACHE 'edge'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 12,
+        "op": "CLEAR_BROWSER_CACHE 'safari'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 13,
+        "op": "LOG 'Browser cache cleanup completed'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'All detected browser caches have been cleared.'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Websites may load slightly slower on first visit as caches are rebuilt.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Browser cache clearing is non-destructive. Caches will be rebuilt automatically on next browse.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_NETWORK connectivity '1.1.1.1' == true"
+    ],
+    "timeout_minutes": 5
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "07af845f41bef7ee6071c2ac31f2e09740e939e960b1cbaed53b4aff325ace894b98f23c4d53003630f00c06fe1bdab6a91a2363354fa80f078e6cca3ce88e03",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "07af845f41bef7ee6071c2ac31f2e09740e939e960b1cbaed53b4aff325ace894b98f23c4d53003630f00c06fe1bdab6a91a2363354fa80f078e6cca3ce88e03",
+      "certificate": ""
+    },
+    "content_hash": "sha256:329b2d5037fe9bcda83a904115278cb248634d55bca672929c3e66729b7432ae",
+    "signature_format": "ed25519"
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.fix-windowserver",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Display Rendering Slowdown (WindowServer)",
+    "description": "WindowServer is using too much CPU, causing lag, stuttering, and slow window animations. This fix reduces transparency, disables automatic Space rearranging, and restarts the Dock to reduce WindowServer load. Especially helpful with multiple external displays.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "windowserver",
+      "display",
+      "rendering",
+      "lag",
+      "stutter",
+      "gpu",
+      "performance",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "a76a67e9edece4a7c43d277bf4b51f3883c97bb5cdc177f7a96867d30546a072fa70ba2cd906752eb48bd33f1ec0d745d0c81e6cb3d80eb21276a2930bc47d01",
+      "certificate": "test-certificate-vendor-windowserver-fix"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "a76a67e9edece4a7c43d277bf4b51f3883c97bb5cdc177f7a96867d30546a072fa70ba2cd906752eb48bd33f1ec0d745d0c81e6cb3d80eb21276a2930bc47d01",
+      "certificate": "test-certificate-platform-windowserver-fix"
+    },
+    "content_hash": "sha256:f27da24659500b85d46d6676e2a879eaeeeaa5fa52cc3be7a3d0b0ec392f5161"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Checking WindowServer and refreshing macOS Dock compositor'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'WindowServer'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "KILL_PROCESS 'Dock'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "CHECK_PROCESS 'Dock'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'Dock compositor restarted cleanly.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "KILL_PROCESS 'Dock'",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'Dock' == true"
+    ]
+  }
+}

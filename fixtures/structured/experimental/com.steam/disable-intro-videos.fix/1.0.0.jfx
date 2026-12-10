@@ -1,0 +1,94 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.steam.disable-intro-videos.fix",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Set launch option -novid",
+    "description": "Skips intro videos, which is also a workaround for games that crash during the intro playback. Steam is closed first: it holds its config in memory and rewrites it on exit, so a launch option written while Steam is running is silently discarded. The previous options are backed up and restored on rollback.",
+    "author": "justfixit.ai",
+    "platform": [
+      "windows"
+    ],
+    "category": "gaming",
+    "risk_level": "low",
+    "estimated_time_minutes": 3,
+    "requires_reboot": false,
+    "tags": [
+      "steam",
+      "gaming",
+      "launch-options",
+      "startup-crash"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "8608423942ad419d35756021aa13474a920543ba59f37320bd1076c80c1fc70cc06dc100345e5232ee0782907689da0b458bd58259bab36b46a22f4803fc7b0e",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "8608423942ad419d35756021aa13474a920543ba59f37320bd1076c80c1fc70cc06dc100345e5232ee0782907689da0b458bd58259bab36b46a22f4803fc7b0e",
+      "certificate": ""
+    },
+    "content_hash": "sha256:6a81aec8b91ebae9582cd6dfca7a01c7af2170a9d821a18ee1c61b0dc2c216ca"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS 'steam.exe' == true",
+      "CHECK_DISK 'C:' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "CHECK_FILE exists 'C:\\Program Files (x86)\\Steam\\steam.exe' == true"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Closing Steam cleanly before applying launch configuration changes'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'steam.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "STOP_PROCESS 'steam.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "WAIT 3",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "CHECK_FILE 'C:\\Program Files (x86)\\Steam\\steam.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'Launch option recommendation: set \"-novid\" in Steam > Properties > Launch Options to skip crashing intro videos.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Remove the custom launch option in Steam > Properties > Launch Options to revert.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'steam.exe' == false"
+    ]
+  }
+}

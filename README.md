@@ -1,12 +1,14 @@
 # JustFixIt Cloud Community Edition (`justfixit-cloud-ce`)
 
-Self-hostable Apache-2.0 Community Edition management server, BYO Ed25519
-catalog signer, JavaScript/TypeScript & Python SDKs, Docker Compose homelab
+Self-hostable Apache-2.0 Community Edition management server, BYO Ed25519 + Hybrid PQC v2
+catalog signer/verifier CLI, JavaScript/TypeScript & Python SDKs, Docker Compose homelab
 starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 > **Status: source preview.** This repository is a curated snapshot of the
-> JustFixIt source, exported from source commit `891af816759e`. Repository
-> history is not published. See
+> JustFixIt source, exported from source commit `51af2333898d`. Repository
+> history is not published. Packages (`@justfixit/cloud-ce`, `@justfixit/sdk`,
+> `justfixit`) are currently built and installed from source (not yet published
+> to npm or PyPI). See
 > [docs/public/RELEASE_STATUS.md](docs/public/RELEASE_STATUS.md) and
 > [docs/public/SELF_HOSTING.md](docs/public/SELF_HOSTING.md).
 
@@ -14,7 +16,7 @@ starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 - [What JustFixIt is](#what-justfixit-is)
 - [Quick start (3 ways to run)](#quick-start-3-ways-to-run)
-- [Build and sign your own JFX catalog](#build-and-sign-your-own-jfx-catalog)
+- [Build, sign, and verify your own JFX catalog](#build-sign-and-verify-your-own-jfx-catalog)
 - [Connect the agent, MCP server, and SDKs](#connect-the-agent-mcp-server-and-sdks)
 - [Configuration (environment variables)](#configuration-environment-variables)
 - [Community Edition vs. JustFixIt Cloud](#community-edition-vs-justfixit-cloud)
@@ -29,10 +31,10 @@ public Apache-2.0 GitHub repositories plus an optional managed cloud service:
 
 | Piece | Repository | What it does |
 | --- | --- | --- |
-| Local agent and desktop app | [`JustFixIt-AI/justfixit-agent`](https://github.com/JustFixIt-AI/justfixit-agent) | Rust engine that scans the machine, verifies Ed25519 signatures, backs up, executes pure-Rust native actions, and rolls back on failure. |
+| Local agent and desktop app | [`JustFixIt-AI/justfixit-agent`](https://github.com/JustFixIt-AI/justfixit-agent) | Rust engine that scans the machine, verifies Ed25519 / Hybrid PQC signatures, backs up, executes pure-Rust native actions, and rolls back on failure. |
 | JFX toolkit | [`JustFixIt-AI/justfixit-jfx`](https://github.com/JustFixIt-AI/justfixit-jfx) | TypeScript schema, parser, validator, `--dry-run` planner, and signing helpers for authoring JFX fix packages. |
 | MCP server | [`JustFixIt-AI/justfixit-mcp`](https://github.com/JustFixIt-AI/justfixit-mcp) | Exposes JustFixIt diagnostics and consent-gated repair tools to Claude Desktop, Claude Code, Cursor, and custom MCP clients. |
-| Self-hostable Cloud CE & SDKs (this repo) | [`JustFixIt-AI/justfixit-cloud-ce`](https://github.com/JustFixIt-AI/justfixit-cloud-ce) | Single-tenant Apache-2.0 `/api/v1/*` server (Docker & BYO-GCP Free Tier), BYO Ed25519 catalog tools, and JS/TS & Python SDKs. |
+| Self-hostable Cloud CE & SDKs (this repo) | [`JustFixIt-AI/justfixit-cloud-ce`](https://github.com/JustFixIt-AI/justfixit-cloud-ce) | Single-tenant Apache-2.0 `/api/v1/*` server (Docker & BYO-GCP Free Tier), BYO signed catalog CLI/tools, and JS/TS & Python SDKs. |
 | Managed Repair API & Console | not open source | Optional commercial cloud (`api.justfixit.ai`, `console.justfixit.ai`, `justfixit.ai/downloads`). |
 
 ![JustFixIt.AI Open-Core Ecosystem Architecture](docs/public/images/justfixit-ecosystem-architecture.jpg)
@@ -58,36 +60,58 @@ flowchart TB
 
 ## Quick start (3 ways to run)
 
-### Option 1: Docker Compose + Local Ollama (5-minute homelab)
+### Option 1: Docker Compose (5-minute homelab)
 
 ```bash
 git clone https://github.com/JustFixIt-AI/justfixit-cloud-ce.git
 cd justfixit-cloud-ce/packages/cloud-ce
-export CLOUD_CE_API_KEY="$(openssl rand -hex 32)"
-docker compose --profile ollama up -d
+export CLOUD_CE_API_KEY="jfx_$(openssl rand -hex 24)"
+export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
+# Catalog-only default (no Ollama container started):
+docker compose up -d
 curl -s http://127.0.0.1:8080/health
 ```
 
-Leave `--profile ollama` off if you already run Ollama on your host or want
-signed-catalog-only lookup with zero AI inference.
+To include a local Ollama sidecar for catalog-miss diagnosis:
 
-### Option 2: From source (Node 24 + pnpm)
+```bash
+export CLOUD_CE_API_KEY="jfx_$(openssl rand -hex 24)"
+export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
+OLLAMA_BASE_URL="http://ollama:11434" docker compose --profile ollama up -d
+```
+
+If you populate `packages/cloud-ce/catalog` with a signed catalog (see below), also
+export `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX` before starting Compose.
+
+### Option 2: From source (Node 22–26 + standalone `pnpm`)
+
+Install standalone [`pnpm`](https://pnpm.io/installation) (it reads `packageManager`
+automatically; Node 25+ no longer bundles Corepack, so `corepack enable` is not required).
 
 ```bash
 git clone https://github.com/JustFixIt-AI/justfixit-cloud-ce.git
 cd justfixit-cloud-ce
-corepack enable
 pnpm install --frozen-lockfile
 pnpm build
-pnpm test
+pnpm --filter @justfixit/sdk test
+pnpm --filter @justfixit/cloud-ce test
 ```
 
-Start the server locally (fails closed on `/api/v1/*` unless `CLOUD_CE_API_KEY`
-is set):
+Build a signed catalog from the shipped sample fix and start the server locally
+(binds `127.0.0.1:8080` by default; fails closed without `CLOUD_CE_CONFIRMATION_SECRET`,
+`CLOUD_CE_API_KEY`, and `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX`):
 
 ```bash
-CLOUD_CE_API_KEY="jfx_local_ce_key" \
-CLOUD_CE_CATALOG_DIR="./out/catalog" \
+node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir ./tmp-keys
+node packages/cloud-ce/dist/catalog-cli.js build \
+  --source packages/cloud-ce/examples/sample-fixes \
+  --out ./out/catalog \
+  --private-key ./tmp-keys/catalog-private.pem
+
+export CLOUD_CE_API_KEY="jfx_$(openssl rand -hex 24)"
+export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
+export CLOUD_CE_CATALOG_DIR="./out/catalog"
+export CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat ./tmp-keys/catalog-public.hex)"
 node packages/cloud-ce/dist/index.js
 ```
 
@@ -98,29 +122,78 @@ idle) and `max_instances = 1` (single instance preserves in-memory single-use
 confirmation tokens):
 
 ```bash
-# Store your CLOUD_CE_API_KEY in a secret inside YOUR GCP project first, then deploy:
+# 1. Create BOTH required secrets in YOUR GCP Secret Manager first:
+#    - cloud-ce-api-key             (>= 16 chars, high entropy)
+#    - cloud-ce-confirmation-secret (>= 32 bytes, high entropy)
+# 2. Deploy (sets CLOUD_CE_HOST=0.0.0.0 and defaults to --no-allow-unauthenticated):
 cd packages/cloud-ce/infra/gcp-ce
 GCP_PROJECT="your-gcp-project-id" \
-CLOUD_CE_API_KEY_SECRET="justfixit-cloud-ce-api-key" \
+CLOUD_CE_API_KEY_SECRET="cloud-ce-api-key" \
+CLOUD_CE_CONFIRMATION_SECRET_NAME="cloud-ce-confirmation-secret" \
 ./deploy-gcp-ce.sh
 ```
 
-A Terraform starter is also included at `packages/cloud-ce/infra/gcp-ce/main.tf`.
+> **Cloud Run access security note:** `deploy-gcp-ce.sh` and `main.tf` default to
+> **authenticated Cloud Run IAM** (`--no-allow-unauthenticated` / `allow_unauthenticated = false`).
+> To intentionally expose your Cloud Run URL without GCP IAM (for example, so remote agents
+> authenticate using only Cloud CE's `Authorization: Bearer <CLOUD_CE_API_KEY>` header), pass
+> `--allow-unauthenticated` (or `ALLOW_UNAUTHENTICATED=true` / `allow_unauthenticated = true`).
+> All `/api/v1/*` endpoints still enforce `CLOUD_CE_API_KEY` Bearer auth.
 
-## Build and sign your own JFX catalog
+A Terraform starter is included at `packages/cloud-ce/infra/gcp-ce/main.tf`.
 
-Generate your own Ed25519 signing keypair and build a signed static catalog from
-your `.jfx` files (`catalog.json` + `packages/<id>/<version>.jfx`):
+## Build, sign, and verify your own JFX catalog
 
-```ts
-import { generateSigningKeypair, buildSignedCatalog } from "@justfixit/cloud-ce";
+### Trust & verification model
+
+- **Server-side verification:** When `CLOUD_CE_CATALOG_DIR` contains `catalog.json`, Cloud CE
+  verifies `catalog.json.sig` (under mandatory domain prefix `justfixit-catalog-v2\n`, plus
+  optional Hybrid PQC v2 `catalog.json.sig.v2.json`) and verifies every package file's `sha384`
+  hash on disk at startup and on static serve — refusing to start or serve if any file is
+  tampered or unsigned (unless `CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true` is explicitly set for
+  local development with no trusted key configured).
+- **Endpoint verification:** The local agent (`justfixit-agent`) independently verifies
+  cryptographic package signatures against its pinned trust anchor before executing any fix.
+
+### Using the `cloud-ce-catalog` CLI
+
+```bash
+# 1. Generate a BYO Ed25519 keypair (keep catalog-private.pem offline, mode 0600)
+node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir ./tmp-keys
+
+# 2. Build & sign a catalog from the shipped sample fixes (or your own .jfx.json dir)
+node packages/cloud-ce/dist/catalog-cli.js build \
+  --source packages/cloud-ce/examples/sample-fixes \
+  --out ./out/catalog \
+  --private-key ./tmp-keys/catalog-private.pem
+
+# 3. Verify signature + every package SHA-384 digest offline
+node packages/cloud-ce/dist/catalog-cli.js verify \
+  --catalog ./out/catalog \
+  --public-key ./tmp-keys/catalog-public.hex
+```
+
+### Programmatic API (from source)
+
+```bash
+node --input-type=module -e '
+import { generateSigningKeypair, buildSignedCatalog, verifyCatalogDirectory } from "./packages/cloud-ce/dist/index.js";
 
 const keypair = generateSigningKeypair();
 // Save keypair.privateKeyPem offline (chmod 0600); never commit it.
-// Embed keypair.publicKeyHex into your self-built agent via JUSTFIXIT_BUILD_TRUSTED_KEY_FILE.
+// Set CLOUD_CE_CATALOG_PUBLIC_KEY_HEX to keypair.publicKeyHex on the server,
+// and embed it in your self-built agent via JUSTFIXIT_BUILD_TRUSTED_KEY_FILE.
 
-const result = buildSignedCatalog("./my-fixes", "./out/catalog", keypair.privateKeyPem);
-console.log(`Built ${result.packageCount} packages, sha256=${result.sha256}`);
+const result = buildSignedCatalog(
+  "./packages/cloud-ce/examples/sample-fixes",
+  "./out/catalog",
+  keypair.privateKeyPem,
+);
+const verified = verifyCatalogDirectory("./out/catalog", {
+  catalogPublicKeyHex: keypair.publicKeyHex,
+});
+console.log(`Built ${result.packageCount} package(s), sha384=${result.sha384}, verified=${verified.verifiedSignature}`);
+'
 ```
 
 ## Connect the agent, MCP server, and SDKs
@@ -129,9 +202,9 @@ console.log(`Built ${result.packageCount} packages, sha256=${result.sha256}`);
 
 ```bash
 JUSTFIXIT_API_URL="http://127.0.0.1:8080" \
-JUSTFIXIT_API_KEY="jfx_local_ce_key" \
+JUSTFIXIT_API_KEY="$CLOUD_CE_API_KEY" \
 JUSTFIXIT_CATALOG_URL="http://127.0.0.1:8080/catalog.json" \
-JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX="<your-64-hex-public-key>" \
+JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX="$(cat ./tmp-keys/catalog-public.hex)" \
 ./justfixit-agent --debug
 ```
 
@@ -150,20 +223,23 @@ your catalog and diagnosis endpoints:
   "mcpServers": {
     "justfixit": {
       "command": "node",
-      "args": ["/absolute/path/to/justfixit-mcp/packages/mcp-server/dist/server.js"],
+      "args": ["/absolute/path/to/justfixit-mcp/packages/mcp-server/dist/index.js"],
       "env": {
-        "JUSTFIXIT_API_URL": "http://localhost:8080",
-        "JUSTFIXIT_API_KEY": "jfx_local_ce_key"
+        "JUSTFIXIT_API_URL": "http://127.0.0.1:8080",
+        "JUSTFIXIT_API_KEY": "jfx_replace_with_your_cloud_ce_api_key"
       }
     }
   }
 }
 ```
 
-### JavaScript / TypeScript SDK (`@justfixit/sdk`)
+### JavaScript / TypeScript SDK (`packages/sdk/javascript`)
+
+Built from source via `pnpm --filter @justfixit/sdk build` (see
+[packages/sdk/javascript/README.md](packages/sdk/javascript/README.md)):
 
 ```ts
-import { JustFixItClient } from "@justfixit/sdk";
+import { JustFixItClient } from "./packages/sdk/javascript/dist/index.js";
 
 const client = new JustFixItClient({
   api_key: process.env.CLOUD_CE_API_KEY!,
@@ -173,13 +249,24 @@ const client = new JustFixItClient({
 const results = await client.search("dns");
 ```
 
-### Python SDK (`justfixit`)
+### Python SDK (`packages/sdk/python`)
+
+Install editable from source (upgrade `pip` first on older Python 3.9 toolchains; see
+[packages/sdk/python/README.md](packages/sdk/python/README.md)):
+
+```bash
+cd packages/sdk/python
+python3 -m pip install --upgrade pip
+pip install -e ".[dev]"
+pytest
+```
 
 ```python
+import os
 from justfixit import JustFixItClient
 
 client = JustFixItClient(
-    api_key="jfx_local_ce_key",
+    api_key=os.environ["CLOUD_CE_API_KEY"],
     base_url="http://127.0.0.1:8080",
 )
 results = client.search_sync("dns")
@@ -187,14 +274,19 @@ results = client.search_sync("dns")
 
 ## Configuration (environment variables)
 
-| Variable | Default | Meaning |
+| Variable | Required / Default | Meaning |
 | --- | --- | --- |
-| `PORT` | `8080` | HTTP listen port (honored locally, in Docker, and on Cloud Run). |
-| `CLOUD_CE_API_KEY` | unset (fails closed) | Bearer token required on all `/api/v1/*` endpoints (use a `jfx_`-prefixed key when connecting `justfixit-mcp`). |
+| `CLOUD_CE_CONFIRMATION_SECRET` | **Required** (fails closed) | Secret (`>= 32` UTF-8 bytes, `>= 8` distinct characters) authenticating `HMAC-SHA384` single-use `/api/v1/fix/execute` confirmation tokens (backed by an in-memory approval registry; pending tokens do not survive restarts). |
+| `CLOUD_CE_API_KEY` | Required unless `CLOUD_CE_API_KEYS_JSON` or `CLOUD_CE_ALLOW_ANONYMOUS=true` | Bearer token (`>= 16` chars, `>= 8` distinct characters) required on all `/api/v1/*` endpoints (use a `jfx_`-prefixed key when connecting `justfixit-mcp`). |
+| `CLOUD_CE_API_KEYS_JSON` | Optional (unset) | JSON object mapping actor IDs to distinct Bearer API keys (e.g. `{"alice":"...","bob":"..."}`), each `>= 16` chars and `>= 8` distinct characters, binding confirmation tokens per actor. |
 | `CLOUD_CE_ALLOW_ANONYMOUS` | `false` | Explicitly set `true` only for isolated local development without Bearer auth. |
-| `CLOUD_CE_CONFIRMATION_SECRET` | random per-process | Optional HMAC secret (`>= 32` bytes) for single-use `/api/v1/fix/execute` confirmation tokens. |
-| `CLOUD_CE_CATALOG_DIR` | unset (empty catalog; `/data/catalog` in `docker-compose.yml`) | Directory containing `catalog.json` and signed `packages/<id>/<version>.jfx` files (served at `GET /catalog.json`). |
-| `OLLAMA_BASE_URL` | unset (Ollama disabled; `http://ollama:11434` in `docker-compose.yml`) | Optional Ollama endpoint for fallback diagnosis (SSRF-checked; cloud metadata IPs blocked). |
+| `PORT` | `8080` | HTTP listen port (honored locally, in Docker, and on Cloud Run). |
+| `CLOUD_CE_HOST` (or `HOST`) | `127.0.0.1` | Listen host. Defaults to loopback `127.0.0.1`; set `0.0.0.0` in Docker and Cloud Run. |
+| `CLOUD_CE_CATALOG_DIR` | unset (empty catalog; `/data/catalog` in `docker-compose.yml`) | Directory containing `catalog.json`, `catalog.json.sig`, and `packages/<id>/<version>.jfx`. |
+| `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX` | unset (required when `catalog.json` is present unless `CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true`) | 64-hex Ed25519 public key used to verify `catalog.json.sig` under `justfixit-catalog-v2\n` at startup. |
+| `CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON` | unset | Optional JSON `HybridCatalogPublicKeyV2` bundle to verify `catalog.json.sig.v2.json`. |
+| `CLOUD_CE_ALLOW_UNSIGNED_CATALOG` | `false` | Local-dev opt-in (`true`) to allow loading an unsigned `catalog.json` ONLY when no trusted public key is configured (package `sha384` hashes are still checked). |
+| `OLLAMA_BASE_URL` | unset (Ollama disabled) | Optional Ollama endpoint for fallback diagnosis (SSRF-checked; cloud metadata and link-local hosts blocked). |
 | `OLLAMA_MODEL` | `qwen3-coder:30b` | Local Ollama model name used when `OLLAMA_BASE_URL` is configured. |
 
 ## Community Edition vs. JustFixIt Cloud
@@ -217,10 +309,11 @@ justfixit-cloud-ce/
 ├── THIRD_PARTY_NOTICES.md, sbom.cdx.json, EXPORT_MANIFEST.json
 ├── docs/public/                        shared public guides (SELF_HOSTING, INSTALL, DEVELOP_JFX, …)
 └── packages/
-    ├── cloud-ce/                       @justfixit/cloud-ce server, Ed25519 catalog tools, Docker Compose, GCP CE starter
+    ├── cloud-ce/                       @justfixit/cloud-ce server, catalog CLI, sample fixes, Docker Compose, GCP CE starter
     ├── sdk/
-    │   ├── javascript/                 @justfixit/sdk TypeScript/JavaScript REST client
+    │   ├── javascript/                 @justfixit/sdk TypeScript/JavaScript REST client & IoT ExecutionAgent plugins
     │   └── python/                     justfixit Python REST client
+    ├── signing/                        @justfixit/signing Ed25519 & Hybrid PQC v2 helpers
     ├── jfx-lang/                       JFX schema, parser, validator, signature contract
     ├── shared-types/                   shared TypeScript domain types
     └── ai-providers/                   optional multi-provider / Ollama model router
@@ -229,7 +322,13 @@ justfixit-cloud-ce/
 ## Contributing, security, and license
 
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/public/CONTRIBUTING.md](docs/public/CONTRIBUTING.md). All commits require a [DCO 1.1](https://developercertificate.org/) `Signed-off-by:` trailer (`git commit -s`); no CLA is required.
-- **Security:** Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](https://github.com/JustFixIt-AI/.github/blob/main/SECURITY.md).
-- **License:** Apache License 2.0 — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [TRADEMARKS.md](TRADEMARKS.md). Third-party dependency notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [sbom.cdx.json](sbom.cdx.json).
+
+### Security reporting
+
+Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](https://github.com/JustFixIt-AI/.github/blob/main/SECURITY.md).
+
+### License
+
+Apache License 2.0 — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [TRADEMARKS.md](TRADEMARKS.md). Third-party dependency notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [sbom.cdx.json](sbom.cdx.json).
 
 Copyright 2026 JustFixIt.AI LLC.

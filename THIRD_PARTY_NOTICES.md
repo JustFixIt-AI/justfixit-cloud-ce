@@ -14,15 +14,15 @@ only to build or test it.
 
 | Package | Version | License | Scope | Note |
 | --- | --- | --- | --- | --- |
-| node-forge | 1.4.0 | (BSD-3-Clause OR GPL-2.0) | dev | Dual-licensed; used under the permissive option. |
+| node-forge | 1.4.4 | (BSD-3-Clause OR GPL-2.0) | dev | Dual-licensed; used under the permissive option. |
 
-## All third-party packages (286)
+## All third-party packages (285)
 
 | Package | Version | License | Scope |
 | --- | --- | --- | --- |
 | @anthropic-ai/sdk | 0.81.0 | MIT | dev |
 | @babel/runtime | 7.29.2 | MIT | dev |
-| @fastify/busboy | 3.2.0 | MIT | dev |
+| @fastify/busboy | 3.2.7 | MIT | dev |
 | @firebase/app-check-interop-types | 0.3.3 | Apache-2.0 | dev |
 | @firebase/app-types | 0.9.3 | Apache-2.0 | dev |
 | @firebase/auth-interop-types | 0.2.4 | Apache-2.0 | dev |
@@ -34,7 +34,7 @@ only to build or test it.
 | @firebase/util | 1.12.1 | Apache-2.0 | dev |
 | @gar/promise-retry | 1.0.3 | MIT | runtime |
 | @google-cloud/kms | 6.4.0 | Apache-2.0 | runtime |
-| @grpc/grpc-js | 1.14.3 | Apache-2.0 | runtime |
+| @grpc/grpc-js | 1.14.7 | Apache-2.0 | runtime |
 | @grpc/proto-loader | 0.8.0 | Apache-2.0 | runtime |
 | @isaacs/cliui | 8.0.2 | ISC | runtime |
 | @isaacs/fs-minipass | 4.0.1 | ISC | runtime |
@@ -58,7 +58,6 @@ only to build or test it.
 | @protobufjs/eventemitter | 1.1.1 | BSD-3-Clause | runtime |
 | @protobufjs/fetch | 1.1.1 | BSD-3-Clause | runtime |
 | @protobufjs/float | 1.0.2 | BSD-3-Clause | runtime |
-| @protobufjs/inquire | 1.1.2 | BSD-3-Clause | runtime |
 | @protobufjs/path | 1.1.2 | BSD-3-Clause | runtime |
 | @protobufjs/pool | 1.1.0 | BSD-3-Clause | runtime |
 | @protobufjs/utf8 | 1.1.1 | BSD-3-Clause | runtime |
@@ -92,7 +91,7 @@ only to build or test it.
 | balanced-match | 4.0.4 | MIT | runtime |
 | base64-js | 1.5.1 | MIT | runtime |
 | bignumber.js | 9.3.1 | MIT | runtime |
-| brace-expansion | 2.0.2 | MIT | runtime |
+| brace-expansion | 2.1.8 | MIT | runtime |
 | brace-expansion | 5.1.2 | MIT | runtime |
 | buffer-equal-constant-time | 1.0.1 | BSD-3-Clause | runtime |
 | bundle-require | 5.1.0 | MIT | dev |
@@ -109,7 +108,7 @@ only to build or test it.
 | commander | 4.1.1 | MIT | dev |
 | confbox | 0.1.8 | MIT | dev |
 | consola | 3.4.2 | MIT | dev |
-| cross-spawn | 7.0.6 | MIT | runtime |
+| cross-spawn | 7.1.2 | MIT | runtime |
 | data-uri-to-buffer | 4.0.1 | MIT | runtime |
 | debug | 4.4.3 | MIT | runtime |
 | duplexify | 4.1.3 | MIT | runtime |
@@ -160,7 +159,7 @@ only to build or test it.
 | iconv-lite | 0.7.2 | MIT | runtime |
 | imurmurhash | 0.1.4 | MIT | runtime |
 | inherits | 2.0.4 | ISC | runtime |
-| ip-address | 10.1.0 | MIT | runtime |
+| ip-address | 10.7.7 | MIT | runtime |
 | is-fullwidth-code-point | 3.0.0 | MIT | runtime |
 | isexe | 2.0.0 | ISC | runtime |
 | jackspeak | 3.4.3 | BlueOak-1.0.0 | runtime |
@@ -213,7 +212,7 @@ only to build or test it.
 | negotiator | 1.0.0 | MIT | runtime |
 | node-domexception | 1.0.0 | MIT | runtime |
 | node-fetch | 3.3.2 | MIT | runtime |
-| node-forge | 1.4.0 | (BSD-3-Clause OR GPL-2.0) | dev |
+| node-forge | 1.4.4 | (BSD-3-Clause OR GPL-2.0) | dev |
 | object-assign | 4.1.1 | MIT | dev |
 | object-hash | 3.0.0 | MIT | runtime |
 | obug | 3.0.0 | MIT | dev |
@@ -235,7 +234,7 @@ only to build or test it.
 | proc-log | 7.0.0 | ISC | runtime |
 | promise-retry | 2.0.1 | MIT | runtime |
 | proto3-json-serializer | 4.1.0 | Apache-2.0 | runtime |
-| protobufjs | 7.6.2 | BSD-3-Clause | runtime |
+| protobufjs | 7.6.6 | BSD-3-Clause | runtime |
 | proxy-agent-negotiate | 1.1.0 | MIT | runtime |
 | readable-stream | 3.6.2 | MIT | runtime |
 | readdirp | 4.1.2 | MIT | dev |
@@ -267,7 +266,7 @@ only to build or test it.
 | strip-ansi | 6.0.1 | MIT | runtime |
 | strip-ansi | 7.2.0 | MIT | runtime |
 | sucrase | 3.35.1 | MIT | dev |
-| tar | 7.5.12 | BlueOak-1.0.0 | runtime |
+| tar | 7.5.24 | BlueOak-1.0.0 | runtime |
 | thenify | 3.3.1 | MIT | dev |
 | thenify-all | 1.6.0 | MIT | dev |
 | tinybench | 6.2.5 | MIT | dev |
@@ -289,12 +288,12 @@ only to build or test it.
 | unique-filename | 4.0.0 | ISC | runtime |
 | unique-slug | 5.0.0 | ISC | runtime |
 | util-deprecate | 1.0.2 | MIT | runtime |
-| uuid | 11.1.0 | MIT | dev |
-| vite | 6.4.2 | MIT | dev |
+| uuid | 11.1.1 | MIT | dev |
+| vite | 6.4.6 | MIT | dev |
 | vitest | 5.1.2 | MIT | dev |
 | web-streams-polyfill | 3.3.3 | MIT | runtime |
-| websocket-driver | 0.7.4 | Apache-2.0 | dev |
-| websocket-extensions | 0.1.4 | Apache-2.0 | dev |
+| websocket-driver | 0.8.3 | Apache-2.0 | dev |
+| websocket-extensions | 0.3.0 | Apache-2.0 | dev |
 | which | 2.0.2 | ISC | runtime |
 | why-is-node-running | 3.2.1 | MIT | dev |
 | wrap-ansi | 7.0.0 | MIT | runtime |

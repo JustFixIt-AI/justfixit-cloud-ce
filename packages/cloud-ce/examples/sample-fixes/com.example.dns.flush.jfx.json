@@ -1,0 +1,81 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.example.dns.flush",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Flush DNS Resolver Cache",
+    "description": "Clears stale local DNS resolver cache entries when websites fail to resolve despite an active network connection.",
+    "author": "justfixit-community",
+    "platform": [
+      "windows",
+      "macos",
+      "linux"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "dns",
+      "network",
+      "cache",
+      "connectivity",
+      "wifi"
+    ],
+    "tier": "community"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DNS resolves 'dns.google' == false"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting DNS resolver cache flush'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "FLUSH_DNS",
+        "on_fail": "ABORT",
+        "timeout_seconds": 15
+      },
+      {
+        "step": 2,
+        "op": "LOG 'DNS resolver cache flush completed'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "VERIFY CHECK_DNS resolves 'dns.google' == true ON_FAIL LOG_WARNING",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'DNS cache flush is idempotent; no rollback required'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DNS resolves 'dns.google' == true"
+    ],
+    "timeout_minutes": 2
+  },
+  "signatures": {
+    "content_hash": "sha256:9e83790e1030762b05d899fe54736e1328add8b335f5c777831e1a44a3568ee7"
+  }
+}

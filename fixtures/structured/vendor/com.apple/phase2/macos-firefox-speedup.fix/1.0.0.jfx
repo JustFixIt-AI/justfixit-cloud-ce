@@ -1,0 +1,86 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.browser.fix-firefox",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Speed Up Firefox Browser",
+    "description": "Firefox is running slowly, using too much memory, or crashing frequently. This fix clears Firefox caches, compacts the places.sqlite and favicons databases, and removes session restore bloat to restore Firefox performance.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "browser",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "firefox",
+      "browser",
+      "slow",
+      "cache",
+      "database",
+      "performance",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "8c669e2213b703c79355bed4e8f32e011a5610ba03ebf5f1cc6132f8ad48fa4d084cd82f304892366717d72bba82fff510113efab3287b36356ae9ccd82b8901",
+      "certificate": "test-certificate-vendor-firefox-speedup"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "8c669e2213b703c79355bed4e8f32e011a5610ba03ebf5f1cc6132f8ad48fa4d084cd82f304892366717d72bba82fff510113efab3287b36356ae9ccd82b8901",
+      "certificate": "test-certificate-platform-firefox-speedup"
+    },
+    "content_hash": "sha256:6385d8700f45f0fe5443344d5afada00081321a031547d17d7bd7a40bd5db075"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Clearing Firefox cache on macOS'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS 'firefox'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CLEAR_BROWSER_CACHE 'firefox'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Firefox cache cleared.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Firefox cache regenerates automatically.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

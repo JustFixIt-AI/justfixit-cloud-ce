@@ -4,21 +4,32 @@
  * Implements the core `/api/v1/*` contract for self-hosters using:
  *   - Local static signed `.jfx` catalog (`catalog.json`, `catalog.json.sig`,
  *     optional Hybrid PQC `catalog.json.sig.v2.json`, and `packages/<id>/<ver>.jfx`)
+ *     verified fail-closed at startup (signature + per-package `SHA-384` disk hash)
  *   - Optional BYO Ollama (`OLLAMA_BASE_URL`, SSRF-hardened with timeout + size cap)
- *   - Stateless `HMAC-SHA384` (`>= 384-bit`) single-use confirmation tokens bound
- *     to `(packageId, version, agentId, authenticatedActor, nonce, exp)` backed by
- *     server-issued approval records and bounded replay tracking
+ *   - `HMAC-SHA384` (`>= 384-bit`) single-use confirmation tokens bound to
+ *     `(packageId, version, agentId, authenticatedActor, nonce, exp)` and backed
+ *     by an in-memory server approval registry (pending tokens do not survive
+ *     process restarts)
  *   - Package risk scoring derived from `metadata.risk_level`, `requires_reboot`,
  *     `tier`, and constrained JFX operation risk (`@justfixit/jfx-lang`)
  *   - Bounded anonymized outcome ring buffer and read-only single-tenant console (`/`)
  *
  * Security invariants:
  *   - Fails closed at startup unless `confirmationSecret` (`CLOUD_CE_CONFIRMATION_SECRET`)
- *     is explicitly configured with `>= 32` UTF-8 bytes (no silent `randomBytes` fallback).
+ *     is explicitly configured with `>= 32` UTF-8 bytes and `>= 8` distinct characters
+ *     (no silent `randomBytes` fallback).
+ *   - Enforces minimum API key length (`>= 16` chars) and `>= 8` distinct characters
+ *     on `apiKey` and every entry in `apiKeys` (`CLOUD_CE_API_KEYS_JSON`).
  *   - Fails closed on `/api/v1/*` unless `apiKey`/`apiKeys` is configured (constant-time
  *     `timingSafeEqual`) OR `allowAnonymous: true` is explicitly set.
- *   - Enforces `lstatSync` + `realpathSync` containment on all static catalog reads
- *     (blocks symlink escapes and files > 32 MiB).
+ *   - Verifies static catalogs fail-closed at load (`catalog.json.sig` under
+ *     `justfixit-catalog-v2\n`, optional Hybrid PQC v2 `catalog.json.sig.v2.json`,
+ *     and every package's `sha384` digest on disk) unless `allowUnsignedCatalog: true`
+ *     is explicitly set for local development with no trusted key configured.
+ *   - `GET /api/v1/fix/:id` performs strict exact `package_id` lookup (returns 404
+ *     on unknown IDs; never falls back to fuzzy substring search).
+ *   - Enforces `lstatSync` + `realpathSync` containment and digest checks on static
+ *     catalog reads (blocks symlink escapes, post-startup tampering, and files > 32 MiB).
  *   - Blocks cloud-metadata/link-local SSRF targets and HTTP redirects on Ollama calls.
  *   - Caps JSON request bodies (1 MiB), string field lengths, symptoms count, and maps.
  */
@@ -28,7 +39,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -38,13 +49,22 @@ import {
 import { join, resolve } from "node:path";
 import { getOperation } from "@justfixit/jfx-lang";
 import {
-  isContainedPath,
+  computeArtifactSha384,
   isSafeCatalogSegment,
+  readContainedRegularFileSafe,
+  verifyCatalogDirectory,
+  type HybridCatalogPublicKeyV2,
   type StaticCatalog,
 } from "./catalog-tools.js";
 
 /** Minimum UTF-8 byte length required for `CLOUD_CE_CONFIRMATION_SECRET`. */
 export const CONFIRMATION_SECRET_MIN_BYTES = 32;
+
+/** Minimum character/byte length required for `CLOUD_CE_API_KEY` and `CLOUD_CE_API_KEYS_JSON` values. */
+export const API_KEY_MIN_LENGTH = 16;
+
+/** Minimum distinct characters required to reject trivially low-entropy secrets/keys (e.g. `"a".repeat(32)`). */
+export const SECRET_MIN_DISTINCT_CHARS = 8;
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CATALOG_FILE_BYTES = 32 * 1024 * 1024;
@@ -67,18 +87,36 @@ export type PackageRiskLevel = "low" | "medium" | "high" | "critical";
 export interface CloudCeOptions {
   /** Directory containing `catalog.json` and `packages/<id>/<version>.jfx`. */
   catalogDir?: string;
-  /** Shared API key required as `Authorization: Bearer <key>` on `/api/v1/*`. */
+  /**
+   * Raw 32-byte Ed25519 public key (64 hex chars, `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX`)
+   * used to verify `catalog.json.sig` under `justfixit-catalog-v2\n` at startup.
+   */
+  catalogPublicKeyHex?: string;
+  /**
+   * Optional Hybrid PQC v2 public key bundle (`CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON`)
+   * used to verify `catalog.json.sig.v2.json` at startup.
+   */
+  catalogHybridPublicKey?: HybridCatalogPublicKeyV2;
+  /**
+   * Explicit local-development opt-in (`CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true`) to
+   * allow loading an unsigned `catalog.json` ONLY when no trusted public key is
+   * configured. Package `sha384` hashes are still verified against disk bytes.
+   * Defaults to `false` (fail-closed).
+   */
+  allowUnsignedCatalog?: boolean;
+  /** Shared API key (`>= 16` chars, `>= 8` distinct chars) required as `Authorization: Bearer <key>` on `/api/v1/*`. */
   apiKey?: string;
   /**
-   * Optional map of `actorId -> apiKey` for multi-actor deployments so
-   * confirmation tokens are strictly bound to each authenticated actor identity.
+   * Optional map of `actorId -> apiKey` (`CLOUD_CE_API_KEYS_JSON`) for multi-actor
+   * deployments so confirmation tokens are strictly bound to each authenticated actor identity.
    */
   apiKeys?: Record<string, string>;
   /** Explicit opt-in for unauthenticated local/dev mode (default: false, fail-closed). */
   allowAnonymous?: boolean;
   /**
-   * Mandatory secret (`>= 32` UTF-8 bytes) for signing `HMAC-SHA384` single-use
-   * confirmation tokens. Startup fails closed if omitted or shorter than 32 bytes.
+   * Mandatory secret (`>= 32` UTF-8 bytes, `>= 8` distinct chars) for signing
+   * `HMAC-SHA384` single-use confirmation tokens (backed by an in-memory approval
+   * registry). Startup fails closed if omitted, too short, or trivially low-entropy.
    */
   confirmationSecret?: string;
   /** Optional confirmation token lifetime in milliseconds (default: 300000 = 5m, bounds: 1000..900000). */
@@ -326,84 +364,140 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>;
 }
 
-/**
- * Safely read a regular, non-symlink file strictly contained inside `rootReal`,
- * bounded to `maxBytes`. Returns `null` if missing, symlinked, escaped, or oversized.
- */
-function readContainedRegularFile(
-  rootReal: string,
-  targetPath: string,
-  maxBytes: number,
-): Buffer | null {
-  try {
-    const lst = lstatSync(targetPath);
-    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytes) {
-      return null;
-    }
-    const real = realpathSync(targetPath);
-    if (!isContainedPath(rootReal, real)) {
-      return null;
-    }
-    return readFileSync(real);
-  } catch {
-    return null;
+function countDistinctChars(value: string): number {
+  return new Set([...value]).size;
+}
+
+function validateApiKeyStrength(key: string, label: string): void {
+  const trimmed = key.trim();
+  if (
+    trimmed.length < API_KEY_MIN_LENGTH ||
+    Buffer.byteLength(trimmed, "utf8") < API_KEY_MIN_LENGTH
+  ) {
+    throw new Error(
+      `${label} must be at least ${API_KEY_MIN_LENGTH} characters (fail-closed)`,
+    );
+  }
+  const distinct = countDistinctChars(trimmed);
+  if (distinct < SECRET_MIN_DISTINCT_CHARS) {
+    throw new Error(
+      `${label} has insufficient entropy (must contain at least ${SECRET_MIN_DISTINCT_CHARS} distinct characters; got ${distinct})`,
+    );
   }
 }
 
-function loadCatalogRecords(catalogRootReal?: string): {
+interface LoadedCatalogState {
   catalog: StaticCatalog | null;
   records: LoadedPackageRecord[];
-} {
-  if (!catalogRootReal) return { catalog: null, records: [] };
-  const catalogBytes = readContainedRegularFile(
-    catalogRootReal,
-    join(catalogRootReal, "catalog.json"),
-    MAX_CATALOG_FILE_BYTES,
-  );
-  if (!catalogBytes) return { catalog: null, records: [] };
+  catalogVerified: boolean;
+  catalogSha384: string | null;
+  catalogSigSha384: string | null;
+  catalogSigV2Sha384: string | null;
+  packageSha384ByKey: Map<string, string>;
+}
 
-  let parsedCatalog: unknown;
+function entryExistsOnDisk(targetPath: string): boolean {
   try {
-    parsedCatalog = JSON.parse(catalogBytes.toString("utf8"));
-  } catch {
-    return { catalog: null, records: [] };
+    lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
   }
-  if (!isPlainObject(parsedCatalog) || !isPlainObject(parsedCatalog["packages"])) {
-    return { catalog: null, records: [] };
-  }
+}
 
-  const catalog = parsedCatalog as unknown as StaticCatalog;
-  const records: LoadedPackageRecord[] = [];
-  for (const [pkgId, rawEntry] of Object.entries(parsedCatalog["packages"])) {
-    if (!isPlainObject(rawEntry)) continue;
-    const latest = typeof rawEntry["latest"] === "string" ? rawEntry["latest"] : "";
-    if (!isSafeCatalogSegment(pkgId) || !isSafeCatalogSegment(latest)) {
-      continue;
-    }
-    const versionsMap = isPlainObject(rawEntry["versions"])
-      ? rawEntry["versions"]
-      : {};
-    const latestVersionEntry = isPlainObject(versionsMap[latest])
-      ? versionsMap[latest]
-      : {};
-    const platforms = Array.isArray(latestVersionEntry["platforms"])
-      ? latestVersionEntry["platforms"].map(String).filter(Boolean)
-      : [];
-    const entryName = typeof rawEntry["name"] === "string" ? rawEntry["name"] : pkgId;
-    const entryDesc =
-      typeof rawEntry["description"] === "string" ? rawEntry["description"] : "";
-    const entryCategory =
-      typeof rawEntry["category"] === "string" ? rawEntry["category"] : "other";
-    const entryTags = Array.isArray(rawEntry["tags"])
-      ? rawEntry["tags"].map(String).filter(Boolean)
-      : [];
-    const entryTier = rawEntry["tier"];
+function loadCatalogRecords(
+  catalogDir: string | undefined,
+  options: {
+    catalogPublicKeyHex?: string;
+    catalogHybridPublicKey?: HybridCatalogPublicKeyV2;
+    allowUnsignedCatalog?: boolean;
+  },
+): { catalogRootReal: string | undefined; state: LoadedCatalogState } {
+  const emptyState: LoadedCatalogState = {
+    catalog: null,
+    records: [],
+    catalogVerified: false,
+    catalogSha384: null,
+    catalogSigSha384: null,
+    catalogSigV2Sha384: null,
+    packageSha384ByKey: new Map(),
+  };
 
-    const pkgBytes = readContainedRegularFile(
-      catalogRootReal,
-      join(catalogRootReal, "packages", pkgId, `${latest}.jfx`),
-      MAX_BODY_BYTES,
+  if (
+    options.catalogPublicKeyHex !== undefined &&
+    typeof options.catalogPublicKeyHex !== "string"
+  ) {
+    throw new Error(
+      "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX (catalogPublicKeyHex) must be a 64-character hex string",
     );
+  }
+  const cleanEd25519Key = (options.catalogPublicKeyHex ?? "").trim();
+  if (cleanEd25519Key && !/^[0-9a-fA-F]{64}$/.test(cleanEd25519Key)) {
+    throw new Error(
+      "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX (catalogPublicKeyHex) must be a 64-character hex Ed25519 public key",
+    );
+  }
+  const hasTrustedKey = Boolean(cleanEd25519Key) || Boolean(options.catalogHybridPublicKey);
+
+  if (!catalogDir || !catalogDir.trim()) {
+    return { catalogRootReal: undefined, state: emptyState };
+  }
+
+  const resolvedDir = resolve(catalogDir.trim());
+  if (!existsSync(resolvedDir)) {
+    if (hasTrustedKey) {
+      throw new Error(
+        `CLOUD_CE_CATALOG_DIR does not exist while a trusted catalog public key is configured: ${catalogDir}`,
+      );
+    }
+    return { catalogRootReal: undefined, state: emptyState };
+  }
+
+  const catalogRootReal = realpathSync(resolvedDir);
+  const catalogJsonPath = join(catalogRootReal, "catalog.json");
+
+  // Allow an empty catalog directory (e.g. fresh Docker volume containing only .gitkeep)
+  // when no trusted key is configured; fail closed if a trusted key IS configured.
+  // Return catalogRootReal: undefined so static routes stay disabled and later-dropped
+  // unverified files cannot be served without a verified startup reload.
+  if (!entryExistsOnDisk(catalogJsonPath)) {
+    if (hasTrustedKey) {
+      throw new Error(
+        `Refusing to start: trusted catalog key is configured but catalog.json is missing in ${catalogDir}`,
+      );
+    }
+    return { catalogRootReal: undefined, state: emptyState };
+  }
+
+  const verified = verifyCatalogDirectory(catalogRootReal, {
+    catalogPublicKeyHex: cleanEd25519Key || undefined,
+    catalogHybridPublicKey: options.catalogHybridPublicKey,
+    allowUnsignedCatalog: options.allowUnsignedCatalog,
+  });
+
+  const packageSha384ByKey = new Map<string, string>();
+  for (const [key, entry] of verified.packageFiles) {
+    packageSha384ByKey.set(key, entry.sha384);
+  }
+
+  const records: LoadedPackageRecord[] = [];
+  for (const [pkgId, rawEntry] of Object.entries(verified.catalog.packages)) {
+    const latest = rawEntry.latest;
+    const latestVersionEntry = rawEntry.versions[latest];
+    const platforms = Array.isArray(latestVersionEntry?.platforms)
+      ? latestVersionEntry.platforms.map(String).filter(Boolean)
+      : [];
+    const entryName = typeof rawEntry.name === "string" ? rawEntry.name : pkgId;
+    const entryDesc =
+      typeof rawEntry.description === "string" ? rawEntry.description : "";
+    const entryCategory =
+      typeof rawEntry.category === "string" ? rawEntry.category : "other";
+    const entryTags = Array.isArray(rawEntry.tags)
+      ? rawEntry.tags.map(String).filter(Boolean)
+      : [];
+    const entryTier = rawEntry.tier;
+
+    const verifiedPkg = verified.packageFiles.get(`${pkgId}/${latest}`);
     let raw: Record<string, unknown> = {
       jfx_version: "1.0",
       package_id: pkgId,
@@ -416,16 +510,28 @@ function loadCatalogRecords(catalogRootReal?: string): {
         tags: entryTags,
       },
     };
-    if (pkgBytes) {
+    if (verifiedPkg) {
+      let parsedPkg: unknown;
       try {
-        const parsedPkg: unknown = JSON.parse(pkgBytes.toString("utf8"));
-        if (isPlainObject(parsedPkg)) {
-          raw = parsedPkg;
+        parsedPkg = JSON.parse(verifiedPkg.bytes.toString("utf8"));
+      } catch (err) {
+        if (verified.verifiedSignature) {
+          throw new Error(
+            `Refusing to load catalog: package '${pkgId}@${latest}' is not valid JSON`,
+            { cause: err },
+          );
         }
-      } catch {
-        // Keep metadata stub if file cannot be parsed
+        parsedPkg = null;
+      }
+      if (isPlainObject(parsedPkg)) {
+        raw = parsedPkg;
+      } else if (verified.verifiedSignature) {
+        throw new Error(
+          `Refusing to load catalog: package '${pkgId}@${latest}' must be a JSON object`,
+        );
       }
     }
+
     const tierName =
       entryTier === 1 ? "vendor" : entryTier === 3 ? "experimental" : "community";
     const riskLevel = extractPackageRiskLevel(raw);
@@ -444,14 +550,33 @@ function loadCatalogRecords(catalogRootReal?: string): {
       raw,
     });
   }
-  return { catalog, records };
+
+  return {
+    catalogRootReal,
+    state: {
+      catalog: verified.catalog,
+      records,
+      catalogVerified: verified.verifiedSignature,
+      catalogSha384: verified.catalogSha384,
+      catalogSigSha384: verified.catalogSigSha384,
+      catalogSigV2Sha384: verified.catalogSigV2Sha384,
+      packageSha384ByKey,
+    },
+  };
 }
 
 /**
  * Create a self-hostable JustFixIt Cloud Community Edition HTTP server.
  *
- * Fails closed at construction if `options.confirmationSecret` is omitted or
- * shorter than {@link CONFIRMATION_SECRET_MIN_BYTES} (32 UTF-8 bytes).
+ * Fails closed at construction if:
+ * - `options.confirmationSecret` is omitted, shorter than
+ *   {@link CONFIRMATION_SECRET_MIN_BYTES} (32 UTF-8 bytes), or has fewer than
+ *   {@link SECRET_MIN_DISTINCT_CHARS} (8) distinct characters;
+ * - any configured `apiKey` / `apiKeys` value is shorter than
+ *   {@link API_KEY_MIN_LENGTH} (16 chars), has low entropy, or duplicates another actor's key;
+ * - a `catalog.json` exists in `options.catalogDir` and fails fail-closed signature
+ *   or per-package `SHA-384` verification (unless `allowUnsignedCatalog: true` is
+ *   explicitly set with no trusted key configured).
  */
 export function createCloudCeServer(options: CloudCeOptions = {}): Server {
   const rawConfirmSecret =
@@ -464,6 +589,12 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
   ) {
     throw new Error(
       `CLOUD_CE_CONFIRMATION_SECRET (options.confirmationSecret) is required and must be at least ${CONFIRMATION_SECRET_MIN_BYTES} bytes (fail-closed; refusing ephemeral secret generation)`,
+    );
+  }
+  const confirmDistinct = countDistinctChars(rawConfirmSecret);
+  if (confirmDistinct < SECRET_MIN_DISTINCT_CHARS) {
+    throw new Error(
+      `CLOUD_CE_CONFIRMATION_SECRET (options.confirmationSecret) has insufficient entropy (must contain at least ${SECRET_MIN_DISTINCT_CHARS} distinct characters; got ${confirmDistinct})`,
     );
   }
   const confirmKey = deriveConfirmationKey(rawConfirmSecret);
@@ -480,24 +611,43 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     );
   }
 
-  const catalogRootReal =
-    options.catalogDir && existsSync(resolve(options.catalogDir))
-      ? realpathSync(resolve(options.catalogDir))
-      : undefined;
   const apiKey = options.apiKey?.trim() || "";
   const actorKeyPairs: Array<{ actor: string; key: string }> = [];
+  const seenKeys = new Set<string>();
   if (apiKey) {
+    validateApiKeyStrength(apiKey, "CLOUD_CE_API_KEY (options.apiKey)");
+    seenKeys.add(apiKey);
     actorKeyPairs.push({ actor: "api-key:primary", key: apiKey });
   }
   if (options.apiKeys) {
+    const seenActors = new Set<string>();
     for (const [actorId, keyVal] of Object.entries(options.apiKeys)) {
       const cleanActor = actorId.trim();
       const cleanKey = typeof keyVal === "string" ? keyVal.trim() : "";
-      if (!cleanActor || !cleanKey) {
+      if (
+        !cleanActor ||
+        !cleanKey ||
+        cleanActor === "__proto__" ||
+        cleanActor === "prototype" ||
+        cleanActor === "constructor"
+      ) {
         throw new Error(
-          "apiKeys entries must have non-empty actor IDs and non-empty API keys",
+          "apiKeys entries must have valid non-empty actor IDs and non-empty API keys",
         );
       }
+      if (seenActors.has(cleanActor)) {
+        throw new Error(
+          `Duplicate actor ID in apiKeys after trimming whitespace: '${cleanActor}'`,
+        );
+      }
+      seenActors.add(cleanActor);
+      validateApiKeyStrength(cleanKey, `apiKeys["${cleanActor}"]`);
+      if (seenKeys.has(cleanKey)) {
+        throw new Error(
+          `Duplicate API key configured for actor '${cleanActor}' (each actor must have a distinct API key)`,
+        );
+      }
+      seenKeys.add(cleanKey);
       actorKeyPairs.push({ actor: `actor:${cleanActor}`, key: cleanKey });
     }
   }
@@ -510,7 +660,22 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
   const nowFn = options.now ?? (() => Date.now());
   const resolveActor = options.resolveActor;
 
-  const { records } = loadCatalogRecords(catalogRootReal);
+  const { catalogRootReal, state: catalogState } = loadCatalogRecords(
+    options.catalogDir,
+    {
+      catalogPublicKeyHex: options.catalogPublicKeyHex,
+      catalogHybridPublicKey: options.catalogHybridPublicKey,
+      allowUnsignedCatalog: options.allowUnsignedCatalog,
+    },
+  );
+  const {
+    records,
+    catalogVerified,
+    catalogSha384,
+    catalogSigSha384,
+    catalogSigV2Sha384,
+    packageSha384ByKey,
+  } = catalogState;
   const recordById = new Map(records.map((r) => [r.package_id, r]));
 
   const issuedApprovals = new Map<string, ServerApprovalRecord>();
@@ -599,7 +764,8 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       return false;
     }
 
-    // 1. Stateless HMAC-SHA384 verification using constant-time timingSafeEqual.
+    // 1. Verify HMAC-SHA384 MAC using constant-time timingSafeEqual (before checking
+    //    the in-memory single-use approval registry).
     // Exact canonical base64url length for 48-byte HMAC-SHA384 is 64 chars.
     if (providedMacB64.length !== 64) {
       return false;
@@ -727,8 +893,9 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     filePath: string,
     cacheControl: string,
     contentType: string = "application/json; charset=utf-8",
+    expectedSha384?: string,
   ): void {
-    const bytes = readContainedRegularFile(
+    const bytes = readContainedRegularFileSafe(
       rootReal,
       filePath,
       MAX_CATALOG_FILE_BYTES,
@@ -737,7 +904,15 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
       return;
     }
-    const etag = `"${createHash("sha384").update(bytes).digest("hex").slice(0, 24)}"`;
+    const actualSha384 = computeArtifactSha384(bytes);
+    if (expectedSha384 && !constantTimeEquals(actualSha384, expectedSha384)) {
+      sendJson(res, 500, {
+        error: "Catalog artifact integrity check failed",
+        code: "CATALOG_INTEGRITY_ERROR",
+      });
+      return;
+    }
+    const etag = `"${actualSha384.slice(0, 24)}"`;
     if (req.headers["if-none-match"] === etag) {
       res.writeHead(304, {
         ETag: etag,
@@ -864,6 +1039,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           status: "ok",
           edition: "community",
           catalog_packages: records.length,
+          catalog_verified: catalogVerified,
           llm_mode: ollamaBaseUrl ? "ollama" : "catalog-only",
         });
         return;
@@ -882,7 +1058,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     <h1>JustFixIt Cloud Community Edition</h1>
     <p>Self-hosted management server (Apache-2.0)</p>
     <ul>
-      <li>Loaded catalog packages: <strong>${escapeHtml(String(records.length))}</strong></li>
+      <li>Loaded catalog packages: <strong>${escapeHtml(String(records.length))}</strong> (signature verified: <strong>${escapeHtml(String(catalogVerified))}</strong>)</li>
       <li>LLM mode: <strong>${escapeHtml(ollamaBaseUrl ? `ollama (${ollamaModel})` : "catalog-only")}</strong></li>
       <li>Recorded outcomes: <strong>${escapeHtml(String(outcomes.length))}</strong> (${escapeHtml(String(successCount))} succeeded)</li>
     </ul>
@@ -922,12 +1098,18 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           catalogRootReal,
           join(catalogRootReal, "catalog.json"),
           "public, max-age=60, must-revalidate",
+          "application/json; charset=utf-8",
+          catalogSha384 ?? undefined,
         );
         return;
       }
 
       // Detached domain-separated Ed25519 signature for catalog.json
       if (method === "GET" && pathname === "/catalog.json.sig" && catalogRootReal) {
+        if (!catalogSigSha384) {
+          sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
+          return;
+        }
         serveStaticCatalogFile(
           req,
           res,
@@ -935,6 +1117,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           join(catalogRootReal, "catalog.json.sig"),
           "public, max-age=60, must-revalidate",
           "text/plain; charset=utf-8",
+          catalogSigSha384,
         );
         return;
       }
@@ -945,6 +1128,10 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         pathname === "/catalog.json.sig.v2.json" &&
         catalogRootReal
       ) {
+        if (!catalogSigV2Sha384) {
+          sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
+          return;
+        }
         serveStaticCatalogFile(
           req,
           res,
@@ -952,6 +1139,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           join(catalogRootReal, "catalog.json.sig.v2.json"),
           "public, max-age=60, must-revalidate",
           "application/json; charset=utf-8",
+          catalogSigV2Sha384,
         );
         return;
       }
@@ -977,12 +1165,19 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           sendJson(res, 400, { error: "Invalid package path", code: "BAD_PATH" });
           return;
         }
+        const expectedPkgSha384 = packageSha384ByKey.get(`${pkgId}/${ver}`);
+        if (!expectedPkgSha384) {
+          sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
+          return;
+        }
         serveStaticCatalogFile(
           req,
           res,
           catalogRootReal,
           join(catalogRootReal, "packages", pkgId, `${ver}.jfx`),
           "public, max-age=86400, immutable",
+          "application/json; charset=utf-8",
+          expectedPkgSha384,
         );
         return;
       }
@@ -1035,30 +1230,26 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           0,
           MAX_ID_LEN,
         );
+        // Strict exact package_id match only — never fall back to fuzzy search
+        // and never mint a confirmation token for an unrelated package (justfixit-cloud-ce#17).
         const direct = recordById.get(problemId);
-        const candidates = direct
-          ? [direct]
-          : searchCatalog(problemId.replaceAll(/[-_.]/g, " ")).results
-              .map((r) => recordById.get(r.package_id))
-              .filter((r): r is LoadedPackageRecord => Boolean(r));
-        if (candidates.length === 0) {
+        if (!direct) {
           sendJson(res, 404, {
-            error: `No fix packages found for problem: ${problemId}`,
+            error: `No fix package found for ID: ${problemId}`,
             code: "FIX_NOT_FOUND",
           });
           return;
         }
-        const recommended = candidates[0];
         const confirmationToken = issueConfirmationToken(
-          recommended.package_id,
-          recommended.version,
+          direct.package_id,
+          direct.version,
           agentId,
           authenticatedActor,
         );
         sendJson(res, 200, {
-          recommended: recommended.raw,
-          alternatives: candidates.slice(1).map((c) => c.raw),
-          risk_score: recommended.risk_score,
+          recommended: direct.raw,
+          alternatives: [],
+          risk_score: direct.risk_score,
           confirmation_token: confirmationToken,
         });
         return;

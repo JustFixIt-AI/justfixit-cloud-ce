@@ -1,0 +1,86 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.apple.macos-privacy.cleaner",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "macOS Privacy Cleaner",
+    "description": "Cleans privacy-sensitive traces from macOS: Recent Items history, download history, thumbnail caches, QuickLook cache, Spotlight suggestions, and Siri history. This is the top reason users download cleanup tools. All cleared data is regenerable metadata — no user documents are touched.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "privacy",
+    "risk_level": "low",
+    "estimated_time_minutes": 3,
+    "requires_reboot": false,
+    "tags": [
+      "privacy",
+      "recent-items",
+      "quicklook",
+      "thumbnails",
+      "history",
+      "cleanup",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "aca9a5c400e02a1230b4a82f872fc20252a9d3fae994fcb9638cbf9bd716f351c944311de289ad1d343255b1b499a9a7992c8cdcef5838f2d8a9ba883dfbb808",
+      "certificate": "test-certificate-vendor-macos-privacy-cleaner"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "aca9a5c400e02a1230b4a82f872fc20252a9d3fae994fcb9638cbf9bd716f351c944311de289ad1d343255b1b499a9a7992c8cdcef5838f2d8a9ba883dfbb808",
+      "certificate": "test-certificate-platform-macos-privacy-cleaner"
+    },
+    "content_hash": "sha256:138702b78fe5a48ac90fd5f3b88677e906b88d151c3b5f34ee7fa2fb5ad0a641"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK '/' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Clearing QuickLook thumbnail caches and user temporary files'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CLEAR_THUMBNAIL_CACHE",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CLEAR_TEMP_FILES",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "LOG 'Cleared thumbnail and temporary privacy caches cleanly.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Temporary and thumbnail caches regenerate automatically.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DISK '/' 1 == true"
+    ]
+  }
+}

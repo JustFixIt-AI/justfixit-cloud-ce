@@ -1,0 +1,103 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.gaming.skyrim.enb-crash.fix",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix ENB-Related Crashes",
+    "description": "Detects and resolves Skyrim crashes caused by incompatible or misconfigured ENBSeries. ENB injects custom rendering via d3d11.dll and can crash on GPU driver updates, Skyrim version changes, or configuration errors. Disables ENB by renaming d3d11.dll and enbseries.ini, allowing Skyrim to launch with default rendering. Full backup is preserved for re-enabling after troubleshooting.",
+    "author": "justfixit.ai",
+    "platform": [
+      "windows"
+    ],
+    "category": "skyrim",
+    "risk_level": "low",
+    "estimated_time_minutes": 1,
+    "requires_reboot": false,
+    "tags": [
+      "skyrim",
+      "enb",
+      "enbseries",
+      "d3d11",
+      "rendering",
+      "crash",
+      "graphics"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "2ce5c33c3be9ddbec5ffdef68ffa754314ff198e19bf931926ddca93cd458aee1191bcea60e2c04022c2c2b4170807f7f52267bca40576284205d0db06ee220e",
+      "certificate": "test-certificate-vendor-skyrim-enb-crash"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "2ce5c33c3be9ddbec5ffdef68ffa754314ff198e19bf931926ddca93cd458aee1191bcea60e2c04022c2c2b4170807f7f52267bca40576284205d0db06ee220e",
+      "certificate": "test-certificate-platform-skyrim-enb-crash"
+    },
+    "content_hash": "sha256:9d4ff48272999f1753a5bb27259d2cf3e69431538c51bc06bf084f1486411fbe"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_DISK 'C:' 1 == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['windows-10', 'windows-11']",
+    "CHECK_FILE exists 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll' == true",
+    "CHECK_DISK 'C:' 1"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "STOP_PROCESS 'SkyrimSE.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "CHECK_FILE 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "BACKUP_FILE 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll' 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll.enb.bak'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "op": "MOVE_FILE 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll' 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll.disabled'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "LOG 'ENB d3d11.dll hook backed up and disabled. Relaunch Skyrim Special Edition to verify default rendering.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "MOVE_FILE 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll.disabled' 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\d3d11.dll'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Restored ENB d3d11.dll.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS 'SkyrimSE.exe' == false"
+    ]
+  }
+}

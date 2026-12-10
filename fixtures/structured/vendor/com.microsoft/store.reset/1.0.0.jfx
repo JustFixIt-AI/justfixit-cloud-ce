@@ -1,0 +1,129 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.microsoft.store.reset",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Reset Microsoft Store",
+    "description": "Resets the Microsoft Store by clearing its cache, re-registering all Store apps, and restarting the Store installation service. Fixes issues where the Store fails to open, downloads get stuck, apps refuse to install or update, or the Store shows error codes like 0x80131500 or 0x80072EFD.",
+    "author": "justfixit.ai",
+    "platform": [
+      "windows"
+    ],
+    "category": "software-repair",
+    "risk_level": "medium",
+    "estimated_time_minutes": 10,
+    "requires_reboot": false,
+    "tags": [
+      "store",
+      "microsoft-store",
+      "apps",
+      "download",
+      "install",
+      "cache",
+      "reset"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "66285c87ab52bdb2c88030c1308380242a83a573a125f40287368b66e7e317284e7165c4789698536bd25df31045adae7c21c197ab02b8c705799862fcf3db0f",
+      "certificate": "test-certificate-vendor-store-reset"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "66285c87ab52bdb2c88030c1308380242a83a573a125f40287368b66e7e317284e7165c4789698536bd25df31045adae7c21c197ab02b8c705799862fcf3db0f",
+      "certificate": "test-certificate-platform-store-reset"
+    },
+    "content_hash": "sha256:473640dfc7c712f3f3cbca8aa689b129ea2f7a9608faba8607ee2c5135d92f2c"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS running 'WinStore.App.exe' == false",
+      "CHECK_SERVICE status 'InstallService' == 'stopped'",
+      "CHECK_FILE exists 'C:\\Users\\*\\AppData\\Local\\Packages\\Microsoft.WindowsStore_8wekyb3d8bbwe' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['windows-10', 'windows-11']",
+    "CHECK_DISK space C: 2",
+    "CHECK_NETWORK connectivity 'storeedgefd.dsx.mp.microsoft.com'"
+  ],
+  "execution": {
+    "pre_flight": [
+      "LOG 'Starting Microsoft Store reset'",
+      "LOG 'Store apps may need to be re-downloaded after this fix'"
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "action": "KILL_PROCESS 'WinStore.App.exe'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "action": "STOP_SERVICE 'InstallService'",
+        "on_fail": "CONTINUE",
+        "timeout_seconds": 30
+      },
+      {
+        "step": 3,
+        "action": "RUN_SYSTEM_TOOL 'WSReset.exe' ''",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 4,
+        "action": "WAIT 10",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 5,
+        "action": "CLEAR_TEMP_FILES",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 30
+      },
+      {
+        "step": 6,
+        "action": "START_SERVICE 'InstallService'",
+        "on_fail": "LOG_WARNING",
+        "timeout_seconds": 30
+      },
+      {
+        "step": 7,
+        "action": "WAIT 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 8,
+        "action": "LOG 'Microsoft Store reset completed'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      "VERIFY CHECK_SERVICE status 'InstallService' == 'running' ON_FAIL LOG_WARNING",
+      "LOG 'Microsoft Store has been reset. Try opening the Store again.'"
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "action": "START_SERVICE 'InstallService'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "action": "LOG 'Rollback complete - Store services restarted'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_SERVICE status 'InstallService' == 'running'",
+      "CHECK_FILE exists 'C:\\Users\\*\\AppData\\Local\\Packages\\Microsoft.WindowsStore_8wekyb3d8bbwe' == true"
+    ],
+    "timeout_minutes": 10
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.performance.clear-ram-pressure",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Clear Memory Pressure",
+    "description": "Frees up inactive memory on your Mac so it feels faster. When your computer gets sluggish because too many things have been running, this clears out old data sitting in memory that is no longer needed. Your open apps and documents will not be affected.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "performance",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "memory",
+      "ram",
+      "pressure",
+      "performance",
+      "slow",
+      "purge",
+      "macos"
+    ]
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_PROCESS running 'kernel_task' == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "pre_flight": [
+      {
+        "step": 1,
+        "op": "LOG 'Starting memory pressure relief'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_PROCESS running 'kernel_task'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Purging inactive memory to free up resources'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "RUN_SYSTEM_TOOL 'purge' ''",
+        "on_fail": "ROLLBACK",
+        "timeout_seconds": 60
+      },
+      {
+        "step": 3,
+        "op": "WAIT 5",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "VERIFY CHECK_PROCESS running 'kernel_task' == true ON_FAIL LOG_WARNING",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 5,
+        "op": "LOG 'Memory purge completed successfully'",
+        "on_fail": "CONTINUE"
+      }
+    ],
+    "post_flight": [
+      {
+        "step": 1,
+        "op": "VERIFY CHECK_PROCESS running 'kernel_task' == true ON_FAIL LOG_WARNING",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Inactive memory has been freed. Your Mac should feel more responsive now.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "RUN_SYSTEM_TOOL 'sw_vers'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "LOG 'Memory purge is non-destructive; system will naturally recache data as needed.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_PROCESS running 'kernel_task' == true"
+    ],
+    "timeout_minutes": 5
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "69cff0bbc8146129289313ff99a27ba867adcca2cf98c9d1c85080d193da3426450746d96801f4d0dd5a47556a1921c2bb44a0aa36ba409f8b84123983f09403",
+      "certificate": ""
+    },
+    "platform": {
+      "signer": "justfixit.ai",
+      "signature": "69cff0bbc8146129289313ff99a27ba867adcca2cf98c9d1c85080d193da3426450746d96801f4d0dd5a47556a1921c2bb44a0aa36ba409f8b84123983f09403",
+      "certificate": ""
+    },
+    "content_hash": "sha256:a0df8c879c82146a0de14b815bd5c53c2413a94110690e14b12111bb9f90e6ed",
+    "signature_format": "ed25519"
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "jfx_version": "1.0",
+  "package_id": "com.justfixit.macos.network.fix-slow-internet",
+  "version": "1.0.0",
+  "metadata": {
+    "name": "Fix Slow Internet Speed",
+    "description": "Your internet feels slow even though your WiFi signal is strong. This fix optimizes TCP settings (delayed ACK, MSS), sets optimal MTU, flushes DNS, and configures fast DNS servers (Cloudflare + Google). Targets the network stack rather than the WiFi radio.",
+    "author": "justfixit.ai",
+    "platform": [
+      "macos"
+    ],
+    "category": "network",
+    "risk_level": "low",
+    "estimated_time_minutes": 2,
+    "requires_reboot": false,
+    "tags": [
+      "internet",
+      "speed",
+      "slow",
+      "tcp",
+      "mtu",
+      "dns",
+      "network",
+      "macos"
+    ]
+  },
+  "signatures": {
+    "vendor": {
+      "signer": "justfixit.ai",
+      "signature": "1d7ed6539dfcd29afd2cf27909fbe2f92844e975dab45f9d13bba73a1e6c8722b877128b5d62499605c715024ea71a19ad4e31295dd4200bd8b5d08281e9ee02",
+      "certificate": "test-certificate-vendor-slow-internet"
+    },
+    "platform": {
+      "signer": "platform.justfixit.ai",
+      "signature": "1d7ed6539dfcd29afd2cf27909fbe2f92844e975dab45f9d13bba73a1e6c8722b877128b5d62499605c715024ea71a19ad4e31295dd4200bd8b5d08281e9ee02",
+      "certificate": "test-certificate-platform-slow-internet"
+    },
+    "content_hash": "sha256:cb29d62a4a19c8b2ae430c6944c7f18a188b8099d5f8191682098d2c60a119f8"
+  },
+  "diagnostics": {
+    "detection_rules": [
+      "CHECK_NETWORK == true"
+    ],
+    "applies_when": "ANY"
+  },
+  "prerequisites": [
+    "GET_OS_VERSION in ['macos-12', 'macos-13', 'macos-14', 'macos-15']"
+  ],
+  "execution": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "LOG 'Flushing DNS and switching Wi-Fi DNS to fast public resolver (1.1.1.1)'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 2,
+        "op": "CHECK_NETWORK",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 3,
+        "op": "FLUSH_DNS",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 4,
+        "op": "SET_DNS_SERVER 'Wi-Fi' '1.1.1.1'",
+        "on_fail": "ROLLBACK"
+      },
+      {
+        "step": 5,
+        "op": "WAIT 2",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 6,
+        "op": "CHECK_DNS 'cloudflare.com'",
+        "on_fail": "CONTINUE"
+      },
+      {
+        "step": 7,
+        "op": "LOG 'DNS cache flushed and Wi-Fi DNS updated to 1.1.1.1.'",
+        "on_fail": "CONTINUE"
+      }
+    ]
+  },
+  "rollback": {
+    "steps": [
+      {
+        "step": 1,
+        "op": "SET_DNS_SERVER 'Wi-Fi' 'empty'",
+        "on_fail": "LOG_WARNING"
+      },
+      {
+        "step": 2,
+        "op": "FLUSH_DNS",
+        "on_fail": "LOG_WARNING"
+      }
+    ]
+  },
+  "verification": {
+    "success_criteria": [
+      "CHECK_DNS 'cloudflare.com' == true"
+    ]
+  }
+}

@@ -8,9 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **`justfix` CLI Fail-Closed Parity:** Flipped `packages/jfx-lang/src/justfix.ts` to dry-run by default (`--execute` required for real execution; conflicting `--dry-run --execute` rejected), removed `--auto-approve` and default-yes `[Y/n]` prompting (now requires explicit `"yes"` on a TTY and fails closed non-interactively), and removed the `fixtures/dev-trusted-pubkey.hex` trust fallback completely (uses `--trusted-key <hex|path>`, `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled `config/trust/jfx-production-public-key.hex`).
+- **Dry-Run `content_hash` Integrity Check:** `jfx` (`cli.ts`) and `justfix` now verify declared `signatures.content_hash` against `computeContentHash(pkg)` during dry-run preview and exit non-zero with a clear diagnostic if tampered.
+- **Post-Gate `Mode: REAL` Banner & Validator Guard:** `cli.ts` now prints `Mode: REAL` only after schema, step, cryptographic signature, and human confirmation gates succeed. `validator.ts` and `parser.ts` now return structured validation errors when a step omits `op`, uses legacy `action`, or supplies a non-string operation instead of throwing `Cannot read properties of undefined (reading 'trim')`.
+
+### Added
+
+- **Cross-Platform Pure `node:crypto` Signing Subcommands:** Added `jfx keygen --out <dir>`, `jfx sign <pkg.json> --private-key <path> [--out <path>]`, and `jfx verify <pkg.json> --trusted-key <hex|path>` (supporting `.hex` and PEM keys) with zero `openssl` dependency across macOS, Linux, and Windows.
+
 ### Fixed
 
-- **Invalid/malformed signature is a hard error (VAL-01)** — `validatePackage` now hard-rejects a package that CLAIMS a vendor/platform signature whose value is malformed: missing/empty `signer`/`signature`/`certificate`, or a `signature` value that is not valid base64 (a tampered/garbage signature that could never cryptographically verify). Previously such a package passed validation as a non-blocking warning (fail-open). A well-formed signature, and an UNSIGNED package (only `content_hash`, no vendor/platform block — eligible for server-side signing at ingest, SIGN-03), both still pass. Full crypto verification against trusted certs remains in `verifyFullChain`/the Rust `load_verified`.
+- **Invalid/malformed signature is a hard error (VAL-01)** — `validatePackage` now hard-rejects a package that claims a vendor/platform signature whose value is malformed: missing/empty `signer`/`signature`, non-string `certificate`, or a `signature` value that is not valid hex (a tampered/garbage signature that could never cryptographically verify). Previously such a package passed validation as a non-blocking warning (fail-open). A well-formed signature, and an unsigned package (only `content_hash`, no vendor/platform block — eligible for server-side signing at ingest, SIGN-03), both still pass. Full cryptographic verification against trusted public keys lives in `verifyPackage` / `verifyPackageHybridV2` and the Rust `load_verified` runtime.
 - **Fixture catalog failure reporting (VAL-06)** — `fixture-catalog.ts` no longer silently drops malformed packages via `catch { continue }`. Loading failures (unreadable directory, unparseable JSON, malformed package shape) are now classified (`directory` / `read` / `parse` / `schema`), logged to `console.error` with the offending file + package id + reason, and recorded in a package-level failure report. New `loadFixtureCatalogWithReport()` returns `{ catalog, failures }`; `loadFixtureCatalog()` stays backward-compatible (returns `FixtureSummary[]`) while still logging failures. Valid packages are always cataloged — one bad package never aborts the catalog.
 
 ---
@@ -42,4 +52,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-*Maintained per [CLAUDE.md](../../CLAUDE.md) Code Standards — JFX language specification in `docs/architecture/JFX_SPEC.md`.*
+*For full JFX language and signing documentation, see `packages/jfx-lang/README.md`.*
