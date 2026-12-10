@@ -2,7 +2,8 @@
 
 > **Runtime Role:** `@justfixit/jfx-lang` (`"private": false`, bin `jfx` -> `dist/cli.js`; not published to npm yet — build from source) provides TypeScript schema validation,
 > operation parsing, canonical JCS utilities, cross-platform pure `node:crypto` Ed25519
-> signing/verification subcommands (`jfx keygen`, `jfx sign`, `jfx verify`), dry-run planning,
+> signing/verification subcommands (`jfx keygen`, `jfx sign`, `jfx verify`), deterministic
+> PowerShell / Bash -> JFX 1.0 conversion (`jfx convert` / `convertScriptToJfx`), dry-run planning,
 > and the embedded GBNF grammar used by backend services and CI/tooling. The local desktop agent
 > executes packages via the Rust `justfixit-jfx` crate in
 > `packages/local-agent/crates/justfixit-jfx/`; both implementations enforce the
@@ -23,6 +24,12 @@ Both `jfx` (`src/cli.ts`) and `justfix` (`src/justfix.ts`) enforce the same fail
   # Verify against a .hex or SPKI .pem public key
   pnpm --filter @justfixit/jfx-lang cli verify my-fix.signed.json --trusted-key ./tmp-keys/jfx-dev-public.hex
   ```
+- **Deterministic PowerShell / Bash -> JFX 1.0 conversion (`jfx convert`):**
+  ```bash
+  # Convert a PowerShell (.ps1) or Bash (.sh) script to a validated JFX 1.0 package
+  pnpm --filter @justfixit/jfx-lang cli convert ./repair.ps1 --platform windows --id org.example.repair --out ./repair.jfx.json --strict
+  ```
+  Rejects symlinks, inputs larger than 256 KiB, pipes, command substitutions (`$()` / backticks), control-flow blocks, arbitrary shell/process runners (`iex`, `curl | sh`, `Start-Process`), recursive/wildcard deletes (`rm -rf /`), and denied paths/hives fail-closed; synthesizes `rollback.steps`, `verification.success_criteria`, and RFC 8785 `signatures.content_hash`, and verifies output against `validatePackage()` + `dryRunPackage()`. Also available programmatically via `convertScriptToJfx()` (`@justfixit/jfx-lang`) and browser-safe `convertScriptToJfxDraft()` (`@justfixit/jfx-lang/converter-browser`).
 
 Requires **Node.js 22–26** (Node 24 LTS recommended) and standalone **pnpm 10.34.5+** (Node 25+ no longer ships Corepack).
 
@@ -358,7 +365,9 @@ packages/jfx-lang/
 │   ├── signature.ts                   # Signature re-exports + verifyContentHash
 │   ├── fixture-catalog.ts             # Loads fixtures/packages with structured failure reporting
 │   ├── ai-diagnose.ts                 # Optional AI fixture matcher
-│   ├── cli.ts                         # `jfx` CLI (dry-run default, --execute, keygen/sign/verify)
+│   ├── converter-core.ts              # Browser-safe PowerShell / Bash -> JFX 1.0 converter core
+│   ├── converter.ts                   # Node converter API (validates + hashes + dry-runs)
+│   ├── cli.ts                         # `jfx` CLI (dry-run default, --execute, keygen/sign/verify/convert)
 │   └── justfix.ts                     # `justfix` natural-language CLI (fail-closed parity with cli.ts)
 └── tests/                             # Deterministic Vitest suites (cli, justfix, validator, parser, golden vectors, etc.)
 ```

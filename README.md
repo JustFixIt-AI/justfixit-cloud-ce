@@ -5,7 +5,7 @@ catalog signer/verifier CLI, JavaScript/TypeScript & Python SDKs, Docker Compose
 starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 > **Status: source preview.** This repository is a curated snapshot of the
-> JustFixIt source, exported from source commit `51af2333898d`. Repository
+> JustFixIt source, exported from source commit `3aa1fe828ea4`. Repository
 > history is not published. Packages (`@justfixit/cloud-ce`, `@justfixit/sdk`,
 > `justfixit`) are currently built and installed from source (not yet published
 > to npm or PyPI). See

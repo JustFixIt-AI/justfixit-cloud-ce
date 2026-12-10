@@ -32,6 +32,7 @@
  *   jfx keygen --out <dir> [--force]
  *   jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]
  *   jfx verify <pkg.json> [--trusted-key <hex|path>]
+ *   jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <reverse.dns.id>] [--name <title>] [--out <pkg.json>] [--strict]
  */
 
 import {
@@ -41,15 +42,20 @@ import {
 } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
   writeFileSync,
   existsSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import type { HybridPublicKeyV2, JfxPackage } from "@justfixit/shared-types";
@@ -66,6 +72,11 @@ import {
   verifyPackage,
   verifyPackageHybridV2,
 } from "./signature.js";
+import {
+  convertScriptToJfx,
+  MAX_CONVERTER_SCRIPT_BYTES,
+  type ScriptLanguage,
+} from "./converter.js";
 
 // ── Constants & Types ────────────────────────────────────────────
 
@@ -127,6 +138,7 @@ function printUsage(write: (line: string) => void): void {
   write("  jfx keygen --out <dir> [--force]");
   write("  jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]");
   write("  jfx verify <pkg.json> [--trusted-key <hex|path>]");
+  write("  jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <id>] [--name <title>] [--out <pkg.json>] [--strict]");
   write("");
   write("Default mode is dry-run (no changes made). Real execution requires --execute,");
   write("a valid cryptographic signature under a trusted key, and interactive confirmation.");
@@ -886,6 +898,283 @@ function runVerifySubcommand(
   return 0;
 }
 
+// ── Subcommand: convert ──────────────────────────────────────────
+
+/**
+ * Open and read an input script fail-closed without symlink TOCTOU:
+ *   1. Pre-checks `lstatSync` (for platforms like Windows where `O_NOFOLLOW` is 0).
+ *   2. Opens with `O_RDONLY | O_NOFOLLOW` on POSIX (atomic symlink rejection via `ELOOP`).
+ *   3. Checks `fstatSync(fd).isFile()` and `size <= maxBytes`, then performs a
+ *      strictly bounded `readSync` loop capped at `maxBytes + 1` bytes.
+ */
+function readRegularScriptFileBounded(
+  inputPath: string,
+  maxBytes: number,
+): { ok: true; content: string } | { ok: false; error: string } {
+  try {
+    const preStats = lstatSync(inputPath);
+    if (preStats.isSymbolicLink()) {
+      return { ok: false, error: `Refusing to convert symbolic link input '${inputPath}'` };
+    }
+  } catch {
+    return { ok: false, error: `Cannot read script file: ${inputPath}` };
+  }
+
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(inputPath, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") {
+      return { ok: false, error: `Refusing to convert symbolic link input '${inputPath}'` };
+    }
+    return { ok: false, error: `Cannot read script file: ${inputPath}` };
+  }
+
+  try {
+    const fdStats = fstatSync(fd);
+    if (!fdStats.isFile()) {
+      return { ok: false, error: `Script input '${inputPath}' is not a regular file` };
+    }
+    if (fdStats.size > maxBytes) {
+      return {
+        ok: false,
+        error: `Script file '${inputPath}' exceeds maximum allowed size of ${maxBytes} bytes (${fdStats.size} bytes)`,
+      };
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    while (true) {
+      const remainingCap = maxBytes + 1 - totalBytes;
+      const toRead = Math.min(buf.length, remainingCap);
+      const bytesRead = readSync(fd, buf, 0, toRead, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        return {
+          ok: false,
+          error: `Script file '${inputPath}' exceeds maximum allowed size of ${maxBytes} bytes`,
+        };
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+
+    return { ok: true, content: Buffer.concat(chunks, totalBytes).toString("utf-8") };
+  } catch {
+    return { ok: false, error: `Cannot read script file: ${inputPath}` };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function runConvertSubcommand(
+  argv: readonly string[],
+  defaultPlatform: DryRunPlatform,
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+): number {
+  let platformArg: DryRunPlatform | undefined;
+  let langArg: ScriptLanguage = "auto";
+  let packageId: string | undefined;
+  let name: string | undefined;
+  let outPath: string | undefined;
+  let strict = false;
+  const files: string[] = [];
+
+  const validPlatforms = new Set<DryRunPlatform>(["windows", "macos", "linux"]);
+  const validLangs = new Set<ScriptLanguage>(["powershell", "bash", "auto"]);
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      stdout(
+        "Usage: jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <reverse.dns.id>] [--name <title>] [--out <pkg.json>] [--strict]",
+      );
+      return 0;
+    } else if (arg === "--strict") {
+      strict = true;
+    } else if (arg === "--platform" || arg.startsWith("--platform=")) {
+      const val =
+        arg === "--platform" ? argv[++i]?.trim() : arg.slice("--platform=".length).trim();
+      if (!val || !validPlatforms.has(val as DryRunPlatform)) {
+        stderr("Error: --platform must be one of: windows, macos, linux");
+        return 1;
+      }
+      platformArg = val as DryRunPlatform;
+    } else if (arg === "--lang" || arg.startsWith("--lang=")) {
+      const val = arg === "--lang" ? argv[++i]?.trim() : arg.slice("--lang=".length).trim();
+      if (!val || !validLangs.has(val as ScriptLanguage)) {
+        stderr("Error: --lang must be one of: powershell, bash, auto");
+        return 1;
+      }
+      langArg = val as ScriptLanguage;
+    } else if (arg === "--id" || arg.startsWith("--id=")) {
+      const val = arg === "--id" ? argv[++i]?.trim() : arg.slice("--id=".length).trim();
+      if (!val || val.startsWith("-")) {
+        stderr("Error: --id requires a non-empty reverse-DNS package identifier");
+        return 1;
+      }
+      packageId = val;
+    } else if (arg === "--name" || arg.startsWith("--name=")) {
+      const val = arg === "--name" ? argv[++i]?.trim() : arg.slice("--name=".length).trim();
+      if (!val || val.startsWith("-")) {
+        stderr("Error: --name requires a non-empty package title");
+        return 1;
+      }
+      name = val;
+    } else if (arg === "--out" || arg.startsWith("--out=")) {
+      const val = arg === "--out" ? argv[++i]?.trim() : arg.slice("--out=".length).trim();
+      if (!val || val.startsWith("-")) {
+        stderr("Error: --out requires an output file path");
+        return 1;
+      }
+      outPath = val;
+    } else if (arg.startsWith("-")) {
+      stderr(`Error: Unknown flag for convert: ${arg}`);
+      return 1;
+    } else {
+      files.push(arg);
+    }
+  }
+
+  if (files.length !== 1) {
+    stderr("Error: convert requires exactly one <script.ps1|script.sh> input file path");
+    return 1;
+  }
+
+  const inputPath = resolve(files[0]);
+  const readOutcome = readRegularScriptFileBounded(inputPath, MAX_CONVERTER_SCRIPT_BYTES);
+  if (!readOutcome.ok) {
+    stderr(`Error: ${readOutcome.error}`);
+    return 1;
+  }
+  const scriptContent = readOutcome.content;
+
+  // Infer language/platform from file extension when not explicitly specified.
+  const ext = extname(inputPath).toLowerCase();
+  const effectiveLang: ScriptLanguage =
+    langArg !== "auto"
+      ? langArg
+      : ext === ".ps1"
+        ? "powershell"
+        : ext === ".sh" || ext === ".bash" || ext === ".zsh"
+          ? "bash"
+          : "auto";
+
+  const effectivePlatform: DryRunPlatform =
+    platformArg ??
+    (effectiveLang === "powershell"
+      ? "windows"
+      : effectiveLang === "bash" && defaultPlatform === "windows"
+        ? "linux"
+        : defaultPlatform);
+
+  const derivedName =
+    name ??
+    basename(inputPath, ext || undefined)
+      .replace(/[-_]+/g, " ")
+      .trim();
+
+  const result = convertScriptToJfx(scriptContent, {
+    language: effectiveLang,
+    platform: effectivePlatform,
+    packageId,
+    name: derivedName || "Converted Remediation Package",
+    strict,
+  });
+
+  // When `--out` is omitted, send the human conversion summary to `stderr` so
+  // `jfx convert script.ps1 > pkg.json` pipes clean, parseable JSON to `stdout`.
+  const reportOut = outPath ? stdout : stderr;
+
+  reportOut("=".repeat(60));
+  reportOut("  justfixit.AI — Script to JFX 1.0 Converter");
+  reportOut("=".repeat(60));
+  reportOut(`  Source:       ${inputPath}`);
+  reportOut(`  Language:     ${result.language}`);
+  reportOut(`  Platform:     ${result.platform}`);
+  reportOut(`  Mapped steps: ${result.mappedSteps.length}`);
+  reportOut(`  Rollback ops: ${result.package?.rollback.steps.length ?? 0}`);
+  reportOut(`  Unsupported:  ${result.unsupportedLines.length}`);
+  reportOut(`  Validation:   ${result.valid ? "PASS" : "FAIL"}`);
+  if (result.contentHash) {
+    reportOut(`  Content hash: ${result.contentHash}`);
+  }
+  reportOut("=".repeat(60));
+
+  if (result.mappedSteps.length > 0) {
+    reportOut("Mapped JFX 1.0 Steps:");
+    result.mappedSteps.forEach((s, idx) => {
+      reportOut(`  Step ${idx + 1} (line ${s.lineNumber}): ${s.op}`);
+    });
+  }
+
+  if (result.package && result.package.rollback.steps.length > 0) {
+    reportOut("Generated Rollback Steps:");
+    for (const rb of result.package.rollback.steps) {
+      reportOut(`  Rollback ${rb.step}: ${rb.op}`);
+    }
+  }
+
+  if (result.unsupportedLines.length > 0) {
+    stderr("Unsupported / Blocked Lines (NOT emitted as shell):");
+    for (const u of result.unsupportedLines) {
+      stderr(`  - Line ${u.lineNumber}: ${u.raw}`);
+      stderr(`    Reason: ${u.reason}`);
+      if (u.suggestion) {
+        stderr(`    Suggestion: ${u.suggestion}`);
+      }
+    }
+  }
+
+  for (const w of result.warnings) {
+    reportOut(`Warning: ${w}`);
+  }
+
+  if (!result.valid || !result.package) {
+    for (const d of result.diagnostics) {
+      stderr(`Error: ${d}`);
+    }
+    return 1;
+  }
+
+  if (outPath) {
+    const destination = resolve(outPath);
+    try {
+      try {
+        const destStats = lstatSync(destination);
+        if (destStats.isSymbolicLink() || !destStats.isFile()) {
+          stderr(
+            `Error: Refusing to write converted package to symlink or non-regular path '${destination}'`,
+          );
+          return 1;
+        }
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw statErr;
+        }
+      }
+      mkdirSync(dirname(destination), { recursive: true });
+      writeFileSync(destination, `${JSON.stringify(result.package, null, 2)}\n`, "utf-8");
+      stdout(`Wrote JFX 1.0 package: ${destination}`);
+    } catch (err) {
+      stderr(
+        `Error: Failed to write converted package '${destination}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 1;
+    }
+  } else {
+    stdout(JSON.stringify(result.package, null, 2));
+  }
+
+  return 0;
+}
+
 // ── Interactive Confirmation ─────────────────────────────────────
 
 /**
@@ -980,6 +1269,9 @@ export async function runCli(
   }
   if (argv[0] === "verify") {
     return runVerifySubcommand(argv.slice(1), deps, stdout, stderr);
+  }
+  if (argv[0] === "convert") {
+    return runConvertSubcommand(argv.slice(1), detectedPlatform, stdout, stderr);
   }
 
   let parsedArgs: ParsedCliArgs;

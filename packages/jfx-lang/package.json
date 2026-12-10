@@ -6,6 +6,16 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./converter-browser": {
+      "types": "./dist/converter-core.d.ts",
+      "import": "./dist/converter-core.js"
+    }
+  },
   "bin": {
     "jfx": "dist/cli.js"
   },

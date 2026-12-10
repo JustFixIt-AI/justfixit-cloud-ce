@@ -93,3 +93,20 @@ export {
   expandSystemToolArgs,
 } from "./platform/validate.js";
 export type { SystemToolArgPolicyOptions } from "./platform/validate.js";
+
+// ── Script-to-JFX 1.0 converter ──
+export {
+  convertScriptToJfx,
+  convertScriptToJfxDraft,
+  detectScriptLanguage,
+  MAX_CONVERTER_SCRIPT_BYTES,
+  MAX_CONVERTER_SCRIPT_LINES,
+} from "./converter.js";
+export type {
+  ConvertScriptOptions,
+  DetectedScriptLanguage,
+  MappedScriptStep,
+  ScriptConversionResult,
+  ScriptLanguage,
+  UnsupportedScriptLine,
+} from "./converter.js";
