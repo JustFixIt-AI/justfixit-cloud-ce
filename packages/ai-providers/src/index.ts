@@ -114,7 +114,8 @@ export { _ProviderRegistry as ProviderRegistry };
 // Cost tracking
 import { CostTracker as _CostTracker } from "./cost-tracker.js";
 export { _CostTracker as CostTracker };
-export type { AiCostMetrics } from "./cost-tracker.js";
+export { DEFAULT_DURABLE_BUDGET_CACHE_TTL_MS } from "./cost-tracker.js";
+export type { AiCostMetrics, DurableBudgetRollupStore } from "./cost-tracker.js";
 export { CircuitBreakerError } from "./cost-tracker.js";
 export type { CircuitBreakerReason } from "./cost-tracker.js";
 
@@ -176,6 +177,7 @@ export type { TokenStore, TokenRecord, TokenContext, UsageSummary } from "./toke
 export { mapMetadataToContext } from "./token-store.js";
 export { InMemoryTokenStore } from "./memory-token-store.js";
 export { FirestoreTokenStore } from "./firestore-token-store.js";
+export type { FirestoreTokenStoreOptions } from "./firestore-token-store.js";
 
 // Telemetry — OTel GenAI semantic conventions
 export { recordGenAiAttributes, applyGenAiAttributes } from "./telemetry.js";

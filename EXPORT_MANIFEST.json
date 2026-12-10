@@ -3,9 +3,9 @@
  "inventory_stage": "final",
  "target": "cloud-ce",
  "github_repo": "JustFixIt-AI/justfixit-cloud-ce",
- "source_commit": "3aa1fe828ea4356d14fbd358b0d89921ca95bd46",
+ "source_commit": "5a650762f52d37d9704723215e7ce490dc02b307",
  "exporter": {
-  "commit": "3aa1fe828ea4356d14fbd358b0d89921ca95bd46",
+  "commit": "5a650762f52d37d9704723215e7ce490dc02b307",
   "dirty": false,
   "inputs_sha256": {
    "allow-refs.json": "95b0fde33f876e1b4628533ab48b2d778aec4e2413df5c4993e452c4cd35fe98",
@@ -29,7 +29,7 @@
   "command": "pnpm",
   "version": "10.34.5"
  },
- "exported_files": 639,
+ "exported_files": 640,
  "skipped_symlinks": [],
  "rewritten": [
   {
@@ -48,7 +48,7 @@
   "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
   "LICENSE-CC-BY-SA-4.0": "b14d827da85a8aad788fe24b7f778bcccd27abe3b1e38a47eae2762637450b8c",
   "NOTICE": "25139c8090eeda73ff35108ba55cf10d81c762d199b54c32f708dd9a49836cb5",
-  "README.md": "68f7cfdb248b302015ac952a541d836ea3d7c62b7bf15c002a8620147b11c2bd",
+  "README.md": "e334dc2f560b5e1fe5b591ae935b284b57703af2b299407ee1d3447228995f8e",
   "SECURITY.md": "767ffb4d0fe9785542a3d7406d009e477f6f87272f70ea8c333a3a09941fc10e",
   "THIRD_PARTY_NOTICES.md": "8af0a02ff12d76833bc8a7f005860240f6641932697759012b9883977af3bbce",
   "TRADEMARKS.md": "da4bb888b181e1a83bd6caaa1d0feb90080cc97f6975141d3bbb0400f618ac3d",
@@ -452,10 +452,10 @@
   "packages/ai-providers/README.md": "a9f5e72cba92d9cd82b07b59bdd63c88a1c6a0613a134568fdbf22905b4c6964",
   "packages/ai-providers/package.json": "8edaf6e551692af52b966a9127a5f322e7122867710cad3ab250f0aa0f9e7390",
   "packages/ai-providers/src/community-router.ts": "3afb63a49c775c9ba5eebd3fdf44a9623060196c0f2603c015e63c3cbdb06964",
-  "packages/ai-providers/src/config.ts": "2c9dd68b7cfdf8e28e47e67280fa98af38838b86983d19ae9211e3f4951986e1",
-  "packages/ai-providers/src/cost-tracker.ts": "e9c9236ea2c9e2ba29077741b0859d21b2455b62e52c9a80f6f732a8a0c770d1",
-  "packages/ai-providers/src/firestore-token-store.ts": "3ed8e32eec7cefc40349666845ef68a942f2cddccd064096376db8ea3b8a2d74",
-  "packages/ai-providers/src/index.ts": "70c0b76f8a65878b74640150952388ec5bf60b6df0ff303f29903129920142b2",
+  "packages/ai-providers/src/config.ts": "e4f0edb9a82e4164910fac544cb348a2b3fbc890a48d4bdcb7542c3d669a5a0e",
+  "packages/ai-providers/src/cost-tracker.ts": "24d50bcf624012982ba51b390d5a919b029cdaf905231e3e2c87ac08a856b26c",
+  "packages/ai-providers/src/firestore-token-store.ts": "31d47b09b2ac4b48ea374ac90f591b2a4e294d2aaaab148847cdaa033e549955",
+  "packages/ai-providers/src/index.ts": "3fdb8393f8bd661e4d3ed73a9307908a640edaa93da7117640b468b4fd399cd2",
   "packages/ai-providers/src/memory-token-store.ts": "137505fc767111dbf2cd6d30bf029159e6dd98ff0d3858554a0a38639b59cfea",
   "packages/ai-providers/src/oss-router.ts": "99ac270d7f7f60e568bf68b59a347c2ae066175bf1802f1d4204a63557d0aaea",
   "packages/ai-providers/src/providers/anthropic.ts": "d75d8212e9d53c214e4ebc296b5364b24cdf7400ad40af7f9e33c9864b0ce2cf",
@@ -470,12 +470,13 @@
   "packages/ai-providers/src/providers/perplexity.ts": "f69f90da08ae3467c04878fafc95bea26fd05cd75aed23a5bd9dc8044d05a8be",
   "packages/ai-providers/src/providers/xai.ts": "355d9e062573d272e7d1818d3db05582020cf7ed8aea1d622bda5ad72ed1c88a",
   "packages/ai-providers/src/registry.ts": "b1b3ca411c144a68df4ed6322a8d8915b7792b5cd2301ec60f3215a74c5a09fd",
-  "packages/ai-providers/src/router.ts": "d8466dd0fcd55818a9a81630acc1db9bb60aa4f1f9ecf51ebafa531df6b469ce",
+  "packages/ai-providers/src/router.ts": "0731596dd55b756f9641a32b04f372dca44fd218fba76fce321da2ca26787171",
   "packages/ai-providers/src/telemetry.ts": "514b4069a6cadde8978080350faee768a39e84e42e89e62e8b3f87099bd513bc",
   "packages/ai-providers/src/token-store.ts": "35b9e9b548a3f0d5c24ca9e89bdabbf8b3af4803e06aae99692acc2e9075ddce",
   "packages/ai-providers/src/types.ts": "ad007932e74df21eb46cbad8e07ee14c2057b558a417412e72f3138c9909562e",
   "packages/ai-providers/tests/circuit-breaker.test.ts": "af792a7e6ed11fa917a1803e96865d366f639155d107716bc5e285c7abe80e4f",
   "packages/ai-providers/tests/community-router.test.ts": "710db619ba2d6ddf8574b94e7ae17478f42f40b8b6edf6bdf7296349fa421b85",
+  "packages/ai-providers/tests/cost-hardening.test.ts": "dd5c8c2c215d5a36bab64700a6802daa729fbb9a3a6a583f497b378fad123175",
   "packages/ai-providers/tests/cost-tracker-persistence.test.ts": "d2aba1d023b42bd9bef49a40b080e477ed31d1ca84b12856591207702ece3e5b",
   "packages/ai-providers/tests/model-ids.test.ts": "3241870bd68581cb97dcd834270c06cee90bba360c604b84dac15b61bdbd2e88",
   "packages/ai-providers/tests/oss-router.test.ts": "995ac8d97e562251996258e67a46e751bf28fd136dbf7e4c48e8d3ff177cfb9c",
@@ -687,7 +688,7 @@
   "packages/signing/vitest.config.ts": "186e22cbd37afb8af2707bc750540ff907d1c48bf628ee01a8faa700ec01c735",
   "pnpm-lock.yaml": "ac77d77f9f404c7b698f768cc99108c6c141308b45f0f4a1fb0504233548fb62",
   "pnpm-workspace.yaml": "e0823740d19a0dfaf98844a03d111eb5d2e481e6081790b1fa6930d1ae7435f0",
-  "sbom.cdx.json": "29b0a41482a7c9ac32bfaae93b52414bc8ea59f02324b25c1ce1fe26c6ce0390",
+  "sbom.cdx.json": "fa184a059b821381cf2d97ca0405e747aea1e743d117e5217ec44ae9ab33b361",
   "tsconfig.base.json": "0bc9378adc8ee5c9f0974e77ae073b53ae1330e28c7b81901bd845655d95f2a4"
  },
  "checks": {
@@ -697,7 +698,7 @@
   "gitleaks": "pass"
  },
  "finalizer": {
-  "commit": "3aa1fe828ea4356d14fbd358b0d89921ca95bd46",
+  "commit": "5a650762f52d37d9704723215e7ce490dc02b307",
   "dirty": false,
   "inputs_sha256": {
    "allow-refs.json": "95b0fde33f876e1b4628533ab48b2d778aec4e2413df5c4993e452c4cd35fe98",

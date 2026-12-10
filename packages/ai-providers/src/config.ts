@@ -28,7 +28,7 @@ const rateLimitConfigSchema = z.object({
 const routerConfigSchema = z.object({
   default_strategy: z
     .enum(["quality_first", "cost_optimized", "speed_first", "local_first"])
-    .default("quality_first"),
+    .default("cost_optimized"),
   default_timeout_ms: z.number().min(1000).default(30_000),
   circuit_breaker_threshold: z.number().min(1).default(3),
   circuit_breaker_cooldown_ms: z.number().min(1000).default(300_000),
@@ -51,7 +51,7 @@ export function loadRouterConfig(): RouterConfig {
   const raw = {
     default_strategy:
       (process.env.JUSTFIXIT_AI_DEFAULT_STRATEGY as RoutingStrategy) ??
-      "quality_first",
+      "cost_optimized",
     default_timeout_ms: parseIntEnv("JUSTFIXIT_AI_TIMEOUT_MS", 30_000),
     circuit_breaker_threshold: parseIntEnv("JUSTFIXIT_AI_CB_THRESHOLD", 3),
     circuit_breaker_cooldown_ms: parseIntEnv(

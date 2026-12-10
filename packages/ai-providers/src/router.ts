@@ -103,6 +103,17 @@ export class AiRouter {
     // Rate-based circuit breaker — reject before doing any work
     this.costTracker.checkRateLimit();
 
+    // Refresh durable global daily spend rollup (cached 15s, singleflight).
+    // Fails closed if a daily budget cap is active and the durable store fails.
+    try {
+      await this.costTracker.syncDurableDailySpend();
+    } catch (err) {
+      throw new AiRouterError(
+        "BUDGET_EXCEEDED",
+        `Durable daily budget sync failed (fail closed): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
     const candidates = this.rankCandidates(request);
 
     if (candidates.length === 0) {
@@ -123,13 +134,14 @@ export class AiRouter {
       if (!candidate) continue;
       const { provider, model } = candidate;
 
-      // Check budget before sending
+      // Check budget and reserve estimated cost atomically before sending so
+      // concurrent bursts cannot blow past the daily/monthly spend cap.
       const estimate = provider.estimateCost({
         ...request,
         model: model.id,
       });
 
-      if (this.costTracker.wouldExceedBudget(estimate.estimated_cost_usd)) {
+      if (!this.costTracker.reserveCost(estimate.estimated_cost_usd)) {
         // Skip this provider, try a cheaper one
         continue;
       }
@@ -164,6 +176,8 @@ export class AiRouter {
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
         this.registry.recordFailure(provider.id);
+      } finally {
+        this.costTracker.releaseCost(estimate.estimated_cost_usd);
       }
     }
 
@@ -184,6 +198,16 @@ export class AiRouter {
     // Rate-based circuit breaker — reject before doing any work
     this.costTracker.checkRateLimit();
 
+    // Refresh durable global daily spend rollup (cached 15s, singleflight).
+    try {
+      await this.costTracker.syncDurableDailySpend();
+    } catch (err) {
+      throw new AiRouterError(
+        "BUDGET_EXCEEDED",
+        `Durable daily budget sync failed (fail closed): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
     const candidates = this.rankCandidates(request);
 
     if (candidates.length === 0) {
@@ -196,13 +220,13 @@ export class AiRouter {
     const first = candidates[0]!;
     const { provider, model } = first;
 
-    // Check budget
+    // Check budget and reserve in-flight estimate atomically
     const estimate = provider.estimateCost({
       ...request,
       model: model.id,
     });
 
-    if (this.costTracker.wouldExceedBudget(estimate.estimated_cost_usd)) {
+    if (!this.costTracker.reserveCost(estimate.estimated_cost_usd)) {
       throw new AiRouterError(
         "BUDGET_EXCEEDED",
         `Estimated cost $${estimate.estimated_cost_usd.toFixed(4)} would exceed budget`,
@@ -243,6 +267,8 @@ export class AiRouter {
     } catch (err) {
       this.registry.recordFailure(provider.id);
       throw err;
+    } finally {
+      this.costTracker.releaseCost(estimate.estimated_cost_usd);
     }
   }
 
@@ -317,8 +343,18 @@ export class AiRouter {
       score: this.scoreCandidate(c.provider, c.model, strategy, request),
     }));
 
-    // Sort descending by score (highest score = best candidate)
-    scored.sort((a, b) => b.score - a.score);
+    // Sort descending by score (highest score = best candidate).
+    // Deterministic tie-breaker: prefer `model.is_default`, then lower combined token price.
+    scored.sort((a, b) => {
+      if (Math.abs(b.score - a.score) > 1e-9) {
+        return b.score - a.score;
+      }
+      const defaultDiff = (b.model.is_default ? 1 : 0) - (a.model.is_default ? 1 : 0);
+      if (defaultDiff !== 0) return defaultDiff;
+      const priceA = a.model.pricing.input_per_mtok + a.model.pricing.output_per_mtok;
+      const priceB = b.model.pricing.input_per_mtok + b.model.pricing.output_per_mtok;
+      return priceA - priceB;
+    });
 
     return scored;
   }
@@ -392,6 +428,14 @@ export class AiRouter {
 
     // Reasoning capability is a quality signal
     if (model.capabilities.includes("reasoning")) score += 15;
+
+    // Tie-breakers (strictly < 0.6 so they never override provider tier or
+    // capability differences): prefer provider default model and lower
+    // combined token price so equal-capability tiers (e.g. Sonnet vs Opus)
+    // never accidentally pick the most expensive model on a tie.
+    if (model.is_default) score += 0.5;
+    const combinedPrice = model.pricing.input_per_mtok + model.pricing.output_per_mtok;
+    score += 0.1 / (1 + Math.max(0, combinedPrice));
 
     return score;
   }

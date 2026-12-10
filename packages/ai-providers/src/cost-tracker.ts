@@ -17,6 +17,22 @@ import type {
 import type { TokenStore } from "./token-store.js";
 import { mapMetadataToContext } from "./token-store.js";
 
+/**
+ * Lightweight durable daily AI budget rollup store (e.g., single Firestore doc
+ * `ai_budget/YYYY-MM-DD` updated with atomic increment and read with a 15s
+ * local cache) so global daily AI caps survive cold starts and multi-instance
+ * horizontal scaling.
+ */
+export interface DurableBudgetRollupStore {
+  /** Read cumulative USD spent globally for UTC `dateKey` (`YYYY-MM-DD`). */
+  getDailySpentUsd(dateKey: string): Promise<number>;
+  /** Atomically add `deltaUsd` to UTC `dateKey` (`YYYY-MM-DD`). */
+  incrementDailySpentUsd(dateKey: string, deltaUsd: number): Promise<number | void>;
+}
+
+/** Default local cache TTL (ms) for durable daily spend rollups (15 seconds). */
+export const DEFAULT_DURABLE_BUDGET_CACHE_TTL_MS = 15_000;
+
 // ---------------------------------------------------------------------------
 // Circuit breaker error
 // ---------------------------------------------------------------------------
@@ -71,6 +87,18 @@ export class CostTracker {
   private readonly records: CostRecord[] = [];
   private budget: BudgetConfig;
   private tokenStore?: TokenStore;
+  private onUsageRecorded?: (record: CostRecord) => void;
+  private durableBudgetStore?: DurableBudgetRollupStore;
+  private durableBudgetCacheTtlMs = DEFAULT_DURABLE_BUDGET_CACHE_TTL_MS;
+  private durableDateKey = "";
+  private durableDailySpentUsd = 0;
+  private flushedSinceDurableSync = 0;
+  private unflushedLocalDelta = 0;
+  private failedWriteDelta = 0;
+  private durableLastSyncedAt = 0;
+  private durableSyncFailed = false;
+  private inFlightDurableSync: Promise<number> | null = null;
+  private pendingCostUsd = 0;
 
   /** Maximum number of records to keep in memory. Oldest are evicted. */
   private readonly maxRecords: number;
@@ -121,6 +149,179 @@ export class CostTracker {
     this.tokenStore = store;
   }
 
+  /**
+   * Register a synchronous callback invoked whenever token/cost usage is
+   * recorded (e.g., to update per-user in-memory quota caches immediately).
+   */
+  setOnUsageRecorded(callback: ((record: CostRecord) => void) | undefined): void {
+    this.onUsageRecorded = callback;
+  }
+
+  /**
+   * Attach an optional durable daily budget rollup store (e.g., single
+   * Firestore document `ai_budget/YYYY-MM-DD`) so global daily AI spend caps
+   * survive Cloud Run cold starts and multi-instance scaling.
+   */
+  setDurableBudgetStore(
+    store: DurableBudgetRollupStore | undefined,
+    options?: { cacheTtlMs?: number },
+  ): void {
+    this.durableBudgetStore = store;
+    const ttl = options?.cacheTtlMs ?? DEFAULT_DURABLE_BUDGET_CACHE_TTL_MS;
+    this.durableBudgetCacheTtlMs =
+      typeof ttl === "number" && Number.isFinite(ttl) && ttl >= 0
+        ? ttl
+        : DEFAULT_DURABLE_BUDGET_CACHE_TTL_MS;
+    this.durableLastSyncedAt = 0;
+    this.durableDailySpentUsd = 0;
+    this.flushedSinceDurableSync = 0;
+    this.unflushedLocalDelta = 0;
+    this.failedWriteDelta = 0;
+    this.durableSyncFailed = false;
+    this.inFlightDurableSync = null;
+    this.durableDateKey = "";
+  }
+
+  private resetDurableStateForDate(dateKey: string): void {
+    this.durableDateKey = dateKey;
+    this.durableDailySpentUsd = 0;
+    this.flushedSinceDurableSync = 0;
+    this.unflushedLocalDelta = 0;
+    this.failedWriteDelta = 0;
+    this.durableLastSyncedAt = 0;
+    this.durableSyncFailed = false;
+    this.inFlightDurableSync = null;
+  }
+
+  private getEffectiveDurableDailySpent(now: Date): number {
+    if (!this.durableBudgetStore || this.durableDateKey !== utcDateKey(now)) {
+      return 0;
+    }
+    return (
+      this.durableDailySpentUsd +
+      this.flushedSinceDurableSync +
+      this.unflushedLocalDelta +
+      this.failedWriteDelta
+    );
+  }
+
+  /**
+   * Refresh the cached durable daily spend total if stale beyond
+   * `durableBudgetCacheTtlMs` (default 15s) using singleflight deduplication.
+   *
+   * Security / fail-closed invariants:
+   * - Concurrent cold requests share a single in-flight read promise.
+   * - Local writes that complete during or fail around an async read are
+   *   preserved (never zeroed out).
+   * - When `budget.daily_limit_usd > 0` and the durable read fails without a
+   *   valid fresh sync, marks `durableSyncFailed = true` and throws so callers
+   *   fail closed rather than permitting unbounded spend.
+   */
+  async syncDurableDailySpend(now: Date = new Date()): Promise<number> {
+    if (!this.durableBudgetStore) {
+      return this.getSpentSince(startOfDay(now));
+    }
+    const dateKey = utcDateKey(now);
+    const nowMs = now.getTime();
+    if (dateKey !== this.durableDateKey) {
+      this.resetDurableStateForDate(dateKey);
+    }
+    if (
+      !this.durableSyncFailed &&
+      this.durableLastSyncedAt > 0 &&
+      nowMs - this.durableLastSyncedAt < this.durableBudgetCacheTtlMs
+    ) {
+      return this.getEffectiveDurableDailySpent(now);
+    }
+    if (this.inFlightDurableSync) {
+      return this.inFlightDurableSync;
+    }
+
+    const store = this.durableBudgetStore;
+    const flushedBeforeRead = this.flushedSinceDurableSync;
+
+    let syncPromise: Promise<number> | null = null;
+    syncPromise = (async () => {
+      try {
+        const remoteSpent = await store.getDailySpentUsd(dateKey);
+        if (
+          typeof remoteSpent !== "number" ||
+          !Number.isFinite(remoteSpent) ||
+          remoteSpent < 0
+        ) {
+          throw new Error(`Invalid durable daily spend value: ${String(remoteSpent)}`);
+        }
+        if (this.durableDateKey === dateKey) {
+          this.durableDailySpentUsd = remoteSpent;
+          // Subtract only the local spend that was ALREADY flushed before this
+          // read began; any writes flushed concurrently during the read (plus
+          // all unflushed/failed writes) remain preserved.
+          this.flushedSinceDurableSync = Math.max(
+            0,
+            this.flushedSinceDurableSync - flushedBeforeRead,
+          );
+          this.durableLastSyncedAt = Date.now();
+          this.durableSyncFailed = false;
+        }
+        return this.getEffectiveDurableDailySpent(new Date());
+      } catch (err: unknown) {
+        if (this.durableDateKey === dateKey) {
+          this.durableSyncFailed = true;
+        }
+        console.error(
+          "[cost-tracker] Durable daily budget sync failed:",
+          err instanceof Error ? err.message : err,
+        );
+        if (this.budget.daily_limit_usd > 0) {
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+        return this.getEffectiveDurableDailySpent(new Date());
+      } finally {
+        if (this.inFlightDurableSync === syncPromise) {
+          this.inFlightDurableSync = null;
+        }
+      }
+    })();
+
+    this.inFlightDurableSync = syncPromise;
+    return syncPromise;
+  }
+
+  /**
+   * Atomically check budget (including all in-flight reservations) and reserve
+   * `estimatedCostUsd` before firing an LLM request. Always pair with
+   * `releaseCost()` in a `finally` block.
+   */
+  reserveCost(estimatedCostUsd: number): boolean {
+    const safeCost =
+      typeof estimatedCostUsd === "number" &&
+      Number.isFinite(estimatedCostUsd) &&
+      estimatedCostUsd > 0
+        ? estimatedCostUsd
+        : 0;
+    if (this.wouldExceedBudget(safeCost)) {
+      return false;
+    }
+    this.pendingCostUsd += safeCost;
+    return true;
+  }
+
+  /** Release a previously reserved in-flight cost estimate. */
+  releaseCost(reservedCostUsd: number): void {
+    const safeCost =
+      typeof reservedCostUsd === "number" &&
+      Number.isFinite(reservedCostUsd) &&
+      reservedCostUsd > 0
+        ? reservedCostUsd
+        : 0;
+    this.pendingCostUsd = Math.max(0, round6(this.pendingCostUsd - safeCost));
+  }
+
+  /** Current sum of reserved in-flight LLM cost estimates (USD). */
+  get reservedCostUsd(): number {
+    return round6(this.pendingCostUsd);
+  }
+
   // ---------------------------------------------------------------------------
   // Recording
   // ---------------------------------------------------------------------------
@@ -145,6 +346,8 @@ export class CostTracker {
     }
 
     this.persistRecord(record);
+    this.recordDurableDailySpend(record.cost_usd, record.timestamp);
+    this.notifyUsageRecorded(record);
 
     return record;
   }
@@ -180,8 +383,52 @@ export class CostTracker {
     }
 
     this.persistRecord(record);
+    this.recordDurableDailySpend(record.cost_usd, record.timestamp);
+    this.notifyUsageRecorded(record);
 
     return record;
+  }
+
+  private notifyUsageRecorded(record: CostRecord): void {
+    if (!this.onUsageRecorded) return;
+    try {
+      this.onUsageRecorded(record);
+    } catch (err: unknown) {
+      console.error(
+        "[cost-tracker] onUsageRecorded callback failed:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  private recordDurableDailySpend(deltaUsd: number, timestamp: Date): void {
+    if (!this.durableBudgetStore || !(deltaUsd > 0)) return;
+    const dateKey = utcDateKey(timestamp);
+    if (dateKey !== this.durableDateKey) {
+      this.resetDurableStateForDate(dateKey);
+    }
+    this.unflushedLocalDelta += deltaUsd;
+    const store = this.durableBudgetStore;
+    void Promise.resolve()
+      .then(() => store.incrementDailySpentUsd(dateKey, deltaUsd))
+      .then(
+        () => {
+          if (this.durableDateKey === dateKey) {
+            this.unflushedLocalDelta = Math.max(0, this.unflushedLocalDelta - deltaUsd);
+            this.flushedSinceDurableSync += deltaUsd;
+          }
+        },
+        (err: unknown) => {
+          if (this.durableDateKey === dateKey) {
+            this.unflushedLocalDelta = Math.max(0, this.unflushedLocalDelta - deltaUsd);
+            this.failedWriteDelta += deltaUsd;
+          }
+          console.error(
+            "[cost-tracker] Durable daily budget increment failed:",
+            err instanceof Error ? err.message : err,
+          );
+        },
+      );
   }
 
   private persistRecord(record: CostRecord): void {
@@ -391,11 +638,14 @@ export class CostTracker {
     }
   }
 
-  /** Get current budget status. */
+  /** Get current budget status (UTC day and UTC month boundaries). */
   getBudgetStatus(): BudgetStatus {
     const now = new Date();
-    const dailySpent = this.getSpentSince(startOfDay(now));
-    const monthlySpent = this.getSpentSince(startOfMonth(now));
+    const localDailySpent = this.getSpentSince(startOfDay(now));
+    const durableDailySpent = this.getEffectiveDurableDailySpent(now);
+    const dailySpent = Math.max(localDailySpent, durableDailySpent);
+    const localMonthlySpent = this.getSpentSince(startOfMonth(now));
+    const monthlySpent = Math.max(localMonthlySpent, dailySpent);
 
     const dailyRemaining =
       this.budget.daily_limit_usd > 0
@@ -424,10 +674,20 @@ export class CostTracker {
   }
 
   /**
-   * Check if a request with estimated cost would exceed budget.
-   * Returns true if the request is allowed.
+   * Check if a request with estimated cost would exceed budget (accounting for
+   * all currently reserved in-flight estimates and failing closed if durable
+   * daily budget sync has failed).
    */
   wouldExceedBudget(estimatedCostUsd: number): boolean {
+    // Fail closed when a daily budget cap is active and durable sync failed.
+    if (
+      this.durableBudgetStore &&
+      this.budget.daily_limit_usd > 0 &&
+      this.durableSyncFailed
+    ) {
+      return true;
+    }
+
     // Check per-request limit
     if (
       this.budget.per_request_limit_usd > 0 &&
@@ -438,18 +698,19 @@ export class CostTracker {
 
     const status = this.getBudgetStatus();
 
-    // Check daily limit
+    // Check daily limit (including in-flight reserved estimates)
     if (
       this.budget.daily_limit_usd > 0 &&
-      status.daily_spent_usd + estimatedCostUsd > this.budget.daily_limit_usd
+      status.daily_spent_usd + this.pendingCostUsd + estimatedCostUsd >
+        this.budget.daily_limit_usd
     ) {
       return true;
     }
 
-    // Check monthly limit
+    // Check monthly limit (including in-flight reserved estimates)
     if (
       this.budget.monthly_limit_usd > 0 &&
-      status.monthly_spent_usd + estimatedCostUsd >
+      status.monthly_spent_usd + this.pendingCostUsd + estimatedCostUsd >
         this.budget.monthly_limit_usd
     ) {
       return true;
@@ -603,17 +864,16 @@ export interface AiCostMetrics {
 // Helpers
 // ---------------------------------------------------------------------------
 
+function utcDateKey(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
 function startOfDay(date: Date): Date {
-  const d = new Date(date);
-  d.setHours(0, 0, 0, 0);
-  return d;
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
 }
 
 function startOfMonth(date: Date): Date {
-  const d = new Date(date);
-  d.setDate(1);
-  d.setHours(0, 0, 0, 0);
-  return d;
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
 }
 
 function round6(n: number): number {
