@@ -77,7 +77,7 @@ def _resolve_base_url(
     base_url: Optional[str],
     allow_hosted_default: bool,
 ) -> str:
-    """Resolve and validate API base URL fail-closed (BUG-054)."""
+    """Resolve and validate API base URL fail-closed."""
     explicit = base_url.strip() if isinstance(base_url, str) else ""
     env_url = os.environ.get("JUSTFIXIT_API_URL", "").strip()
     raw_url = explicit or env_url or (HOSTED_DEFAULT_BASE_URL if allow_hosted_default else "")
@@ -110,7 +110,7 @@ class JustFixItClient:
     """
     justfixit.AI SDK client.
 
-    Security invariant (BUG-054):
+    Security invariant:
         Never silently defaults to ``https://api.justfixit.ai``. Callers must
         pass an explicit ``base_url``, set ``JUSTFIXIT_API_URL``, or explicitly
         opt in with ``allow_hosted_default=True``.

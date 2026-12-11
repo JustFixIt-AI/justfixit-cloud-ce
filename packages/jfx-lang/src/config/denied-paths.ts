@@ -30,13 +30,23 @@ export interface DeniedPathsConfig {
 
 export const defaultDeniedPathsConfig: DeniedPathsConfig = {
   denied_paths: [
+    "/",
+    "/System",
+    "/System/Library",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library/Apple",
+    "/var/db",
     "/etc/shadow",
     "/etc/passwd",
     "/etc/sudoers",
     "/boot",
     "/boot/grub",
     "/boot/efi",
-    "/System/Library",
+    "C:\\Windows",
+    "C:\\Program Files",
+    "C:\\Program Files (x86)",
     "C:\\Windows\\System32\\config\\SAM",
     "C:\\Windows\\System32\\config\\SYSTEM",
     "C:\\Windows\\System32\\config\\SECURITY",
@@ -151,11 +161,27 @@ export function expandHomePrefix(raw: string, homeDir: string = homedir()): stri
 }
 
 /**
+ * Strips NTFS Alternate Data Stream suffixes (`file.pem::$DATA` -> `file.pem`)
+ * and Win32 trailing dots/spaces (`id_rsa.` -> `id_rsa`) from a non-dot path
+ * segment so those OS quirks cannot bypass deny-list or extension checks.
+ */
+function stripSegmentAdsAndTrailing(seg: string): string {
+  if (seg === "." || seg === "..") {
+    return seg;
+  }
+  const colonIdx = seg.indexOf(":");
+  const withoutAds = colonIdx >= 0 ? seg.slice(0, colonIdx) : seg;
+  return withoutAds.replace(/[. ]+$/, "");
+}
+
+/**
  * Lexically normalizes a filesystem path for fail-closed deny-list checks.
  *
  * Converts backslashes to forward slashes, lowercases, collapses repeated
- * slashes (`//`) and `.` segments, and preserves leading `/` or Windows drive
- * prefixes (`c:` / `c:/...`). Mirrors Rust `normalize_for_denied_check`.
+ * slashes (`//`) and `.` segments, strips NTFS ADS suffixes and trailing
+ * dots/spaces on non-dot segments, and preserves leading `/`, UNC `//`, or
+ * Windows drive prefixes (`c:` / `c:/...`, including drive-relative `c:foo`).
+ * Mirrors Rust `normalize_for_denied_check`.
  *
  * Note: does NOT resolve `..` segments; callers checking traversal must reject
  * literal `..` segments separately before or alongside this helper.
@@ -173,19 +199,26 @@ export function normalizePathForDeniedCheck(raw: string): string {
     }
   }
   const isAbsolutePosix = unified.startsWith("/");
-  const driveMatch = /^([a-z]:)(?:\/(.*))?$/.exec(unified);
+  // Match both rooted (`c:/windows`) and drive-relative (`c:windows`) Windows paths.
+  const driveMatch = /^([a-z]:)\/?(.*)$/.exec(unified);
 
   if (driveMatch) {
     const drive = driveMatch[1];
     const rest = driveMatch[2] ?? "";
-    const parts = rest.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+    const parts = rest
+      .split("/")
+      .map(stripSegmentAdsAndTrailing)
+      .filter((seg) => seg.length > 0 && seg !== ".");
     if (parts.length === 0) {
       return unified.includes("/") ? `${drive}/` : drive;
     }
     return `${drive}/${parts.join("/")}`;
   }
 
-  const parts = unified.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  const parts = unified
+    .split("/")
+    .map(stripSegmentAdsAndTrailing)
+    .filter((seg) => seg.length > 0 && seg !== ".");
   if (isAbsolutePosix) {
     return parts.length === 0 ? "/" : `/${parts.join("/")}`;
   }
@@ -193,28 +226,60 @@ export function normalizePathForDeniedCheck(raw: string): string {
 }
 
 /**
- * Returns normalized candidates for deny checks:
- *   - Expands leading `~` / `$HOME` to the concrete home directory.
- *   - Unwraps macOS `/private/` aliases (`/private/etc/...` -> `/etc/...`).
- *   - Maps `/users/<any>/<rest>` and `/home/<any>/<rest>` to `~/<rest>` so
- *     home-relative entries in `denied_read_paths` (e.g. `~/.aws/credentials`,
- *     `~/.ssh`) catch concrete paths for ANY local user, not only `os.homedir()`.
+ * Returns normalized candidates for deny checks by chaining:
+ *   - Home prefix expansion (`~`, `$HOME`, `${HOME}`).
+ *   - macOS APFS Data firmlink unwrapping (`/System/Volumes/Data/...` -> `/...`).
+ *   - macOS `/private/` alias unwrapping (applied after firmlink unwrapping too).
+ *   - Concrete `/users/<any>/...` & `/home/<any>/...` -> `~/...` aliasing.
+ *   - Windows UNC administrative share unwrapping (`//server/c$/...` -> `c:/...`).
+ *   - Drive-agnostic Windows root aliasing (`d:/windows/...` -> `c:/windows/...`).
  */
 function deniedPathCandidates(filePath: string): string[] {
   const expanded = expandHomePrefix(filePath);
   const normalized = normalizePathForDeniedCheck(expanded);
-  const candidates = new Set<string>([normalized]);
   const rawNorm = normalizePathForDeniedCheck(filePath);
-  candidates.add(rawNorm);
+  const candidates = new Set<string>([normalized, rawNorm]);
 
-  if (normalized.startsWith("/private/")) {
-    candidates.add(normalized.slice("/private".length));
+  // Fixed-point expansion so chained prefixes (e.g. `/System/Volumes/Data/private/etc/shadow`
+  // or `//server/d$/Windows/System32/config/SAM`) produce every canonical alias.
+  const queue: string[] = [...candidates];
+  const pushCandidate = (c: string): void => {
+    if (!candidates.has(c)) {
+      candidates.add(c);
+      queue.push(c);
+    }
+  };
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur.startsWith("/system/volumes/data/")) {
+      pushCandidate(cur.slice("/system/volumes/data".length));
+    } else if (cur === "/system/volumes/data") {
+      pushCandidate("/");
+    }
+    if (cur.startsWith("/private/")) {
+      pushCandidate(cur.slice("/private".length));
+    }
+    const userHomeMatch = /^\/(?:users|home)\/[^/]+(\/.*)?$/.exec(cur);
+    if (userHomeMatch) {
+      const rest = userHomeMatch[1] ?? "";
+      pushCandidate(rest ? `~${rest}` : "~");
+    }
+    // Windows UNC administrative drive share (`//host/c$/Windows/...` -> normalized `/host/c$/windows/...` -> `c:/windows/...`)
+    const uncAdminShare = /^\/\/?[^/]+\/([a-z])\$(\/.*)?$/.exec(cur);
+    if (uncAdminShare) {
+      const drive = uncAdminShare[1];
+      const rest = uncAdminShare[2] ?? "/";
+      pushCandidate(`${drive}:${rest}`);
+    }
+    // Drive-agnostic Windows root check (`d:/windows/...` -> `c:/windows/...`)
+    const nonCDrive = /^([a-bd-z]):(\/.*)?$/.exec(cur);
+    if (nonCDrive) {
+      const rest = nonCDrive[2] ?? "";
+      pushCandidate(`c:${rest}`);
+    }
   }
-  const userHomeMatch = /^\/(?:users|home)\/[^/]+(\/.*)?$/.exec(normalized);
-  if (userHomeMatch) {
-    const rest = userHomeMatch[1] ?? "";
-    candidates.add(rest ? `~${rest}` : "~");
-  }
+
   return [...candidates];
 }
 
@@ -224,24 +289,30 @@ export function isDeniedPath(filePath: string): boolean {
   const candidates = deniedPathCandidates(filePath);
   return config.denied_paths.some((d) => {
     const norm = normalizePathForDeniedCheck(expandHomePrefix(d));
+    if (norm === "/") {
+      return candidates.some((c) => c === "/");
+    }
     return candidates.some((c) => c === norm || c.startsWith(norm + "/"));
   });
 }
 
-/**
- * Returns true if the path is sensitive for read operations.
- * Checks the base deny list plus read-specific paths, extensions, and filenames.
- */
-export function isSensitivePath(filePath: string): boolean {
-  // Base deny list
-  if (isDeniedPath(filePath)) {
-    return true;
-  }
+/** Credential-bearing OS system files blocked even for read-only stat checks. */
+const CREDENTIAL_SYSTEM_PREFIXES = [
+  "/etc/shadow",
+  "/etc/sudoers",
+  "/etc/sudoers.d",
+  "/etc/master.passwd",
+  "/var/db/dslocal",
+];
 
-  const config = getDeniedPathsConfig();
-  const candidates = deniedPathCandidates(filePath);
+/** Windows registry hive file suffixes under System32/config blocked even for stat checks. */
+const CREDENTIAL_WINDOWS_HIVE_SUFFIXES = [
+  "/system32/config/sam",
+  "/system32/config/system",
+  "/system32/config/security",
+];
 
-  // Read-specific denied paths (with wildcard support and home-dir expansion)
+function matchesReadDenyPatterns(candidates: readonly string[], config: Readonly<DeniedPathsConfig>): boolean {
   for (const denied of config.denied_read_paths) {
     const deniedForms = new Set<string>([
       normalizePathForDeniedCheck(denied),
@@ -250,7 +321,6 @@ export function isSensitivePath(filePath: string): boolean {
 
     for (const normDenied of deniedForms) {
       if (normDenied.includes("*")) {
-        // Simple wildcard match: split on *, check prefix + suffix
         const parts = normDenied.split("*");
         if (parts.length === 2) {
           const [prefix, suffix] = parts;
@@ -277,7 +347,6 @@ export function isSensitivePath(filePath: string): boolean {
     }
   }
 
-  // File extension patterns (use normalized path so trailing slashes or `/.` cannot hide filenames)
   const primary = candidates[0];
   const filename = primary.split("/").pop() ?? primary;
   const filenameLower = filename.toLowerCase();
@@ -288,7 +357,6 @@ export function isSensitivePath(filePath: string): boolean {
     }
   }
 
-  // Filename patterns
   for (const name of config.denied_read_filenames) {
     if (filenameLower === name.toLowerCase()) {
       return true;
@@ -296,4 +364,46 @@ export function isSensitivePath(filePath: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Returns true if the path references credential/secret files or credential OS
+ * databases without flagging benign OS roots or standard system binaries.
+ * Used strictly for read-only stat checks (`CHECK_FILE`, `CHECK_DISK`,
+ * `CHECK_PERMISSION`).
+ */
+export function isSensitiveStatPath(filePath: string): boolean {
+  const config = getDeniedPathsConfig();
+  const candidates = deniedPathCandidates(filePath);
+  if (matchesReadDenyPatterns(candidates, config)) {
+    return true;
+  }
+  for (const c of candidates) {
+    if (CREDENTIAL_SYSTEM_PREFIXES.some((p) => c === p || c.startsWith(p + "/"))) {
+      return true;
+    }
+    if (
+      CREDENTIAL_WINDOWS_HIVE_SUFFIXES.some(
+        (hive) => c.endsWith(hive) || c.includes(hive + "/"),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if the path is sensitive for read operations.
+ * Checks the base deny list plus read-specific paths, extensions, and filenames.
+ */
+export function isSensitivePath(filePath: string): boolean {
+  // Base deny list
+  if (isDeniedPath(filePath)) {
+    return true;
+  }
+
+  const config = getDeniedPathsConfig();
+  const candidates = deniedPathCandidates(filePath);
+  return matchesReadDenyPatterns(candidates, config);
 }

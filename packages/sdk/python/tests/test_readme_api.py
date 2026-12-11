@@ -1,7 +1,7 @@
 """Deterministic parity tests verifying `packages/sdk/python/README.md`
 matches the actual exported API of `justfixit` and that its documented
 constructor and sync/async workflow execute cleanly against a deterministic
-HTTP stub (`BUG-061` / `justfixit-cloud-ce#15`).
+HTTP stub.
 """
 
 from __future__ import annotations

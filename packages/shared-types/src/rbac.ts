@@ -1,5 +1,5 @@
 /**
- * Canonical Role-Based Access Control (RBAC) Model (`FEAT-009`).
+ * Canonical Role-Based Access Control (RBAC) Model.
  *
  * Single source of truth shared between the Repair Intelligence API (enforcement)
  * and the web dashboard UI (role-aware navigation & route guards).

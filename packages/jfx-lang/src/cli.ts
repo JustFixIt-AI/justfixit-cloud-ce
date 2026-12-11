@@ -8,7 +8,7 @@
  *      or `jfx --dry-run <fixture.json>` validates schema/operations, checks
  *      `signatures.content_hash` integrity whenever declared, prints the
  *      execution plan, and performs zero system mutations.
- *   2. Real execution requires ALL THREE gates in order BEFORE printing
+ *   2. Real execution requires ALL FIVE gates in order BEFORE printing
  *      `Mode: REAL` or constructing an executor:
  *      (a) explicit `--execute` flag (cannot be combined with `--dry-run`),
  *      (b) schema & zero-shell JFX vocabulary validation (`validatePackage` +
@@ -18,10 +18,13 @@
  *          `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled trust root
  *          `config/trust/jfx-production-public-key.hex`), supporting Hybrid v2
  *          (`ML-DSA-87 + ECDSA P-384` via `@justfixit/signing`) and Ed25519 v1
- *          (`.hex`, SPKI `.pem`, or inline 64-hex), AND
+ *          (`.hex`, SPKI `.pem`, or inline 64-hex),
  *      (d) explicit interactive human confirmation (`"yes"` on a TTY, or an
  *          injected confirmation hook in tests). Non-interactive stdin fails
- *          closed without executing.
+ *          closed without executing, AND
+ *      (e) a verified pre-execution system snapshot (`createPreExecutionSnapshot`,
+ *          or an injected `createSnapshot` hook in tests) — if snapshot creation
+ *          fails, execution aborts fail-closed with zero executor calls.
  *   3. `jfx keygen`, `jfx sign`, and `jfx verify` use pure `node:crypto`
  *      Ed25519 operations (zero `openssl` dependency — works identically on
  *      stock macOS, Linux, and Windows).
@@ -77,6 +80,11 @@ import {
   MAX_CONVERTER_SCRIPT_BYTES,
   type ScriptLanguage,
 } from "./converter.js";
+import {
+  createPreExecutionSnapshot,
+  type PreExecutionSnapshot,
+  type SnapshotProvider,
+} from "./snapshot.js";
 
 // ── Constants & Types ────────────────────────────────────────────
 
@@ -126,6 +134,11 @@ export interface CliDeps {
   confirm?: (pkg: JfxPackage) => Promise<boolean> | boolean;
   /** Executor factory override for deterministic unit testing. */
   createExecutor?: (opts: { verbose: boolean; skipElevated: boolean }) => CommandExecutor;
+  /**
+   * Pre-execution snapshot provider override for deterministic testing or custom
+   * OS snapshot integration. Defaults to {@link createPreExecutionSnapshot}.
+   */
+  createSnapshot?: SnapshotProvider;
   /** Override bundled trust root lookup paths for deterministic unit testing. */
   defaultTrustRootPaths?: readonly string[];
 }
@@ -1244,8 +1257,8 @@ function printPackageHeader(
  * Default mode is dry-run and never mutates the host (verifying any declared
  * `signatures.content_hash` against the canonical body). Real execution
  * (`--execute`) enforces package validation, fail-closed signature verification,
- * and explicit interactive human confirmation before printing `Mode: REAL` or
- * invoking any executor.
+ * explicit interactive human confirmation, and a fail-closed pre-execution
+ * snapshot before printing `Mode: REAL` or invoking any executor.
  */
 export async function runCli(
   argv: readonly string[],
@@ -1414,6 +1427,37 @@ export async function runCli(
     stderr("Execution cancelled: explicit human confirmation was not granted.");
     return 1;
   }
+
+  // ── Real execution gate 4: Mandatory pre-execution snapshot (fail-closed) ──
+
+  const snapshotProvider: SnapshotProvider =
+    deps.createSnapshot ??
+    ((targetPkg: JfxPackage) =>
+      createPreExecutionSnapshot(targetPkg, { platform: detectedPlatform }));
+
+  let snapshot: PreExecutionSnapshot;
+  try {
+    snapshot = await snapshotProvider(pkg);
+  } catch (err) {
+    stderr(
+      `Execution rejected: pre-execution snapshot failed (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return 1;
+  }
+
+  if (
+    !snapshot ||
+    typeof snapshot.id !== "string" ||
+    snapshot.id.trim().length === 0 ||
+    typeof snapshot.backupDir !== "string" ||
+    snapshot.backupDir.trim().length === 0
+  ) {
+    stderr("Execution rejected: pre-execution snapshot returned an invalid snapshot record.");
+    return 1;
+  }
+
+  stdout(`Snapshot created: ${snapshot.id} (${snapshot.method}, ${snapshot.backupDir})`);
+  stdout("");
 
   // ── Real execution (print Mode: REAL ONLY AFTER all gates pass — `justfixit-jfx#14`) ──
 

@@ -1,5 +1,5 @@
 /**
- * IPP / mDNS Network Printer & Scanner `ExecutionAgent` Plugin (`FEAT-031` / `ADR-023` §2.2).
+ * IPP / mDNS Network Printer & Scanner `ExecutionAgent` Plugin (`ADR-023` §2.2).
  *
  * Manages LAN network printers and multifunction scanners over an injected
  * IPP/IPPS + mDNS transport adapter.

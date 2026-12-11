@@ -633,4 +633,63 @@ describe("variable capture and substitution", () => {
     // CHECK_FILE for IF condition = 1 executor call (LOG is handled internally)
     expect(calls.length).toBe(1);
   });
+
+  it("handles on_fail: SKIP by emitting a skip event and continuing without aborting", async () => {
+    const events: StepEvent[] = [];
+    const interpreter = createInterpreter({
+      platform: "windows",
+      executor: async (cmd) => {
+        if (cmd.executable === "sc.exe" && cmd.args.includes("OptionalSvc")) {
+          return { exitCode: 1, stdout: "", stderr: "not installed" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      onStep: (ev) => events.push(ev),
+    });
+
+    const pkg = makePackage([
+      { step: 1, op: "RESTART_SERVICE OptionalSvc", on_fail: "SKIP" as never },
+      { step: 2, op: "FLUSH_DNS", on_fail: "ABORT" },
+    ]);
+
+    const result = await interpreter.execute(pkg);
+    expect(result.outcome).toBe("success");
+    expect(result.steps_completed).toBe(1);
+    expect(events.some((e) => e.kind === "skip" && e.stepNumber === 1)).toBe(true);
+    expect(events.some((e) => e.kind === "success" && e.stepNumber === 2)).toBe(true);
+  });
+
+  it("executes paired STOP_SERVICE/START_SERVICE cryptsvc while blocking unpaired STOP_SERVICE cryptsvc", async () => {
+    const interpreter = createInterpreter({
+      platform: "windows",
+      executor: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+
+    const pairedPkg = makePackage(
+      [
+        { step: 1, op: "STOP_SERVICE 'cryptSvc'", on_fail: "ABORT" },
+        { step: 2, op: "START_SERVICE 'cryptsvc'", on_fail: "ABORT" },
+      ],
+      {
+        rollback: {
+          steps: [{ step: 1, op: "START_SERVICE 'cryptsvc'", on_fail: "LOG_WARNING" }],
+        },
+      },
+    );
+    const pairedRes = await interpreter.execute(pairedPkg);
+    expect(pairedRes.outcome).toBe("success");
+    expect(pairedRes.steps_completed).toBe(2);
+
+    const unpairedPkg = makePackage(
+      [{ step: 1, op: "STOP_SERVICE 'cryptSvc'", on_fail: "ABORT" }],
+      {
+        rollback: {
+          steps: [{ step: 1, op: "START_SERVICE 'wuauserv'", on_fail: "LOG_WARNING" }],
+        },
+      },
+    );
+    const unpairedRes = await interpreter.execute(unpairedPkg);
+    expect(unpairedRes.outcome).toBe("failure");
+    expect(unpairedRes.error).toMatch(/protected critical service/i);
+  });
 });

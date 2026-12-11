@@ -1,5 +1,5 @@
 /**
- * Pluggable `ExecutionAgent` Runtime Contract & IoT/Device Extension Vocabulary (`FEAT-026`).
+ * Pluggable `ExecutionAgent` Runtime Contract & IoT/Device Extension Vocabulary.
  *
  * Defines the formal capability declaration, MCP-discoverable agent card,
  * constrained IoT/device JFX extension operations, and `ExecutionAgent` runtime

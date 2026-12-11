@@ -1,5 +1,5 @@
 /**
- * JustFixIt Cloud Community Edition (CE) — Self-Hostable Management Server (`BUG-052`).
+ * JustFixIt Cloud Community Edition (CE) — Self-Hostable Management Server.
  *
  * Implements the core `/api/v1/*` contract for self-hosters using:
  *   - Local static signed `.jfx` catalog (`catalog.json`, `catalog.json.sig`,

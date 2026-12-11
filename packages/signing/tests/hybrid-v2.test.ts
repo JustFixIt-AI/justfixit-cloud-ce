@@ -276,7 +276,7 @@ describe("ADR-019 Phase 2: Hybrid v2 (ML-DSA-87 + ECDSA P-384 / SHA-384)", () =>
     ).toThrow();
   });
 
-  it("verifies FEAT-022 cross-language security-policy golden vector (v1 Ed25519 + v2 Hybrid) and rejects cross-domain replay", () => {
+  it("verifies cross-language security-policy golden vector (v1 Ed25519 + v2 Hybrid) and rejects cross-domain replay", () => {
     const fixture = loadSecurityPolicyGoldenFixture();
     expect(fixture.domain_v1).toBe(SECURITY_POLICY_SIG_DOMAIN_V1);
     expect(fixture.domain_v2).toBe(HYBRID_V2_DOMAINS.securityPolicy);

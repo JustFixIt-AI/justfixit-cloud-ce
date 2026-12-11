@@ -1,6 +1,6 @@
 /**
  * Cryptographic Single-Use `HMAC-SHA384` Consent Token Issuer & Verifier
- * for IoT `ExecutionAgent` Plugins (`BUG-054`).
+ * for IoT `ExecutionAgent` Plugins.
  *
  * Security invariants:
  * - Requires an explicit signing secret of `>= 32` bytes (fail-closed; no
@@ -146,7 +146,7 @@ function assertBoundedTtl(ttlMs: number): number {
 
 /**
  * Create a domain-separated `HMAC-SHA384` single-use IoT consent token issuer
- * and verifier (`BUG-054`).
+ * and verifier.
  */
 export function createConsentTokenIssuer(
   options: ConsentTokenIssuerOptions,

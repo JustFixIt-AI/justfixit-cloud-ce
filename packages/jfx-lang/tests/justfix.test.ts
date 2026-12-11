@@ -1,13 +1,14 @@
 /**
  * Deterministic unit tests for the `justfix` CLI (`packages/jfx-lang/src/justfix.ts`).
  *
- * Verifies `BUG-060` / `#116` fail-closed parity with `cli.ts`:
+ * Verifies fail-closed parity with `cli.ts`:
  * - Dry-run by default (`dryRun = true`) with zero side effects.
  * - Rejects `--auto-approve`, conflicting `--dry-run --execute`, and unknown flags.
  * - Never falls back to `fixtures/dev-trusted-pubkey.hex` outside explicit `--trusted-key`.
- * - Enforces schema validation, cryptographic signature verification, and explicit
- *   interactive confirmation (`"yes"` on a TTY; fails closed non-interactively)
- *   before printing `Mode: REAL` or constructing an executor.
+ * - Enforces schema validation, cryptographic signature verification, explicit
+ *   interactive confirmation (`"yes"` on a TTY; fails closed non-interactively),
+ *   and a fail-closed pre-execution snapshot before printing `Mode: REAL` or
+ *   constructing an executor.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -331,5 +332,136 @@ describe("justfix CLI fail-closed execution gates (#116)", () => {
     expect(out.join("\n")).toContain("Signature verified: Ed25519 v1");
     expect(out.join("\n")).toContain("Mode: REAL");
     expect(out.join("\n")).toContain("Fixed!");
+  });
+
+  it("aborts fail-closed with zero executor calls when pre-execution snapshot throws", async () => {
+    const dir = makeTempDir();
+    const { signed, publicKeyHex } = signFixture(buildFixturePackage());
+    writeFixture(dir, signed);
+    const { executed, factory, factorySpy } = createRecordingExecutor();
+    const snapshotSpy = vi.fn(async () => {
+      throw new Error("snapshot write denied");
+    });
+    const out: string[] = [];
+    const err: string[] = [];
+
+    const code = await runJustfix(["--execute", "--trusted-key", publicKeyHex, "dns is slow"], {
+      platform: "macos",
+      fixturesDir: dir,
+      diagnose: mockDiagnosis(signed.package_id),
+      stdout: (l) => out.push(l),
+      stderr: (l) => err.push(l),
+      confirm: () => true,
+      createSnapshot: snapshotSpy,
+      createExecutor: factory,
+      env: {},
+    });
+
+    expect(code).toBe(1);
+    expect(snapshotSpy).toHaveBeenCalledTimes(1);
+    expect(err.join("\n")).toContain("pre-execution snapshot failed");
+    expect(err.join("\n")).toContain("snapshot write denied");
+    expect(out.join("\n")).not.toContain("Mode: REAL");
+    expect(factorySpy).not.toHaveBeenCalled();
+    expect(executed).toEqual([]);
+  });
+
+  it("completes pre-execution snapshot strictly before the first executor call", async () => {
+    const dir = makeTempDir();
+    const { signed, publicKeyHex } = signFixture(buildFixturePackage());
+    writeFixture(dir, signed);
+    const callOrder: string[] = [];
+    const out: string[] = [];
+
+    const code = await runJustfix(["--execute", "--trusted-key", publicKeyHex, "dns is slow"], {
+      platform: "macos",
+      fixturesDir: dir,
+      diagnose: mockDiagnosis(signed.package_id),
+      stdout: (l) => out.push(l),
+      stderr: () => {},
+      confirm: () => {
+        callOrder.push("confirm");
+        return true;
+      },
+      createSnapshot: async () => {
+        callOrder.push("snapshot:start");
+        await Promise.resolve();
+        callOrder.push("snapshot:done");
+        return {
+          id: "snap-justfix-order-1",
+          createdAt: new Date().toISOString(),
+          platform: "macos",
+          backupDir: join(dir, "snap-justfix-order-1"),
+          capturedResources: [],
+          method: "custom",
+        };
+      },
+      createExecutor: () => async () => {
+        callOrder.push("executor");
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+      env: {},
+    });
+
+    expect(code).toBe(0);
+    expect(callOrder[0]).toBe("confirm");
+    expect(callOrder[1]).toBe("snapshot:start");
+    expect(callOrder[2]).toBe("snapshot:done");
+    expect(callOrder[3]).toBe("executor");
+    expect(out.join("\n")).toContain("Snapshot created: snap-justfix-order-1");
+  });
+
+  it("never invokes createSnapshot in dry-run mode", async () => {
+    const dir = makeTempDir();
+    const pkg = buildFixturePackage();
+    writeFixture(dir, pkg);
+    const snapshotSpy = vi.fn(async () => {
+      throw new Error("must not be called in dry-run");
+    });
+
+    const code = await runJustfix(["dns is slow"], {
+      platform: "macos",
+      fixturesDir: dir,
+      diagnose: mockDiagnosis(pkg.package_id),
+      stdout: () => {},
+      stderr: () => {},
+      createSnapshot: snapshotSpy,
+      env: {},
+    });
+
+    expect(code).toBe(0);
+    expect(snapshotSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects whitespace-only snapshot id or empty backupDir fail-closed with zero executor calls", async () => {
+    const dir = makeTempDir();
+    const { signed, publicKeyHex } = signFixture(buildFixturePackage());
+    writeFixture(dir, signed);
+    const { executed, factory, factorySpy } = createRecordingExecutor();
+    const err: string[] = [];
+
+    const code = await runJustfix(["--execute", "--trusted-key", publicKeyHex, "dns is slow"], {
+      platform: "macos",
+      fixturesDir: dir,
+      diagnose: mockDiagnosis(signed.package_id),
+      stdout: () => {},
+      stderr: (l) => err.push(l),
+      confirm: () => true,
+      createSnapshot: async () => ({
+        id: "   ",
+        createdAt: new Date().toISOString(),
+        platform: "macos",
+        backupDir: "",
+        capturedResources: [],
+        method: "custom",
+      }),
+      createExecutor: factory,
+      env: {},
+    });
+
+    expect(code).toBe(1);
+    expect(err.join("\n")).toContain("invalid snapshot record");
+    expect(factorySpy).not.toHaveBeenCalled();
+    expect(executed).toEqual([]);
   });
 });

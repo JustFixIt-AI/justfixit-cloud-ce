@@ -9,15 +9,39 @@
  */
 
 // ── Validator ──
-export { validatePackage } from "./validator.js";
+export {
+  validatePackage,
+  validateProvenance,
+  isDestructiveOperation,
+  isRestorativeOperation,
+  isPairedCryptsvcStopAllowed,
+  isPackagePairedCryptsvcStopAllowed,
+  MAX_STEPS,
+  MAX_OPERATION_LENGTH,
+} from "./validator.js";
 export type { PackageValidationResult, PackageValidationError } from "./validator.js";
 
 // ── Parser ──
-export { parseOperation, validateOperation, parseAndValidate } from "./parser.js";
-export type { JFXOperation, ValidationResult, OnFail } from "./parser.js";
+export {
+  parseOperation,
+  validateOperation,
+  validateConditionExpression,
+  parseAndValidate,
+  VALID_ON_FAIL,
+  MIN_WAIT_SECONDS,
+  MAX_WAIT_SECONDS,
+} from "./parser.js";
+export type {
+  JFXOperation,
+  ValidationResult,
+  ValidateOperationOptions,
+  OnFail,
+} from "./parser.js";
 
 // ── Signature verification (Ed25519 v1 + Hybrid ML-DSA-87/P-384 v2) ──
 export {
+  assertSafeJcsJsonText,
+  assertSafeJcsValue,
   computeCanonicalPackageBytes,
   computeContentHash,
   computeCanonicalContentHashSha384,
@@ -85,12 +109,21 @@ export type {
   FixtureCatalogReport,
 } from "./fixture-catalog.js";
 
-// ── Safety config & strict system-tool argv validation (BUG-003 / BUG-014) ──
+// ── Safety config & strict system-tool argv validation ──
 export { isSensitivePath, loadDeniedPathsConfig, resetDeniedPathsConfig } from "./parser.js";
 export type { DeniedPathsConfig } from "./parser.js";
 export {
   validateSystemToolArgs,
   expandSystemToolArgs,
+  isBlockedSystemdTargetUnit,
+  isCriticalService,
+  isCriticalProcess,
+  isBlockedMutatingRegistryKey,
+  validateMutatingWindowsRegistryPath,
+  validatePathAscii,
+  validatePathLength,
+  MAX_PATH_LENGTH,
+  MIN_DELETE_REGISTRY_SEGMENTS,
 } from "./platform/validate.js";
 export type { SystemToolArgPolicyOptions } from "./platform/validate.js";
 
@@ -110,3 +143,20 @@ export type {
   ScriptLanguage,
   UnsupportedScriptLine,
 } from "./converter.js";
+
+// ── Pre-execution snapshots ──
+export {
+  createPreExecutionSnapshot,
+  extractSnapshotTargetPaths,
+  DEFAULT_SNAPSHOT_MAX_FILE_BYTES,
+  DEFAULT_SNAPSHOT_MAX_TOTAL_BYTES,
+} from "./snapshot.js";
+export type {
+  CreateSnapshotOptions,
+  PreExecutionSnapshot,
+  SnapshotDirectoryEntry,
+  SnapshotFileEntry,
+  SnapshotManifest,
+  SnapshotMethod,
+  SnapshotProvider,
+} from "./snapshot.js";

@@ -262,7 +262,7 @@ export interface ClientConfig {
   /**
    * Explicit API base URL (e.g. `"http://127.0.0.1:8080"` or your self-hosted
    * Cloud CE URL). Required unless `baseUrl`, `JUSTFIXIT_API_URL`, or
-   * `allowHostedDefault`/`allow_hosted_default: true` is provided (`BUG-054`).
+   * `allowHostedDefault`/`allow_hosted_default: true` is provided.
    */
   base_url?: string;
   /** CamelCase alias for `base_url`. */

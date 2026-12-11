@@ -1,5 +1,5 @@
 /**
- * JustFixItClient — main SDK client class (`BUG-054`).
+ * JustFixItClient — main SDK client class.
  *
  * Provides typed methods for all justfixit.AI REST API endpoints
  * with automatic retry, exponential backoff, timeout, and logging.

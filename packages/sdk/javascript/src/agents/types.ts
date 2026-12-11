@@ -1,5 +1,5 @@
 /**
- * Pluggable IoT / Device `ExecutionAgent` Contract Types & Constrained Vocabulary (`FEAT-031` / `ADR-023`).
+ * Pluggable IoT / Device `ExecutionAgent` Contract Types & Constrained Vocabulary (`ADR-023`).
  *
  * Structurally mirrors `@justfixit/shared-types/src/execution-agent.ts` so the
  * standalone `@justfixit/sdk` package stays zero-workspace-dependency while
@@ -71,7 +71,7 @@ export interface DeviceJfxOperationDefinition {
 
 /**
  * Constrained IoT / device JFX vocabulary extensions aligned with
- * `@justfixit/shared-types` `IOT_DEVICE_JFX_OPS` (`FEAT-026` + `FEAT-031` / `ADR-023`).
+ * `@justfixit/shared-types` `IOT_DEVICE_JFX_OPS`.
  */
 export const IOT_DEVICE_JFX_OPS: Readonly<Record<string, DeviceJfxOperationDefinition>> =
   Object.freeze({
@@ -452,7 +452,7 @@ export interface BaseIoTAgentOptions {
   /**
    * Persistent snapshot store (`FileSnapshotStore` or custom `SnapshotStore`).
    * Mutating executions fail closed unless either `snapshotStore` is provided
-   * OR `allowEphemeralSnapshots: true` is explicitly opted in for dev/tests (`BUG-054`).
+   * OR `allowEphemeralSnapshots: true` is explicitly opted in for dev/tests.
    */
   snapshotStore?: SnapshotStore<unknown>;
   /**
@@ -462,7 +462,7 @@ export interface BaseIoTAgentOptions {
   allowEphemeralSnapshots?: boolean;
   /**
    * Shared HMAC secret (`>= 32` bytes) for verifying cryptographic single-use
-   * `HMAC-SHA384` consent tokens bound to `(package_id, target_id)` (`BUG-054`).
+   * `HMAC-SHA384` consent tokens bound to `(package_id, target_id)`.
    * Required for live (`dry_run !== true`) execution unless `verifyConsentToken`
    * is supplied.
    */
@@ -476,7 +476,7 @@ export interface BaseIoTAgentOptions {
     context: ConsentVerificationContext,
   ) => Promise<boolean> | boolean;
   /**
-   * Pluggable DNS/mDNS hostname resolver for `.local` LAN targets (`BUG-054`).
+   * Pluggable DNS/mDNS hostname resolver for `.local` LAN targets.
    * Defaults to Node's `dns.lookup(..., { all: true })` with strict RFC1918/ULA
    * validation and single-lookup IP pinning.
    */

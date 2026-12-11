@@ -53,6 +53,18 @@ const MAX_PORT = 65535;
 /** Maximum wait duration in seconds for `WAIT` / `WAIT_FOR_PROCESS`. */
 const MAX_WAIT_SECONDS = 3600;
 
+/** Maximum allowed filesystem or registry path length (matches Linux PATH_MAX and Rust validator). */
+export const MAX_PATH_LENGTH = 4096;
+
+/** Minimum forensic retention floor for `journalctl --vacuum-time=` (7 days in seconds). */
+const MIN_JOURNALCTL_VACUUM_SECONDS = 7 * 86_400;
+
+/** Minimum forensic retention floor for `journalctl --vacuum-size=` (100 MB in bytes). */
+const MIN_JOURNALCTL_VACUUM_BYTES = 100_000_000;
+
+/** Minimum path segments (`HIVE\Sub1\Sub2`) required for `DELETE_REGISTRY`. */
+export const MIN_DELETE_REGISTRY_SEGMENTS = 3;
+
 /** Maximum expanded argv length for `RUN_SYSTEM_TOOL`. */
 const MAX_SYSTEM_TOOL_ARGS = 16;
 
@@ -267,6 +279,278 @@ const SENSITIVE_WINDOWS_REGISTRY_PREFIXES = [
   "HKEY_LOCAL_MACHINE\\SECURITY",
 ];
 
+/**
+ * Unconditionally security-critical OS and endpoint-protection services that
+ * must never be stopped or disabled (`STOP_SERVICE`, `DISABLE_SERVICE`,
+ * `systemctl stop/disable`). Matched case-insensitively after stripping
+ * optional `system/` prefix and `.service` suffix.
+ */
+export const UNCONDITIONALLY_CRITICAL_SERVICES: ReadonlySet<string> = new Set([
+  "windefend",
+  "mpssvc",
+  "wscsvc",
+  "securityhealthservice",
+  "sense",
+  "bdefender",
+  "samss",
+  "lsass",
+  "eventlog",
+  "rpcss",
+  "dcomlaunch",
+  "plugplay",
+  "lsm",
+  "trustedinstaller",
+  "com.apple.endpointsecurity",
+  "com.apple.securityd",
+  "com.apple.trustd",
+  "sshd",
+  "ssh",
+  "systemd-journald",
+  "auditd",
+  "firewalld",
+  "ufw",
+  "apparmor",
+  "justfixit-agent",
+  "justfixit-helper",
+  "iptables",
+  "nftables",
+  "dbus",
+]);
+
+/**
+ * Windows Cryptographic Services (`cryptsvc`): unconditionally blocked for
+ * `DISABLE_SERVICE`, and blocked for `STOP_SERVICE` unless paired with a
+ * matching `START_SERVICE` / `RESTART_SERVICE` in both execution and rollback.
+ */
+export const CRYPTSVC_SERVICE = "cryptsvc";
+
+/** Complete set of security-critical services (unconditional + `cryptsvc`). */
+export const CRITICAL_SERVICES: ReadonlySet<string> = new Set([
+  ...UNCONDITIONALLY_CRITICAL_SERVICES,
+  CRYPTSVC_SERVICE,
+]);
+
+/**
+ * Security-critical OS and endpoint-protection processes that must never be
+ * terminated via `KILL_PROCESS` or `STOP_PROCESS`. Matched case-insensitively
+ * with or without `.exe`.
+ */
+export const CRITICAL_PROCESSES: ReadonlySet<string> = new Set([
+  "csrss",
+  "lsass",
+  "smss",
+  "wininit",
+  "winlogon",
+  "services",
+  "svchost",
+  "system",
+  "ntoskrnl",
+  "msmpeng",
+  "nissrv",
+  "securityhealthservice",
+  "launchd",
+  "kernel_task",
+  "windowserver",
+  "securityd",
+  "systemd",
+  "init",
+  "sshd",
+  "auditd",
+]);
+
+/**
+ * Persistence and security-critical Windows registry key/value patterns blocked
+ * for `SET_REGISTRY` and `DELETE_REGISTRY` (case-insensitive segment match).
+ */
+export const BLOCKED_MUTATING_REGISTRY_PATTERNS: readonly string[] = [
+  "currentversion\\run",
+  "currentversion\\runonce",
+  "currentversion\\runservices",
+  "currentversion\\runservicesonce",
+  "winlogon",
+  "image file execution options",
+  "appinit_dlls",
+  "policies\\explorer\\run",
+  "services\\windefend",
+  "services\\mpssvc",
+  "services\\securityhealthservice",
+  "windows defender\\exclusions",
+  "\\sam",
+  "\\security",
+  "bcd00000000",
+  "\\lsa",
+  "safeboot",
+];
+
+/** Normalizes a service name for critical-service denylist checks. */
+export function normalizeServiceNameForPolicy(name: string): string {
+  let norm = name.trim().toLowerCase();
+  if (norm.startsWith("system/")) {
+    norm = norm.slice("system/".length);
+  }
+  if (norm.endsWith(".service")) {
+    norm = norm.slice(0, -".service".length);
+  }
+  return norm;
+}
+
+/** Returns true if `name` is an unconditionally blocked critical service. */
+export function isUnconditionallyCriticalService(name: string): boolean {
+  return UNCONDITIONALLY_CRITICAL_SERVICES.has(normalizeServiceNameForPolicy(name));
+}
+
+/** Returns true if `name` refers to Windows `cryptsvc`. */
+export function isCryptsvcService(name: string): boolean {
+  return normalizeServiceNameForPolicy(name) === CRYPTSVC_SERVICE;
+}
+
+/** Returns true if `name` is any security-critical service (including `cryptsvc`). */
+export function isCriticalService(name: string): boolean {
+  return CRITICAL_SERVICES.has(normalizeServiceNameForPolicy(name));
+}
+
+/** Returns true if `name` is a security-critical OS or endpoint-protection process. */
+export function isCriticalProcess(name: string): boolean {
+  const norm = name.trim().toLowerCase().replace(/\.exe$/, "");
+  return CRITICAL_PROCESSES.has(norm);
+}
+
+/**
+ * Returns true if `unit` is a systemd `.target` unit (e.g., `poweroff.target`,
+ * `reboot.target`, `rescue.target`, `emergency.target`), which must never be
+ * mutated via `systemctl` or typed service operations.
+ */
+export function isBlockedSystemdTargetUnit(unit: string): boolean {
+  return unit.trim().toLowerCase().endsWith(".target");
+}
+
+/**
+ * Returns true if a Windows registry key path (or combined `keyPath\\valueName`)
+ * targets a persistence or security-critical subtree blocked for mutation.
+ */
+export function isBlockedMutatingRegistryKey(regPath: string, valueName?: string): boolean {
+  const normKey = regPath
+    .trim()
+    .replace(/[\\/]+/g, "\\")
+    .replace(/\\+$/, "")
+    .toLowerCase();
+  const candidates = [normKey];
+  if (typeof valueName === "string" && valueName.trim().length > 0) {
+    const normVal = valueName
+      .trim()
+      .replace(/[\\/]+/g, "\\")
+      .replace(/^\\+|\\+$/g, "")
+      .toLowerCase();
+    candidates.push(`${normKey}\\${normVal}`);
+  }
+  return BLOCKED_MUTATING_REGISTRY_PATTERNS.some((pattern) => {
+    const seg = pattern.startsWith("\\") ? pattern : `\\${pattern}`;
+    return candidates.some((c) => c.endsWith(seg) || c.includes(`${seg}\\`));
+  });
+}
+
+/**
+ * Validates that a filesystem or registry path contains only ASCII characters
+ * (prevents Unicode homoglyph bypasses such as Cyrillic `е` in `/еtc/passwd`).
+ *
+ * @param val - Raw path string.
+ * @throws {Error} If any code unit is non-ASCII (`> 0x7f`).
+ */
+export function validatePathAscii(val: string): void {
+  for (let i = 0; i < val.length; i++) {
+    if (val.charCodeAt(i) > 0x7f) {
+      throw new Error(`Path contains non-ASCII characters (potential homoglyph): "${val}"`);
+    }
+  }
+}
+
+/**
+ * Validates that a path does not exceed `MAX_PATH_LENGTH` (`4096` characters).
+ *
+ * @param val - Raw path string.
+ * @throws {Error} If length exceeds `MAX_PATH_LENGTH`.
+ */
+export function validatePathLength(val: string): void {
+  if (val.length > MAX_PATH_LENGTH) {
+    throw new Error(`Path exceeds maximum length of ${MAX_PATH_LENGTH} characters`);
+  }
+}
+
+/**
+ * Parses a `journalctl --vacuum-time=` duration value into seconds and returns
+ * `null` if malformed. Enforces an explicit unit suffix matching systemd
+ * time-span units.
+ */
+function parseJournalctlVacuumSeconds(raw: string): number | null {
+  const match = /^(\d+)(s|m|min|h|d|day|days|w|week|weeks|month|months|y|year|years)$/.exec(raw);
+  if (!match) {
+    return null;
+  }
+  const amount = Number(match[1]);
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    return null;
+  }
+  const unit = match[2];
+  let multiplier: number;
+  switch (unit) {
+    case "s":
+      multiplier = 1;
+      break;
+    case "m":
+    case "min":
+      multiplier = 60;
+      break;
+    case "h":
+      multiplier = 3600;
+      break;
+    case "d":
+    case "day":
+    case "days":
+      multiplier = 86_400;
+      break;
+    case "w":
+    case "week":
+    case "weeks":
+      multiplier = 7 * 86_400;
+      break;
+    case "month":
+    case "months":
+      multiplier = 30 * 86_400;
+      break;
+    case "y":
+    case "year":
+    case "years":
+      multiplier = 365 * 86_400;
+      break;
+    default:
+      return null;
+  }
+  return amount * multiplier;
+}
+
+/**
+ * Parses a `journalctl --vacuum-size=` byte limit value and returns `null` if
+ * malformed. Uses conservative base-1000 multipliers so `100M` == `100_000_000`.
+ */
+function parseJournalctlVacuumBytes(raw: string): number | null {
+  const match = /^(\d+(?:\.\d{1,3})?)(b|k|m|g|t)$/.exec(raw);
+  if (!match) {
+    return null;
+  }
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return null;
+  }
+  const multipliers: Record<string, number> = {
+    b: 1,
+    k: 1_000,
+    m: 1_000_000,
+    g: 1_000_000_000,
+    t: 1_000_000_000_000,
+  };
+  return amount * multipliers[match[2]];
+}
+
 /** Returns true if a string contains any ASCII control character (`< 0x20` or `0x7f`). */
 export function hasControlChar(val: string): boolean {
   for (let i = 0; i < val.length; i++) {
@@ -381,7 +665,12 @@ export function validateReadonlyPathArg(val: string | undefined): string {
   if (typeof val !== "string" || val.length === 0 || val.startsWith("-") || hasControlChar(val)) {
     throw new Error(`Invalid path argument: "${val ?? ""}"`);
   }
-  return expandHomePrefix(val);
+  validatePathLength(val);
+  validatePathAscii(val);
+  const expanded = expandHomePrefix(val);
+  validatePathLength(expanded);
+  validatePathAscii(expanded);
+  return expanded;
 }
 
 /**
@@ -614,11 +903,14 @@ export function validateWindowsRegistryPath(val: string | undefined): string {
     val.trim() !== val ||
     val.startsWith("-") ||
     val.includes("..") ||
+    val.includes("/") ||
     val.includes("\\\\") ||
     hasControlChar(val)
   ) {
     throw new Error(`Invalid Windows registry path: "${val ?? ""}"`);
   }
+  validatePathLength(val);
+  validatePathAscii(val);
   const upper = val.toUpperCase();
   const matchedPrefix = [
     "HKLM\\",
@@ -635,9 +927,14 @@ export function validateWindowsRegistryPath(val: string | undefined): string {
   if (!matchedPrefix) {
     throw new Error(`Invalid Windows registry hive in path: "${val}"`);
   }
-  const subkey = val.slice(matchedPrefix.length).trim().replace(/^\\+|\\+$/g, "");
-  if (subkey.length === 0) {
+  const subkeyRaw = val.slice(matchedPrefix.length);
+  const subkeyTrimmed = subkeyRaw.trim().replace(/^\\+|\\+$/g, "");
+  if (subkeyTrimmed.length === 0) {
     throw new Error(`Windows registry path must include a non-empty subkey: "${val}"`);
+  }
+  const rawSegments = val.split("\\");
+  if (rawSegments.some((seg) => seg.trim().length === 0)) {
+    throw new Error(`Windows registry path contains empty or whitespace-only segment: "${val}"`);
   }
   if (
     SENSITIVE_WINDOWS_REGISTRY_PREFIXES.some(
@@ -647,6 +944,33 @@ export function validateWindowsRegistryPath(val: string | undefined): string {
     throw new Error(`Denied sensitive Windows registry hive: "${val}"`);
   }
   return val;
+}
+
+/**
+ * Validates a mutating Windows registry path (`SET_REGISTRY` / `DELETE_REGISTRY`).
+ *
+ * Enforces base hive/syntax/ASCII/length checks, blocks persistence and
+ * security-critical keys (`BLOCKED_MUTATING_REGISTRY_PATTERNS`), and requires
+ * `DELETE_REGISTRY` paths to have at least `MIN_DELETE_REGISTRY_SEGMENTS` (`3`)
+ * non-blank segments (`HIVE\Sub1\Sub2`) to prevent top-level hive deletion.
+ */
+export function validateMutatingWindowsRegistryPath(
+  val: string | undefined,
+  options: { isDelete?: boolean; valueName?: string } = {},
+): string {
+  const validated = validateWindowsRegistryPath(val);
+  if (isBlockedMutatingRegistryKey(validated, options.valueName)) {
+    throw new Error(`Denied persistence or security-critical Windows registry key: "${validated}"`);
+  }
+  if (options.isDelete) {
+    const segments = validated.split("\\").map((seg) => seg.trim());
+    if (segments.some((seg) => seg.length === 0) || segments.length < MIN_DELETE_REGISTRY_SEGMENTS) {
+      throw new Error(
+        `DELETE_REGISTRY requires at least ${MIN_DELETE_REGISTRY_SEGMENTS} non-empty path segments (HIVE\\Sub1\\Sub2): "${validated}"`,
+      );
+    }
+  }
+  return validated;
 }
 
 /**
@@ -854,18 +1178,37 @@ export function validateSystemToolArgs(
       break;
     }
     case "tmutil": {
-      // Exact allowlist matching Rust `command_whitelist.rs` (forbids `thinlocalsnapshots`, `delete`, `disable`).
-      const allowed = [
-        "listlocalsnapshots",
-        "status",
-        "localsnapshot",
-        "stopbackup",
-        "startbackup",
-      ];
-      if (!allowed.includes(first)) {
-        throw new Error(`Blocked non-allowlisted tmutil subcommand: "${args[0] ?? ""}"`);
+      // Exact subcommand + pinned trailing-argument policy matching Rust `command_whitelist.rs`
+      // (forbids `thinlocalsnapshots`, `delete`, `deletelocalsnapshots`, `disable`, arbitrary flags).
+      if (first === "status" || first === "localsnapshot" || first === "stopbackup") {
+        if (args.length !== 1) {
+          throw new Error(`Blocked extra arguments for tmutil ${args[0]}: "${args.join(" ")}"`);
+        }
+        break;
       }
-      break;
+      if (first === "listlocalsnapshots") {
+        const ok =
+          args.length === 1 ||
+          (args.length === 2 &&
+            (args[1] === "/" ||
+              (/^\/Volumes\/[A-Za-z0-9 ._-]{1,64}$/.test(args[1]) && !args[1].includes(".."))));
+        if (!ok) {
+          throw new Error(`Blocked non-allowlisted tmutil listlocalsnapshots arguments: "${args.join(" ")}"`);
+        }
+        break;
+      }
+      if (first === "startbackup") {
+        const allowedFlags = new Set(["--auto", "--block", "--rotation"]);
+        const seen = new Set<string>();
+        for (const flag of lowerArgs.slice(1)) {
+          if (!allowedFlags.has(flag) || seen.has(flag)) {
+            throw new Error(`Blocked non-allowlisted tmutil startbackup flag: "${flag}"`);
+          }
+          seen.add(flag);
+        }
+        break;
+      }
+      throw new Error(`Blocked non-allowlisted tmutil subcommand: "${args[0] ?? ""}"`);
     }
     case "nvram": {
       // Exact allowlist matching Rust `command_whitelist.rs`: read-only inspection only.
@@ -1134,6 +1477,12 @@ export function validateSystemToolArgs(
             continue;
           }
           if (isSafeUnit(arg)) {
+            if (!isReadonly && isBlockedSystemdTargetUnit(arg)) {
+              throw new Error(`Blocked systemd .target unit in mutating systemctl ${first}: "${arg}"`);
+            }
+            if ((first === "stop" || first === "disable") && isCriticalService(arg)) {
+              throw new Error(`Blocked critical service target in systemctl ${first}: "${arg}"`);
+            }
             units += 1;
           } else {
             valid = false;
@@ -1255,9 +1604,12 @@ export function validateSystemToolArgs(
       break;
     }
     case "journalctl": {
-      // 1:1 with Rust `command_whitelist.rs` `journalctl` arm (vacuum + read-only flags).
+      // Read-only inspection flags plus forensic-safe vacuum retention floors:
+      // `--vacuum-time >= 7d` and `--vacuum-size >= 100M` (inline `=` syntax only).
+      // Blocks `--vacuum-files`, `--rotate`, `--flush`, `--relinquish-var`, and
+      // separate-argument vacuum flags.
       if (args.length === 0) {
-        throw new Error("journalctl requires explicit safe inspection or vacuum flags");
+        throw new Error("journalctl requires explicit safe inspection or bounded vacuum flags");
       }
       const noValueFlags = new Set([
         "--no-pager",
@@ -1297,16 +1649,22 @@ export function validateSystemToolArgs(
         const lower = lowerArgs[idx];
         if (lower.startsWith("--vacuum-time=")) {
           const val = lower.slice("--vacuum-time=".length);
-          if (!(val.length > 0 && val.length <= 16 && /^[a-z0-9.]+$/.test(val))) {
-            throw new Error(`journalctl --vacuum-time value "${arg}" is invalid`);
+          const seconds = parseJournalctlVacuumSeconds(val);
+          if (seconds === null || seconds < MIN_JOURNALCTL_VACUUM_SECONDS) {
+            throw new Error(
+              `journalctl --vacuum-time value "${arg}" violates minimum 7d forensic retention floor`,
+            );
           }
           idx += 1;
           continue;
         }
         if (lower.startsWith("--vacuum-size=")) {
           const val = lower.slice("--vacuum-size=".length);
-          if (!(val.length > 0 && val.length <= 16 && /^[a-z0-9]+$/.test(val))) {
-            throw new Error(`journalctl --vacuum-size value "${arg}" is invalid`);
+          const bytes = parseJournalctlVacuumBytes(val);
+          if (bytes === null || bytes < MIN_JOURNALCTL_VACUUM_BYTES) {
+            throw new Error(
+              `journalctl --vacuum-size value "${arg}" violates minimum 100M forensic retention floor`,
+            );
           }
           idx += 1;
           continue;

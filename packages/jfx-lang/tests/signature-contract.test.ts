@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { computeContentHash } from "../src/signature-contract.js";
+import {
+  assertSafeJcsJsonText,
+  assertSafeJcsValue,
+  computeCanonicalPackageBytes,
+  computeContentHash,
+} from "../src/signature-contract.js";
+import { verifyContentHash } from "../src/signature.js";
 
 describe("computeContentHash", () => {
   it("is sha256:<64hex>, excludes the signatures block, and is key-order stable", () => {
@@ -106,5 +112,75 @@ describe("verifyPackage", () => {
   it("hard-rejects a non-ed25519 signature_format (no algorithm agility)", () => {
     const p = signedPkg(priv); p.signatures.signature_format = "rsa-sha256";
     expect(verifyPackage(p, pub).valid).toBe(false);
+  });
+});
+
+describe("RFC 8785 (JCS) canonicalization hardening", () => {
+  it("orders astral-plane keys by UTF-16 code units (U+10000 before U+FFFF)", () => {
+    const obj = { "\ud800\udc00": 1, "\uffff": 2, a: 3 };
+    const canonical = computeCanonicalPackageBytes(obj).toString("utf8");
+    expect(canonical).toBe('{"a":3,"\ud800\udc00":1,"\uffff":2}');
+  });
+
+  it("rejects unsafe integer literals exceeding 2^53 - 1 in raw JSON text before JSON.parse rounds them", () => {
+    const rawJson = '{"a":9007199254740993}';
+    expect(() => assertSafeJcsJsonText(rawJson)).toThrow(/unsafe integer/i);
+    expect(() => computeCanonicalPackageBytes(rawJson)).toThrow(/unsafe integer/i);
+    expect(() => computeCanonicalPackageBytes('{"a":-9007199254740993}')).toThrow(/unsafe integer/i);
+    // Boundary safe integers (±9007199254740991) are accepted
+    expect(computeCanonicalPackageBytes('{"a":9007199254740991}').toString("utf8")).toBe(
+      '{"a":9007199254740991}',
+    );
+    expect(computeCanonicalPackageBytes('{"a":-9007199254740991}').toString("utf8")).toBe(
+      '{"a":-9007199254740991}',
+    );
+  });
+
+  it("rejects unsafe integers, non-finite numbers, and BigInt values on JS objects", () => {
+    const unsafeInt = Number.MAX_SAFE_INTEGER + 1;
+    expect(() => computeCanonicalPackageBytes({ a: unsafeInt })).toThrow(/unsafe integer/i);
+    expect(() => computeCanonicalPackageBytes({ a: Number("9007199254740993") })).toThrow(/unsafe integer/i);
+    expect(() => computeCanonicalPackageBytes({ a: Number.NaN })).toThrow(/non-finite/i);
+    expect(() => computeCanonicalPackageBytes({ a: Number.POSITIVE_INFINITY })).toThrow(/non-finite/i);
+    expect(() => assertSafeJcsValue({ a: 9007199254740993n })).toThrow(/BigInt/i);
+  });
+
+  it("rejects lone UTF-16 surrogates in both string values, object keys, and raw JSON text (literal and escaped)", () => {
+    expect(() => computeCanonicalPackageBytes({ msg: "\ud800" })).toThrow(/lone UTF-16 surrogate/i);
+    expect(() => computeCanonicalPackageBytes({ msg: "\udc00" })).toThrow(/lone UTF-16 surrogate/i);
+    expect(() => computeCanonicalPackageBytes({ "\ud800": 1 })).toThrow(/lone UTF-16 surrogate/i);
+    expect(() => assertSafeJcsJsonText('{"msg":"\\ud800"}')).toThrow(/lone UTF-16/i);
+    expect(() => assertSafeJcsJsonText('{"msg":"\\udc00"}')).toThrow(/lone UTF-16/i);
+    expect(() => assertSafeJcsJsonText('{"msg":"\ud800"}')).toThrow(/lone UTF-16/i);
+    expect(() => computeCanonicalPackageBytes('{"msg":"\\ud800"}')).toThrow(/lone UTF-16/i);
+    // Valid astral-plane surrogate pair escape is accepted
+    expect(() => assertSafeJcsJsonText('{"msg":"\\ud800\\udc00"}')).not.toThrow();
+  });
+
+  it("rejects objects with custom toJSON() methods and returns false from verifyContentHash on JCS errors", () => {
+    const sneaky = {
+      nested: {
+        toJSON() {
+          return "\ud800";
+        },
+      },
+    };
+    expect(() => computeCanonicalPackageBytes(sneaky)).toThrow(/toJSON/i);
+    expect(() => assertSafeJcsValue(sneaky)).toThrow(/toJSON/i);
+
+    const priv = "55".repeat(32);
+    const pkg = signedPkg(priv);
+    pkg.metadata.bad = "\ud800";
+    expect(verifyContentHash(pkg)).toBe(false);
+  });
+
+  it("returns invalid (without throwing) from verifyPackage when package contains unsafe JCS values", () => {
+    const priv = "44".repeat(32);
+    const pub = derivePublicKeyHex(priv);
+    const pkg = signedPkg(priv);
+    pkg.metadata.bad = "\ud800";
+    const res = verifyPackage(pkg, pub);
+    expect(res.valid).toBe(false);
+    expect(res.error).toMatch(/lone UTF-16 surrogate/i);
   });
 });

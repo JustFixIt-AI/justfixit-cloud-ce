@@ -1,6 +1,6 @@
 /**
  * Pluggable Durable Snapshot Persistence (`SnapshotStore` + `FileSnapshotStore`)
- * for IoT `ExecutionAgent` Plugins (`BUG-054`).
+ * for IoT `ExecutionAgent` Plugins.
  *
  * Security invariants:
  * - `FileSnapshotStore` creates its root directory with `0o700`, writes every

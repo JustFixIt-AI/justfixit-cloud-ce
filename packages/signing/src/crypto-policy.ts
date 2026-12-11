@@ -1,6 +1,6 @@
 /**
  * Cryptographic strength policy and algorithm-aware signature verification
- * helpers for `@justfixit/signing` (`ADR-019` / `FEAT-016`).
+ * helpers for `@justfixit/signing` (`ADR-019`).
  *
  * Responsibilities:
  *   - Enforce minimum asymmetric key strength (`>= 384-bit` ECC / `>= 3072-bit`
@@ -132,7 +132,7 @@ function resolveBitFloor(
 
 /**
  * Validate an asymmetric public key (or X.509 certificate PEM) against minimum
- * cryptographic strength policy (`ADR-019` / `FEAT-016`).
+ * cryptographic strength policy (`ADR-019`).
  *
  * Defaults to strict CNSA 2.0 / Dec-2026 thresholds (`minEccBits: 384`,
  * `minRsaBits: 3072`), rejecting standalone `P-256`, `Ed25519`, and `RSA-2048`

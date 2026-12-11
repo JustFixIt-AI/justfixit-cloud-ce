@@ -19,11 +19,47 @@ describe("System operations", () => {
     expect(validateOperation(op).valid).toBe(true);
   });
 
-  it("accepts all whitelisted system tools", () => {
+  it("accepts all whitelisted system tools with valid allowlisted arguments", () => {
+    const validArgsByTool: Record<string, string> = {
+      sfc: "/scannow",
+      dism: "/Online /Cleanup-Image /RestoreHealth",
+      chkdsk: "C: /scan",
+      chkntfs: "/x C:",
+      diskcleanup: "/d C: /sagerun:1",
+      cleanmgr: "/d C: /verylowdisk",
+      ipconfig: "/flushdns",
+      netsh: "winsock reset",
+      wsreset: "",
+      mpcmdrun: "-SignatureUpdate",
+      officeclicktorun: "scenario=Repair platform=x64 culture=en-us",
+      dscacheutil: "-flushcache",
+      tmutil: "status",
+      diskutil: "list",
+      sw_vers: "",
+      system_profiler: "SPHardwareDataType",
+      mdutil: "-s /",
+      softwareupdate: "-l",
+      networksetup: "-listallnetworkservices",
+      spctl: "--status",
+      purge: "",
+      nvram: "-p",
+      pmset: "-g",
+      socketfilterfw: "--getglobalstate",
+      systemsetup: "-gettimezone",
+      sntp: "time.apple.com",
+      fdesetup: "status",
+      defaults: "read com.apple.finder",
+      systemctl: "--failed",
+      journalctl: "--disk-usage",
+      lsblk: "-f",
+      uname: "-a",
+    };
     for (const tool of WHITELISTED_SYSTEM_TOOLS) {
-      const op = parseOperation(`RUN_SYSTEM_TOOL ${tool}`);
+      expect(validArgsByTool[tool], `missing valid sample args for ${tool}`).toBeDefined();
+      const suffix = validArgsByTool[tool] ? ` ${validArgsByTool[tool]}` : "";
+      const op = parseOperation(`RUN_SYSTEM_TOOL ${tool}${suffix}`);
       const result = validateOperation(op);
-      expect(result.valid).toBe(true);
+      expect(result.valid, `${tool}: ${result.errors.join("; ")}`).toBe(true);
     }
   });
 

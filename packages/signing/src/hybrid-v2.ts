@@ -1,6 +1,6 @@
 /**
  * Hybrid Post-Quantum (`ML-DSA-87` FIPS 204 + `ECDSA P-384` / `SHA-384`)
- * v2 dual-signature engine (`ADR-019` Phase 2 / `FEAT-016`).
+ * v2 dual-signature engine (`ADR-019` Phase 2).
  *
  * Responsibilities & security invariants:
  * - Zero external npm dependencies: uses Node.js built-in `node:crypto`
@@ -45,14 +45,14 @@ export const HYBRID_V2_DIGEST_ALG = "sha384" as const;
 /** Canonical envelope version number (`ADR-019` §3.2). */
 export const HYBRID_V2_SIG_VERSION = 2 as const;
 
-/** Strict domain-separation prefix for v1 Ed25519 remote security policy signatures (`FEAT-022`). */
+/** Strict domain-separation prefix for v1 Ed25519 remote security policy signatures. */
 export const SECURITY_POLICY_SIG_DOMAIN_V1 =
   "justfixit-security-policy-v1\n" as const;
 
 /** Maximum permitted UTF-8 byte length (256 KiB) for a signed `security_policy.toml` payload. */
 export const MAX_SECURITY_POLICY_BYTES = 256 * 1024;
 
-/** Strict domain-separation prefixes for all 6 v2 artifact classes (`ADR-019` §3.2 & `FEAT-022`). */
+/** Strict domain-separation prefixes for all 6 v2 artifact classes (`ADR-019` §3.2). */
 export const HYBRID_V2_DOMAINS = {
   jfx: "justfixit-jfx-v2\n",
   catalog: "justfixit-catalog-v2\n",
@@ -151,7 +151,7 @@ export function resolveHybridV2DomainPrefix(
 
 /**
  * Construct the canonical metadata-bound byte payload signed for
- * `GET /config/v1/security-policy.toml` (`FEAT-022`):
+ * `GET /config/v1/security-policy.toml`:
  *
  *   `{policy_version}\n{issued_at_unix}\n{expires_at_unix}\n` || `raw_toml_bytes`
  *
@@ -210,7 +210,7 @@ export function buildSecurityPolicySignedPayload(
 
 /**
  * Construct the exact v1 Ed25519 domain-separated signing input for
- * `GET /config/v1/security-policy.toml` (`FEAT-022`):
+ * `GET /config/v1/security-policy.toml`:
  *
  *   `justfixit-security-policy-v1\n` || `buildSecurityPolicySignedPayload(...)`
  *

@@ -16,7 +16,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check if a service is in a given status",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(status)\s+(.+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(status|running)\s+(.+)|(.+))$/ },
     producesVariable: false,
   },
   CHECK_PROCESS: {
@@ -25,7 +25,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check if a process is running",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(running)\s+(.+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(running|status)\s+(.+)|(.+))$/ },
     producesVariable: false,
   },
   CHECK_REGISTRY: {
@@ -34,7 +34,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows"],
     description: "Check if a registry key exists",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(exists)\s+(.+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(exists)\s+(.+)|(.+))$/ },
     producesVariable: false,
   },
   CHECK_FILE: {
@@ -43,7 +43,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check if a file exists",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(exists)\s+(.+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(exists)\s+(.+)|(.+))$/ },
     producesVariable: false,
   },
   CHECK_DISK: {
@@ -52,7 +52,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check disk space on a drive",
-    argSchema: { minArgs: 3, maxArgs: 3, pattern: /^(space)\s+(\S+)\s+(\d+)$/ },
+    argSchema: { minArgs: 2, maxArgs: 3, pattern: /^(space|free|used|total|usage)\s+(.+?)(?:\s+(\d+))?$/ },
     producesVariable: false,
   },
   CHECK_NETWORK: {
@@ -61,7 +61,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check network connectivity to a host",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(connectivity)\s+(.+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(connectivity|reachable|reachability|ping)\s+(.+)|(\S+))$/ },
     producesVariable: false,
   },
   CHECK_DNS: {
@@ -70,7 +70,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check if a domain resolves",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(resolves)\s+(.+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(resolves|resolve|lookup)\s+(.+)|(\S+))$/ },
     producesVariable: false,
   },
   CHECK_PORT: {
@@ -79,7 +79,7 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check if a port is open",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(open)\s+(\d+)$/ },
+    argSchema: { minArgs: 1, maxArgs: 2, pattern: /^(?:(open)\s+(\d+)|(\d+))$/ },
     producesVariable: false,
   },
   READ_REGISTRY: {
@@ -133,7 +133,11 @@ export const diagnosticOperations: Record<string, OperationDefinition> = {
     riskLevel: "low",
     platforms: ["windows", "macos", "linux"],
     description: "Check the permission of a file or directory",
-    argSchema: { minArgs: 2, maxArgs: 2, pattern: /^(readable|writable|executable)\s+(.+)$/ },
+    argSchema: {
+      minArgs: 1,
+      maxArgs: 2,
+      pattern: /^(?:(readable|writable|executable)\s+(.+)|(.+)\s+(readable|writable|executable)|(.+))$/,
+    },
     producesVariable: false,
   },
 };

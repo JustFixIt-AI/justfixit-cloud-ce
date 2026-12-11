@@ -2,7 +2,7 @@
 /**
  * `cloud-ce-catalog` — Runnable CLI for generating BYO Ed25519 catalog keys,
  * building domain-separated SHA-384 signed catalogs, and verifying catalogs
- * offline (`BUG-061` / `justfixit-cloud-ce#14` / `#115`).
+ * offline.
  *
  * Subcommands:
  *   - `keygen --out-dir <dir> [--force]`

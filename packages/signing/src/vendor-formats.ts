@@ -1,5 +1,5 @@
 /**
- * Vendor-native signature format verification (`ADR-019` / `FEAT-016`).
+ * Vendor-native signature format verification (`ADR-019`).
  *
  * Large vendors (Microsoft, Apple, Linux distros) have existing signing
  * infrastructure. Rather than forcing them to adopt Sigstore, we accept

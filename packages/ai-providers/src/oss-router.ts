@@ -1,5 +1,5 @@
 /**
- * @justfixit/ai-providers — Multi-Model Open-Source LLM Fallback Router (`ADR-021` / `FEAT-029`)
+ * @justfixit/ai-providers — Multi-Model Open-Source LLM Fallback Router (`ADR-021`)
  *
  * Responsibilities & security boundaries:
  * - Routes cloud open-source fallback requests across the vetted `ADR-021` model pool:
@@ -1253,7 +1253,7 @@ function resolveFamilyPriority(
 // ---------------------------------------------------------------------------
 
 /**
- * Multi-model open-source LLM fallback router (`ADR-021` / `FEAT-029`).
+ * Multi-model open-source LLM fallback router (`ADR-021`).
  *
  * Coordinates model selection across `llama-3.3-70b`, `qwen-2.5-coder-7b`, and
  * `mistral-small-24b`, sliding-window circuit breaking, SSRF-guarded HTTPS calls,

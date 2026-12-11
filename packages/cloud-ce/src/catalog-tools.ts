@@ -1,7 +1,7 @@
 /**
  * Self-hosted artifact signing, domain-separated SHA-384 verification, Hybrid
  * PQC v2 (`ML-DSA-87 + ECDSA P-384 / SHA-384`, `ADR-019`) support, and static
- * `.jfx` catalog builder for JustFixIt Cloud Community Edition (`BUG-053`).
+ * `.jfx` catalog builder for JustFixIt Cloud Community Edition.
  *
  * Security invariants:
  * - Every signature MUST bind an explicit artifact-class domain-separation
@@ -710,7 +710,7 @@ const MAX_SIG_FILE_BYTES = 64 * 1024;
 const SHA384_PREFIXED_RE = /^sha384:([0-9a-f]{96})$/;
 const ED25519_PUBLIC_KEY_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
-/** Options controlling fail-closed static catalog verification (`BUG-061` / `#115`). */
+/** Options controlling fail-closed static catalog verification. */
 export interface VerifyCatalogOptions {
   /** Raw 32-byte Ed25519 public key (64 hex chars) to verify `catalog.json.sig`. */
   catalogPublicKeyHex?: string;
@@ -724,7 +724,7 @@ export interface VerifyCatalogOptions {
   allowUnsignedCatalog?: boolean;
 }
 
-/** Verified static catalog contents and per-package SHA-384 digests (`BUG-061` / `#115`). */
+/** Verified static catalog contents and per-package SHA-384 digests. */
 export interface VerifiedCatalogResult {
   catalog: StaticCatalog;
   catalogBytes: Buffer;
@@ -747,7 +747,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * Safely read a regular, non-symlink file strictly contained inside `rootReal`,
  * bounded to `maxBytes`. Uses `O_NOFOLLOW` (on POSIX) + `fstatSync(fd)` +
  * bounded `readSync` chunks to prevent symlink TOCTOU swaps and file-growth
- * overreads (`BUG-061`). Returns `null` if missing, symlinked, escaped, or oversized.
+ * overreads. Returns `null` if missing, symlinked, escaped, or oversized.
  */
 export function readContainedRegularFileSafe(
   rootReal: string,
@@ -804,7 +804,7 @@ export function readContainedRegularFileSafe(
 }
 
 /**
- * Verify a static Cloud CE catalog directory fail-closed (`BUG-061` / `#115`):
+ * Verify a static Cloud CE catalog directory fail-closed:
  *
  * 1. Validates configured Ed25519 (`catalogPublicKeyHex`) and/or Hybrid PQC v2
  *    (`catalogHybridPublicKey`) public key formats.

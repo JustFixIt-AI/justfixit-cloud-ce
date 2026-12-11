@@ -1,17 +1,15 @@
 /**
- * Provenance block tests — backward-compatibility + shape validation.
+ * Provenance block tests — backward-compatibility, fail-closed host-field
+ * rejection, and strict source enum (`"pipeline" | "human"`) validation.
  *
  * These tests prove:
- * 1. A full worker-farm provenance block passes validatePackage.
- * 2. A human-authored provenance block (generated_by: "human") passes.
- * 3. A package with NO provenance at all passes (the 96 existing fixtures).
- * 4. generated_by: "robot" (not in enum) produces an error mentioning "provenance".
- * 5. generated_at: "not-a-date" produces an error.
- * 6. The real java-version.fix on-disk fixture still validates valid=true (backward compat).
- *
- * Signed field note: provenance is a TOP-LEVEL field on the package object.
- * computeContentHash strips only `signatures`, so provenance IS included in the
- * canonical hash — it is signed and tamper-evident under the Ed25519 signature.
+ * 1. A full `"pipeline"` provenance block passes `validatePackage`.
+ * 2. A human-authored provenance block (`generated_by: "human"`) passes.
+ * 3. A package with NO provenance at all passes (backward compat).
+ * 4. `worker_host` inside `provenance` is hard-rejected fail-closed.
+ * 5. `generated_by: "robot"` (not in `["pipeline", "human"]`) produces an error.
+ * 6. `generated_at: "not-a-date"` produces an error.
+ * 7. The real `java-version.fix` on-disk fixture gains zero provenance errors.
  */
 
 import { describe, it, expect } from "vitest";
@@ -73,13 +71,12 @@ function makeValidPackage(overrides?: Partial<Record<string, unknown>>): JfxPack
   } as unknown as JfxPackage;
 }
 
-describe("JfxProvenance — backward compatibility and shape validation", () => {
-  it("passes for a full worker-farm provenance block", () => {
+describe("JfxProvenance — backward compatibility and strict shape validation", () => {
+  it("passes for a full pipeline provenance block", () => {
     const pkg = makeValidPackage({
       provenance: {
-        generated_by: "worker-farm",
+        generated_by: "pipeline",
         model: "claude-opus-4",
-        worker_host: "worker-01.justfixit.ai",
         task_id: "task-abc123",
         generated_at: "2026-06-13T12:00:00Z",
       },
@@ -100,12 +97,24 @@ describe("JfxProvenance — backward compatibility and shape validation", () => 
     expect(result.errors).toHaveLength(0);
   });
 
-  it("passes when provenance is absent (the 96 existing hand-authored fixtures)", () => {
-    const pkg = makeValidPackage(); // no provenance key
+  it("passes when provenance is absent (backward compat)", () => {
+    const pkg = makeValidPackage();
     expect((pkg as unknown as Record<string, unknown>).provenance).toBeUndefined();
     const result = validatePackage(pkg);
     expect(result.valid).toBe(true);
     expect(result.errors).toHaveLength(0);
+  });
+
+  it("hard-rejects provenance.worker_host fail-closed", () => {
+    const pkg = makeValidPackage({
+      provenance: {
+        generated_by: "pipeline",
+        worker_host: "node-01.example.internal",
+      },
+    });
+    const result = validatePackage(pkg);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.path.includes("worker_host"))).toBe(true);
   });
 
   it("flags malformed provenance: generated_by not in enum", () => {
@@ -116,8 +125,9 @@ describe("JfxProvenance — backward compatibility and shape validation", () => 
     });
     const result = validatePackage(pkg);
     expect(result.valid).toBe(false);
-    const provenanceErrors = result.errors.filter(e =>
-      e.path.includes("provenance") || e.message.toLowerCase().includes("provenance"),
+    const provenanceErrors = result.errors.filter(
+      (e) =>
+        e.path.includes("provenance") || e.message.toLowerCase().includes("provenance"),
     );
     expect(provenanceErrors.length).toBeGreaterThan(0);
   });
@@ -125,14 +135,15 @@ describe("JfxProvenance — backward compatibility and shape validation", () => 
   it("flags malformed provenance: generated_at not a valid ISO date", () => {
     const pkg = makeValidPackage({
       provenance: {
-        generated_by: "worker-farm",
+        generated_by: "pipeline",
         generated_at: "not-a-date",
       },
     });
     const result = validatePackage(pkg);
     expect(result.valid).toBe(false);
-    const provenanceErrors = result.errors.filter(e =>
-      e.path.includes("provenance") || e.message.toLowerCase().includes("provenance"),
+    const provenanceErrors = result.errors.filter(
+      (e) =>
+        e.path.includes("provenance") || e.message.toLowerCase().includes("provenance"),
     );
     expect(provenanceErrors.length).toBeGreaterThan(0);
   });
@@ -143,10 +154,8 @@ describe("JfxProvenance — backward compatibility and shape validation", () => 
       "fixtures/structured/experimental/com.minecraft/java-version.fix/1.0.0.jfx",
     );
     const raw = JSON.parse(readFileSync(fixturePath, "utf-8"));
-    // Confirm it has no provenance key — backward compat: absence is never an error
     expect((raw as Record<string, unknown>).provenance).toBeUndefined();
     const result = validatePackage(raw);
-    // Provenance absence must not produce any provenance-related errors
     const provenanceErrors = result.errors.filter(
       (e) =>
         e.path.includes("provenance") || e.message.toLowerCase().includes("provenance"),

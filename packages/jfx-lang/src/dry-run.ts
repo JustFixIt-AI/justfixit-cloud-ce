@@ -8,6 +8,7 @@
 
 import type { JfxPackage, JfxStep } from "@justfixit/shared-types";
 import { parseOperation, validateOperation, type JFXOperation } from "./parser.js";
+import { isPackagePairedCryptsvcStopAllowed } from "./validator.js";
 import { getOperation, type RiskLevel } from "./operations/index.js";
 import { translateToWindows } from "./platform/windows.js";
 import { translateToMacos } from "./platform/macos.js";
@@ -145,12 +146,13 @@ function describeOperation(op: JFXOperation, platform: DryRunPlatform): string {
 function translateOp(
   op: JFXOperation,
   platform: DryRunPlatform,
+  allowPairedCryptsvcStop = false,
 ): { executable: string; args: string[] } {
   try {
     let cmd;
     switch (platform) {
       case "windows":
-        cmd = translateToWindows(op);
+        cmd = translateToWindows(op, { allowPairedCryptsvcStop });
         break;
       case "macos":
         cmd = translateToMacos(op);
@@ -181,6 +183,7 @@ export function dryRunPackage(
   let totalTime = 0;
 
   const allSteps: JfxStep[] = pkg.execution.steps;
+  const allowPairedCryptsvcStop = isPackagePairedCryptsvcStopAllowed(pkg);
 
   for (const step of allSteps) {
     const actionRaw = step.op.trim();
@@ -197,7 +200,10 @@ export function dryRunPackage(
     }
 
     // Validate
-    const validation = validateOperation(op);
+    const validation = validateOperation(op, {
+      platforms: [platform],
+      allowPairedCryptsvcStop,
+    });
     if (!validation.valid) {
       for (const err of validation.errors) {
         validationErrors.push(`Step ${step.step}: ${err}`);
@@ -209,7 +215,7 @@ export function dryRunPackage(
     const riskLevel: RiskLevel = opDef?.riskLevel ?? "medium";
 
     // Translate to platform command
-    const platformCmd = translateOp(op, platform);
+    const platformCmd = translateOp(op, platform, allowPairedCryptsvcStop);
 
     // Generate human description
     const description = describeOperation(op, platform);

@@ -327,6 +327,8 @@ export interface MappedScriptStep {
   preFlightOp?: string;
   /** Optional synthesized rollback op (e.g. `START_SERVICE` for `STOP_SERVICE`). */
   rollbackOp?: string;
+  /** Optional additional rollback ops (e.g. operator hint paired with a restorative op). */
+  extraRollbackOps?: string[];
   /** Optional synthesized verification check (e.g. `CHECK_SERVICE status '<svc>'`). */
   verificationCriterion?: string;
 }
@@ -1085,6 +1087,7 @@ type LineMapOutcome =
         op: string;
         preFlightOp?: string;
         rollbackOp?: string;
+        extraRollbackOps?: string[];
         verificationCriterion?: string;
       }>;
       warning?: string;
@@ -1125,7 +1128,7 @@ function mapNetshCommand(args: readonly string[], platform: Platform): LineMapOu
       steps: [
         {
           op: `SET_DNS_SERVER '${args[4]}' '${args[6]}'`,
-          rollbackOp: `LOG 'Restore previous DNS server configuration for adapter ${args[4]}'`,
+          rollbackOp: `RUN_SYSTEM_TOOL 'netsh' 'interface' 'ip' 'set' 'dns' '${args[4]}' 'dhcp'`,
           verificationCriterion: "CHECK_DNS resolve example.com",
         },
       ],
@@ -1518,7 +1521,10 @@ function mapPowerShellTokens(
       steps: [
         {
           op: `SET_REGISTRY '${regCheck.path}' '${valName}' '${valData}'`,
-          rollbackOp: `LOG 'Rollback hint: restore previous registry value ${regCheck.path}\\${valName} from pre-flight snapshot'`,
+          rollbackOp: `SET_REGISTRY '${regCheck.path}' '${valName}' '0'`,
+          extraRollbackOps: [
+            `LOG 'Rollback hint: restore previous registry value ${regCheck.path}\\${valName} from pre-flight snapshot'`,
+          ],
           verificationCriterion: `CHECK_REGISTRY exists '${regCheck.path}'`,
         },
       ],
@@ -2817,6 +2823,7 @@ export function convertScriptToJfxDraft(
         op: step.op,
         preFlightOp: step.preFlightOp,
         rollbackOp: step.rollbackOp,
+        extraRollbackOps: step.extraRollbackOps,
         verificationCriterion: step.verificationCriterion,
       });
     }
@@ -2917,6 +2924,12 @@ export function convertScriptToJfxDraft(
     if (rb && !seenRollbackOps.has(rb)) {
       seenRollbackOps.add(rb);
       rollbackOps.push(rb);
+    }
+    for (const extra of mappedSteps[i].extraRollbackOps ?? []) {
+      if (extra && !seenRollbackOps.has(extra)) {
+        seenRollbackOps.add(extra);
+        rollbackOps.push(extra);
+      }
     }
   }
   const rollbackSteps: JfxStep[] = rollbackOps.map((op, idx) => ({

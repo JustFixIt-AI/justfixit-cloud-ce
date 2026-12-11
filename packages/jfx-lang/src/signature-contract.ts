@@ -1,5 +1,5 @@
 /**
- * JFX Signature Contract v1 + v2 Hybrid PQC (`ADR-019` Phase 2 / `FEAT-016`).
+ * JFX Signature Contract v1 + v2 Hybrid PQC (`ADR-019` Phase 2).
  *
  * - **v1 (transition):** Ed25519 over the UTF-8 bytes of the `content_hash`
  *   string (`sha256:<64-hex>` over RFC 8785 JCS canonical content minus
@@ -29,11 +29,11 @@ import {
   type HybridKeyPairV2,
   type HybridPrivateKeyV2,
 } from "@justfixit/signing";
+import { prepareCanonicalPackageObject } from "./jcs-guard.js";
 
 /** RFC 8785 (JCS) canonical UTF-8 bytes of `pkg` with `signatures` removed. */
 export function computeCanonicalPackageBytes(pkg: unknown): Buffer {
-  const rest = { ...(pkg as Record<string, unknown>) };
-  delete rest.signatures;
+  const rest = prepareCanonicalPackageObject(pkg);
   const canonical = canonicalize(rest);
   if (typeof canonical !== "string") {
     throw new Error("RFC 8785 canonicalization failed for JFX package");
@@ -129,10 +129,10 @@ export function verifyPackage(pkg: JfxPackage, trustedPublicKeyHex: string): Ver
   if (typeof declared !== "string" || declared.length === 0) {
     return { valid: false, error: "missing content_hash" };
   }
-
-  const computed = computeContentHash(pkg);
-  if (computed !== declared) {
-    return { valid: false, contentHash: computed, error: "content_hash does not match package content" };
+  const hashResult = safeComputeContentHash(pkg);
+  if (!hashResult.ok) return { valid: false, error: hashResult.error };
+  if (hashResult.hash !== declared) {
+    return { valid: false, contentHash: hashResult.hash, error: "content_hash does not match package content" };
   }
 
   const entry = (sigs["platform"] ?? sigs["vendor"]) as { signature?: string } | undefined;
@@ -251,3 +251,18 @@ export function verifyPackageHybridV2(
     contentHashSha384: computedSha384,
   };
 }
+
+function safeComputeContentHash(
+  pkg: unknown,
+): { ok: true; hash: string } | { ok: false; error: string } {
+  try {
+    return { ok: true, hash: computeContentHash(pkg) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "canonicalization failed",
+    };
+  }
+}
+
+export { assertSafeJcsJsonText, assertSafeJcsValue } from "./jcs-guard.js";

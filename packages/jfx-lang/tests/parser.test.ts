@@ -83,7 +83,7 @@ describe("parseOperation", () => {
   });
 
   it("parses all ON_FAIL variants", () => {
-    for (const variant of ["CONTINUE", "ROLLBACK", "LOG_WARNING", "ABORT", "RETRY"]) {
+    for (const variant of ["CONTINUE", "ROLLBACK", "LOG_WARNING", "ABORT", "RETRY", "SKIP"]) {
       const op = parseOperation(`START_SERVICE test ON_FAIL ${variant}`);
       expect(op.onFail).toBe(variant);
     }
@@ -149,11 +149,19 @@ describe("validateOperation", () => {
     expect(result.errors[0]).toContain("not a whitelisted tool");
   });
 
-  it("accepts whitelisted system tools", () => {
-    for (const tool of ["sfc", "dism", "chkdsk", "diskcleanup", "ipconfig", "netsh"]) {
-      const op = parseOperation(`RUN_SYSTEM_TOOL ${tool}`);
+  it("accepts whitelisted system tools with allowlisted arguments", () => {
+    const validInvocations = [
+      "RUN_SYSTEM_TOOL sfc /scannow",
+      "RUN_SYSTEM_TOOL dism /Online /Cleanup-Image /RestoreHealth",
+      "RUN_SYSTEM_TOOL chkdsk C: /scan",
+      "RUN_SYSTEM_TOOL diskcleanup /d C: /sagerun:1",
+      "RUN_SYSTEM_TOOL ipconfig /flushdns",
+      "RUN_SYSTEM_TOOL netsh winsock reset",
+    ];
+    for (const line of validInvocations) {
+      const op = parseOperation(line);
       const result = validateOperation(op);
-      expect(result.valid).toBe(true);
+      expect(result.valid, `${line}: ${result.errors.join("; ")}`).toBe(true);
     }
   });
 
@@ -186,7 +194,7 @@ describe("parseAndValidate", () => {
   });
 });
 
-describe("BUG-026: validateOperation path and registry hardening", () => {
+describe("validateOperation path and registry hardening", () => {
   it("enforces denied/sensitive path and traversal checks on MODIFY_CONFIG, SET_PERMISSION, BACKUP_FILE, RESTORE_FILE, and CREATE_DIRECTORY", () => {
     const blockedOps = [
       "MODIFY_CONFIG /etc/sudoers key val",
@@ -258,8 +266,8 @@ describe("BUG-026: validateOperation path and registry hardening", () => {
       "SET_REGISTRY HKCU\\Software\\Microsoft\\Clipboard\\EnableClipboardHistory REG_DWORD 1",
       "DELETE_REGISTRY HKCU\\Software\\Example\\TempKey",
       "READ_REGISTRY HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled",
-      "CHECK_REGISTRY exists HKLM\\SOFTWARE\\Microsoft\\Windows Defender",
-      "CHECK_REGISTRY HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ProxyEnable",
+      "CHECK_REGISTRY exists 'HKLM\\SOFTWARE\\Microsoft\\Windows Defender'",
+      "CHECK_REGISTRY 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ProxyEnable'",
     ];
     for (const line of allowedOps) {
       const { validation } = parseAndValidate(line);

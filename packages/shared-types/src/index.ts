@@ -114,26 +114,29 @@ export type ProblemCategory =
 
 // ─── JFX Package ────────────────────────────────────────────────
 
+/** Allowed package provenance origin values (aligned across TS and Rust validators). */
+export type ProvenanceOrigin = "pipeline" | "human";
+
 /**
  * Provenance metadata for a JFX package.
  *
  * OPTIONAL and additive — hand-authored packages may omit this entirely.
- * A pipeline-generated package MUST carry generated_by: "worker-farm".
+ * A pipeline-generated package MUST carry `generated_by: "pipeline"`.
+ * Internal host metadata (such as `worker_host`) is forbidden and rejected
+ * fail-closed by both TypeScript and Rust validators.
  *
  * This block is a top-level field (sibling of metadata/signatures) and is
- * therefore INSIDE computeContentHash (which strips only `signatures`).
+ * therefore INSIDE `computeContentHash` (which strips only `signatures`).
  * Provenance is thus tamper-evident under the Ed25519 platform signature.
  *
- * See docs/architecture/PROVENANCE_CONTRACT.md.
+ * See `docs/architecture/PROVENANCE_CONTRACT.md`.
  */
 export interface JfxProvenance {
-  /** Who generated this package. */
-  generated_by: "worker-farm" | "human";
+  /** Origin of the package (`"pipeline"` or `"human"`). */
+  generated_by: ProvenanceOrigin;
   /** The model that generated this package (e.g. "claude-opus-4"). */
   model?: string;
-  /** Hostname of the worker that generated this package. */
-  worker_host?: string;
-  /** Worker-farm task ID for this generation job. */
+  /** Pipeline task ID for this generation job. */
   task_id?: string;
   /** ISO-8601 UTC timestamp of generation (e.g. "2026-06-13T12:00:00Z"). */
   generated_at?: string;
@@ -168,7 +171,7 @@ export interface JfxMetadata {
 }
 
 /**
- * Hybrid post-quantum + CNSA 2.0 classical dual-signature envelope (`ADR-019` / `FEAT-016`).
+ * Hybrid post-quantum + CNSA 2.0 classical dual-signature envelope (`ADR-019`).
  *
  * Both `p384_sig` (ECDSA P-384 / SHA-384 ASN.1 DER) and `ml_dsa_87_sig`
  * (NIST FIPS 204 ML-DSA-87, 4,627 bytes) sign the exact same domain-separated
@@ -446,7 +449,7 @@ export {
 } from "./collection-manifest.js";
 export type { DataClassification, FieldRule } from "./collection-manifest.js";
 
-// ─── Pluggable ExecutionAgent Contract (FEAT-026) ────────────────
+// ─── Pluggable ExecutionAgent Contract ────────────────
 
 export {
   DEVICE_CLASSES,

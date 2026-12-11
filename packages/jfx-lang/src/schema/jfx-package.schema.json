@@ -93,11 +93,25 @@
             "system-update",
             "network",
             "disk",
+            "storage",
             "performance",
             "driver",
             "security",
             "printer",
+            "printing",
             "browser",
+            "audio",
+            "display",
+            "apps",
+            "system",
+            "software",
+            "hardware",
+            "gaming",
+            "privacy",
+            "power",
+            "peripherals",
+            "updates",
+            "maintenance",
             "other"
           ]
         },
@@ -198,7 +212,7 @@
         "capture": { "type": "string" },
         "on_fail": {
           "type": "string",
-          "enum": ["CONTINUE", "ABORT", "ROLLBACK", "LOG_WARNING", "RETRY"]
+          "enum": ["CONTINUE", "ABORT", "ROLLBACK", "LOG_WARNING", "RETRY", "SKIP"]
         },
         "timeout_seconds": {
           "type": "number",
@@ -265,20 +279,16 @@
       "properties": {
         "generated_by": {
           "type": "string",
-          "enum": ["worker-farm", "human"],
+          "enum": ["pipeline", "human"],
           "description": "Origin of the package: pipeline-generated or human-authored."
         },
         "model": {
           "type": "string",
           "description": "LLM model that generated the package (e.g. 'claude-opus-4')."
         },
-        "worker_host": {
-          "type": "string",
-          "description": "Hostname of the worker-farm node that generated the package."
-        },
         "task_id": {
           "type": "string",
-          "description": "Worker-farm task ID for this generation job."
+          "description": "Pipeline task ID for this generation job."
         },
         "generated_at": {
           "type": "string",

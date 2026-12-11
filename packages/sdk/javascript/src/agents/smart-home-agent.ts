@@ -1,5 +1,5 @@
 /**
- * Smart-Home & Camera Pairing `ExecutionAgent` Plugin (`FEAT-031` / `ADR-023` §2.3).
+ * Smart-Home & Camera Pairing `ExecutionAgent` Plugin (`ADR-023` §2.3).
  *
  * Manages local Matter/BLE/LAN smart-home hubs, sensors, and cameras over an
  * injected constrained local provisioning transport.

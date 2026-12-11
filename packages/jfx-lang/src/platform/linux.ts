@@ -10,6 +10,9 @@ import type { JFXOperation } from "../parser.js";
 import {
   buildModifyConfigArgs,
   expandSystemToolArgs,
+  isBlockedSystemdTargetUnit,
+  isCriticalProcess,
+  isCriticalService,
   validateAdapterName,
   validateBrowserName,
   validateDnsServer,
@@ -38,32 +41,59 @@ export function translateToLinux(op: JFXOperation): PlatformCommand {
     // ── Services ──
     case "RESTART_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked RESTART_SERVICE on systemd .target unit: "${name}"`);
+      }
       return { executable: "systemctl", args: ["restart", "--", name], elevated: true };
     }
     case "START_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked START_SERVICE on systemd .target unit: "${name}"`);
+      }
       return { executable: "systemctl", args: ["start", "--", name], elevated: true };
     }
     case "STOP_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked STOP_SERVICE on systemd .target unit: "${name}"`);
+      }
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked STOP_SERVICE on critical service: "${name}"`);
+      }
       return { executable: "systemctl", args: ["stop", "--", name], elevated: true };
     }
     case "ENABLE_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked ENABLE_SERVICE on systemd .target unit: "${name}"`);
+      }
       return { executable: "systemctl", args: ["enable", "--", name], elevated: true };
     }
     case "DISABLE_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked DISABLE_SERVICE on systemd .target unit: "${name}"`);
+      }
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked DISABLE_SERVICE on critical service: "${name}"`);
+      }
       return { executable: "systemctl", args: ["disable", "--", name], elevated: true };
     }
 
     // ── Process ──
     case "KILL_PROCESS": {
       const name = validateIdentifier(op.args[0], "process name");
+      if (isCriticalProcess(name)) {
+        throw new Error(`Blocked KILL_PROCESS on critical process: "${name}"`);
+      }
       return { executable: "killall", args: ["--", name] };
     }
     case "STOP_PROCESS": {
       const name = validateIdentifier(op.args[0], "process name");
+      if (isCriticalProcess(name)) {
+        throw new Error(`Blocked STOP_PROCESS on critical process: "${name}"`);
+      }
       return { executable: "pkill", args: ["-TERM", "-x", "--", name] };
     }
     case "WAIT_FOR_PROCESS": {

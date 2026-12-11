@@ -52,7 +52,7 @@ export {
   type VerifyCatalogOptions,
 } from "./catalog-tools.js";
 
-/** Default bind host for Cloud CE: loopback-only (`127.0.0.1`) so it never exposes on all interfaces unexpectedly (`BUG-052`). */
+/** Default bind host for Cloud CE: loopback-only (`127.0.0.1`) so it never exposes on all interfaces unexpectedly. */
 export const DEFAULT_CLOUD_CE_HOST = "127.0.0.1";
 
 /**

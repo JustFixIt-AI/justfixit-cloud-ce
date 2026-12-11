@@ -1,12 +1,13 @@
 /**
  * Deterministic unit tests for the JFX CLI (`packages/jfx-lang/src/cli.ts`).
  *
- * Verifies `BUG-049` fail-closed security gates:
+ * Verifies fail-closed security gates:
  * - Default mode is dry-run with zero side effects (and `--dry-run` output matches).
  * - `--execute` requires schema + zero-shell validation, fail-closed cryptographic
- *   signature verification (Ed25519 v1 and Hybrid v2), and explicit human confirmation.
- * - Unsigned, tampered, untrusted, or unconfirmed packages are rejected before any
- *   executor is constructed or invoked.
+ *   signature verification (Ed25519 v1 and Hybrid v2), explicit human confirmation,
+ *   and a fail-closed pre-execution snapshot.
+ * - Unsigned, tampered, untrusted, unconfirmed, or snapshot-failed packages are
+ *   rejected before any executor is constructed or invoked.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -590,6 +591,136 @@ describe("JFX CLI fail-closed execution gates (#89)", () => {
 
     expect(declinedCode).toBe(1);
     expect(declinedOut.join("\n")).not.toContain("REAL");
+  });
+
+  it("aborts fail-closed with zero executor calls when pre-execution snapshot throws", async () => {
+    const dir = makeTempDir();
+    const { signed, publicKeyHex } = signEd25519Package(buildBasePackage());
+    const pkgPath = writeJsonFile(dir, "snapshot-fail.json", signed);
+    const { executed, factory, factorySpy } = createRecordingExecutor();
+    const snapshotSpy = vi.fn(async () => {
+      throw new Error("snapshot storage unavailable");
+    });
+    const out: string[] = [];
+    const err: string[] = [];
+
+    const code = await runCli(["--execute", "--trusted-key", publicKeyHex, pkgPath], {
+      platform: "macos",
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line),
+      confirm: () => true,
+      createSnapshot: snapshotSpy,
+      createExecutor: factory,
+      env: {},
+    });
+
+    expect(code).toBe(1);
+    expect(snapshotSpy).toHaveBeenCalledTimes(1);
+    expect(err.join("\n")).toContain("pre-execution snapshot failed");
+    expect(err.join("\n")).toContain("snapshot storage unavailable");
+    expect(out.join("\n")).not.toContain("Mode:     REAL");
+    expect(factorySpy).not.toHaveBeenCalled();
+    expect(executed).toEqual([]);
+  });
+
+  it("completes pre-execution snapshot strictly before the first executor call", async () => {
+    const dir = makeTempDir();
+    const { signed, publicKeyHex } = signEd25519Package(buildBasePackage());
+    const pkgPath = writeJsonFile(dir, "snapshot-order.json", signed);
+    const callOrder: string[] = [];
+    const out: string[] = [];
+
+    const code = await runCli(["--execute", "--trusted-key", publicKeyHex, pkgPath], {
+      platform: "macos",
+      stdout: (line) => out.push(line),
+      stderr: () => {},
+      confirm: () => {
+        callOrder.push("confirm");
+        return true;
+      },
+      createSnapshot: async () => {
+        callOrder.push("snapshot:start");
+        await Promise.resolve();
+        callOrder.push("snapshot:done");
+        return {
+          id: "snap-cli-order-1",
+          createdAt: new Date().toISOString(),
+          platform: "macos",
+          backupDir: join(dir, "snap-cli-order-1"),
+          capturedResources: [],
+          method: "custom",
+        };
+      },
+      createExecutor: () => async () => {
+        callOrder.push("executor");
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+      env: {},
+    });
+
+    expect(code).toBe(0);
+    expect(callOrder[0]).toBe("confirm");
+    expect(callOrder[1]).toBe("snapshot:start");
+    expect(callOrder[2]).toBe("snapshot:done");
+    expect(callOrder[3]).toBe("executor");
+    expect(out.join("\n")).toContain("Snapshot created: snap-cli-order-1");
+  });
+
+  it("never invokes createSnapshot in dry-run mode (default or explicit --dry-run)", async () => {
+    const dir = makeTempDir();
+    const pkgPath = writeJsonFile(dir, "dry-run-no-snap.json", buildBasePackage());
+    const snapshotSpy = vi.fn(async () => {
+      throw new Error("must not be called in dry-run");
+    });
+
+    const defaultCode = await runCli([pkgPath], {
+      platform: "macos",
+      stdout: () => {},
+      stderr: () => {},
+      createSnapshot: snapshotSpy,
+      env: {},
+    });
+    const explicitCode = await runCli(["--dry-run", pkgPath], {
+      platform: "macos",
+      stdout: () => {},
+      stderr: () => {},
+      createSnapshot: snapshotSpy,
+      env: {},
+    });
+
+    expect(defaultCode).toBe(0);
+    expect(explicitCode).toBe(0);
+    expect(snapshotSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects whitespace-only snapshot id or empty backupDir fail-closed with zero executor calls", async () => {
+    const dir = makeTempDir();
+    const { signed, publicKeyHex } = signEd25519Package(buildBasePackage());
+    const pkgPath = writeJsonFile(dir, "blank-snap.json", signed);
+    const { executed, factory, factorySpy } = createRecordingExecutor();
+    const err: string[] = [];
+
+    const code = await runCli(["--execute", "--trusted-key", publicKeyHex, pkgPath], {
+      platform: "macos",
+      stdout: () => {},
+      stderr: (line) => err.push(line),
+      confirm: () => true,
+      createSnapshot: async () => ({
+        id: "   ",
+        createdAt: new Date().toISOString(),
+        platform: "macos",
+        backupDir: "   ",
+        capturedResources: [],
+        method: "custom",
+      }),
+      createExecutor: factory,
+      env: {},
+    });
+
+    expect(code).toBe(1);
+    expect(err.join("\n")).toContain("invalid snapshot record");
+    expect(factorySpy).not.toHaveBeenCalled();
+    expect(executed).toEqual([]);
   });
 });
 

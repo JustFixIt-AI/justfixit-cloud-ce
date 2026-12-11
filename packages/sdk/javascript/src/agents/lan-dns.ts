@@ -1,5 +1,5 @@
 /**
- * DNS / mDNS Rebinding Protection & Pinned LAN IP Resolution for IoT Agents (`BUG-054`).
+ * DNS / mDNS Rebinding Protection & Pinned LAN IP Resolution for IoT Agents.
  *
  * Security invariants:
  * - Resolves `.local` / LAN hostnames ONCE before transport connection via a

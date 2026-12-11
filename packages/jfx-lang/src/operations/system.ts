@@ -61,7 +61,7 @@ export const systemOperations: Record<string, OperationDefinition> = {
     riskLevel: "high",
     platforms: ["windows", "macos", "linux"],
     description: "Run a whitelisted system tool (platform-specific, see WHITELISTED_SYSTEM_TOOLS)",
-    argSchema: { minArgs: 1, maxArgs: 10, pattern: /^(\S+)(.*)$/ },
+    argSchema: { minArgs: 1, maxArgs: 17, pattern: /^(\S+)(.*)$/ },
     producesVariable: false,
   },
 };

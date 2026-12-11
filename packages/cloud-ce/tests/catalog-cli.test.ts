@@ -1,6 +1,6 @@
 /**
  * Deterministic tests for `cloud-ce-catalog` CLI (`src/catalog-cli.ts`) and the
- * shipped sample fix directory (`examples/sample-fixes/`) (`BUG-061`,
+ * shipped sample fix directory (`examples/sample-fixes/`) (
  * `justfixit-cloud-ce#14`, `#115`).
  */
 import { describe, it, expect, afterEach } from "vitest";
@@ -46,7 +46,7 @@ afterEach(() => {
   }
 });
 
-describe("packages/cloud-ce sample fixtures and catalog-cli (BUG-061 / justfixit-cloud-ce#14)", () => {
+describe("packages/cloud-ce sample fixtures and catalog-cli", () => {
   it("ships a schema-valid sample fix package and catalog/.gitkeep for Docker Compose", () => {
     expect(existsSync(catalogGitkeepPath)).toBe(true);
     expect(existsSync(sampleFixPath)).toBe(true);

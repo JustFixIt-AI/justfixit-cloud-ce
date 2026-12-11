@@ -1,8 +1,8 @@
 /**
  * Deterministic parity tests verifying `packages/sdk/javascript/README.md`
  * matches the actual exported API surface of `@justfixit/sdk` and that its
- * documented constructor and client workflow execute cleanly against a stub
- * (`BUG-061` / `justfixit-cloud-ce#15`).
+ * documented constructor and client workflow execute cleanly against a stub.
+ *
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "node:fs";
@@ -14,7 +14,7 @@ import type { SystemState } from "../src/index.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const readmePath = resolve(here, "../README.md");
 
-describe("@justfixit/sdk README API parity (BUG-061 / justfixit-cloud-ce#15)", () => {
+describe("@justfixit/sdk README API parity", () => {
   const readme = readFileSync(readmePath, "utf8");
   let originalFetch: typeof globalThis.fetch;
 

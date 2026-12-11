@@ -5,16 +5,16 @@ This is the public release status for **`JustFixIt-AI/justfixit-cloud-ce`**
 workspace dependencies). Public Terms of Service, Privacy Policy, and Legal FAQ
 are published at [legal.justfixit.ai](https://legal.justfixit.ai).
 
-## Wave 1 Public Preview (live) & Wave 2 GA roadmap
+## Public Preview (live) & GA roadmap
 
 - **Source preview live:** `JustFixIt-AI/justfixit-cloud-ce` is published as an
   Apache-2.0 curated snapshot with fork-safe public CI, automated secret
   scanning, private-reference checks, and CycloneDX SBOM / third-party notices.
-- **Release tags:** `v0.1.0` was the initial Wave 1 preview tag; security fixes
+- **Release tags:** `v0.1.0` was the initial public preview tag; security fixes
   (mandatory `CLOUD_CE_CONFIRMATION_SECRET`, HMAC-SHA384 actor-bound tokens,
   loopback `127.0.0.1` default bind, BYO catalog domain separation / SHA-384,
   and fail-closed SDK base URLs) landed on `main` afterwards. Build from `main`
-  until the updated Wave 10 preview tag publishes.
+  until the next public preview tag publishes.
 
 ## How changes are checked
 
@@ -44,5 +44,5 @@ Node 26.8, standalone pnpm 10.34.5; Linux x86_64 verified in CI):
 | `justfixit` (Python SDK) | `pytest` suite (`packages/sdk/python`) | macOS arm64, Linux x86_64 CI |
 | Workspace deps (`@justfixit/jfx-lang`, `@justfixit/signing`, `@justfixit/ai-providers`, `@justfixit/shared-types`) | Full TypeScript build and offline Vitest suites via root `pnpm test` | macOS arm64, Linux x86_64 CI |
 
-npm and PyPI package publication remain pending until the Wave 10 release
+npm and PyPI package publication remain pending until the next public release
 cycle; install and run from source per [SETUP.md](SETUP.md).

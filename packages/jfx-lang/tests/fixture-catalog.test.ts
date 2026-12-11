@@ -94,7 +94,7 @@ describe("fixture-catalog failure reporting (VAL-06)", () => {
   });
 });
 
-describe("committed OSS developer fixtures schema validation (BUG-004)", () => {
+describe("committed OSS developer fixtures schema validation", () => {
   it("validates 100% of fixtures/packages/*.json with zero schema, wildcard, or tool-whitelist errors", () => {
     const fixturesDir = resolve(__dirname, "../../../fixtures/packages");
     const files = readdirSync(fixturesDir)

@@ -7,6 +7,8 @@ import type { JfxPackage } from "@justfixit/shared-types";
 import { computeContentHash } from "./signature-contract.js";
 
 export {
+  assertSafeJcsJsonText,
+  assertSafeJcsValue,
   computeCanonicalPackageBytes,
   computeContentHash,
   computeCanonicalContentHashSha384,
@@ -21,8 +23,15 @@ export {
   type HybridVerificationResultV2,
 } from "./signature-contract.js";
 
-/** Content-hash integrity check only: recompute canonical hash and compare. */
+/** Content-hash integrity check only: recompute canonical hash and compare (fail-closed). */
 export function verifyContentHash(pkg: JfxPackage): boolean {
   const declared = (pkg as { signatures?: { content_hash?: string } }).signatures?.content_hash;
-  return typeof declared === "string" && declared.length > 0 && computeContentHash(pkg) === declared;
+  if (typeof declared !== "string" || declared.length === 0) {
+    return false;
+  }
+  try {
+    return computeContentHash(pkg) === declared;
+  } catch {
+    return false;
+  }
 }

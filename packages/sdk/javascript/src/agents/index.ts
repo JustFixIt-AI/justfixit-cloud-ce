@@ -1,5 +1,5 @@
 /**
- * Reference IoT & Device `ExecutionAgent` Plugins (`FEAT-031` / `ADR-023`).
+ * Reference IoT & Device `ExecutionAgent` Plugins (`ADR-023`).
  */
 
 export {

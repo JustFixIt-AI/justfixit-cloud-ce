@@ -3,12 +3,12 @@
  * justfix CLI — Describe your problem, AI matches a JFX fixture, previews by
  * default, and only executes when explicitly authorized and verified.
  *
- * Security invariants (fail-closed, parity with `cli.ts` — `BUG-060` / `#116`):
+ * Security invariants (fail-closed, parity with `cli.ts`):
  *   1. Dry-run is the DEFAULT mode (`dryRun = true`). Running
  *      `justfix "my printer isn't working"` or `justfix --dry-run "..."`
  *      displays the diagnosis and execution plan with zero system mutations
  *      and verifies any declared `signatures.content_hash` against the body.
- *   2. Real execution requires ALL THREE gates in order BEFORE printing
+ *   2. Real execution requires ALL FIVE gates in order BEFORE printing
  *      `Mode: REAL` or constructing an executor:
  *      (a) explicit `--execute` flag (cannot be combined with `--dry-run`;
  *          `--auto-approve` is removed and rejected fail-closed),
@@ -18,9 +18,12 @@
  *          against an explicit/bundled trust anchor (`--trusted-key <hex|path>`,
  *          `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled
  *          `config/trust/jfx-production-public-key.hex`) — ZERO fallback to
- *          `fixtures/dev-trusted-pubkey.hex`, AND
+ *          `fixtures/dev-trusted-pubkey.hex`,
  *      (d) explicit interactive human confirmation typing `"yes"` on a TTY
- *          (no default-yes `[Y/n]`; non-interactive stdin fails closed).
+ *          (no default-yes `[Y/n]`; non-interactive stdin fails closed), AND
+ *      (e) a verified pre-execution system snapshot (`createPreExecutionSnapshot`,
+ *          or an injected `createSnapshot` hook in tests) — if snapshot creation
+ *          fails, execution aborts fail-closed with zero executor calls.
  *
  * Usage:
  *   justfix [--dry-run] "describe your problem"
@@ -48,6 +51,11 @@ import {
   verifyPackageForExecution,
   type ResolvedTrustAnchor,
 } from "./cli.js";
+import {
+  createPreExecutionSnapshot,
+  type PreExecutionSnapshot,
+  type SnapshotProvider,
+} from "./snapshot.js";
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -84,6 +92,11 @@ export interface JustfixDeps {
   confirm?: (pkg: JfxPackage) => Promise<boolean> | boolean;
   /** Executor factory override for deterministic unit testing. */
   createExecutor?: (opts: { verbose: boolean; skipElevated: boolean }) => CommandExecutor;
+  /**
+   * Pre-execution snapshot provider override for deterministic testing or custom
+   * OS snapshot integration. Defaults to {@link createPreExecutionSnapshot}.
+   */
+  createSnapshot?: SnapshotProvider;
   /** Override bundled trust root lookup paths for deterministic unit testing. */
   defaultTrustRootPaths?: readonly string[];
 }
@@ -397,6 +410,36 @@ export async function runJustfix(
     stderr("Execution cancelled: explicit human confirmation was not granted.");
     return 1;
   }
+
+  // ── Real execution gate 4: Mandatory pre-execution snapshot (fail-closed) ──
+
+  const snapshotProvider: SnapshotProvider =
+    deps.createSnapshot ??
+    ((targetPkg: JfxPackage) => createPreExecutionSnapshot(targetPkg, { platform }));
+
+  let snapshot: PreExecutionSnapshot;
+  try {
+    snapshot = await snapshotProvider(pkg);
+  } catch (err) {
+    stderr(
+      `Execution rejected: pre-execution snapshot failed (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return 1;
+  }
+
+  if (
+    !snapshot ||
+    typeof snapshot.id !== "string" ||
+    snapshot.id.trim().length === 0 ||
+    typeof snapshot.backupDir !== "string" ||
+    snapshot.backupDir.trim().length === 0
+  ) {
+    stderr("Execution rejected: pre-execution snapshot returned an invalid snapshot record.");
+    return 1;
+  }
+
+  stdout(`Snapshot created: ${snapshot.id} (${snapshot.method}, ${snapshot.backupDir})`);
+  stdout("");
 
   // ── Real execution (print Mode: REAL only after all gates pass) ──
 

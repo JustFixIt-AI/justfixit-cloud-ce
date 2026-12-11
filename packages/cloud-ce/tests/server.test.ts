@@ -108,7 +108,7 @@ async function startServer(options: Parameters<typeof createCloudCeServer>[0]) {
 }
 
 describe("catalog-tools (domain-separated SHA-384 Ed25519 + Hybrid PQC v2)", () => {
-  it("generates an Ed25519 keypair, signs with mandatory domain separation + SHA-384, and rejects tampering and cross-domain replays (BUG-053)", () => {
+  it("generates an Ed25519 keypair, signs with mandatory domain separation + SHA-384, and rejects tampering and cross-domain replays", () => {
     const kp = generateSigningKeypair();
     expect(kp.publicKeyHex).toMatch(/^[0-9a-f]{64}$/);
     const payload = Buffer.from('{"version":2}', "utf8");
@@ -170,7 +170,7 @@ describe("catalog-tools (domain-separated SHA-384 Ed25519 + Hybrid PQC v2)", () 
     ).toBe(false);
   });
 
-  it("supports Hybrid PQC v2 (ML-DSA-87 + ECDSA P-384 / SHA-384) signing and rejects cross-domain replays and tampering (BUG-053)", () => {
+  it("supports Hybrid PQC v2 (ML-DSA-87 + ECDSA P-384 / SHA-384) signing and rejects cross-domain replays and tampering", () => {
     const hybridKp = generateHybridSigningKeypairV2("byo-test-2026");
     const payload = Buffer.from('{"catalog":"v2"}', "utf8");
 
@@ -344,7 +344,7 @@ describe("catalog-tools (domain-separated SHA-384 Ed25519 + Hybrid PQC v2)", () 
   });
 });
 
-describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirmation security (BUG-052)", () => {
+describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirmation security", () => {
   it("defaults bind host to loopback 127.0.0.1 and respects CLOUD_CE_HOST / HOST overrides", () => {
     expect(DEFAULT_CLOUD_CE_HOST).toBe("127.0.0.1");
     expect(resolveBindHost({})).toBe("127.0.0.1");
@@ -894,7 +894,7 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
     }
   });
 
-  it("returns 404 on GET /catalog.json.sig when absent or when symlinked outside catalogDir (BUG-045)", async () => {
+  it("returns 404 on GET /catalog.json.sig when absent or when symlinked outside catalogDir", async () => {
     const src = makeTempDir("jfx-unsigned-src-");
     const cat = makeTempDir("jfx-unsigned-cat-");
     writeSampleJfx(src);
@@ -925,7 +925,7 @@ describe("JustFixIt Cloud CE server startup, bind host, and HMAC-SHA384 confirma
   });
 });
 
-describe("Cloud CE fail-closed server-side catalog verification (BUG-061 / #115)", () => {
+describe("Cloud CE fail-closed server-side catalog verification", () => {
   it("refuses startup when catalog.json is present without a trusted public key unless allowUnsignedCatalog is explicitly true", () => {
     const src = makeTempDir("jfx-v115-src-");
     const cat = makeTempDir("jfx-v115-cat-");
@@ -1159,7 +1159,7 @@ describe("Cloud CE fail-closed server-side catalog verification (BUG-061 / #115)
   });
 });
 
-describe("Cloud CE exact fix lookup, secret/API-key entropy, and multi-actor env (BUG-061 / justfixit-cloud-ce#17)", () => {
+describe("Cloud CE exact fix lookup, secret/API-key entropy, and multi-actor env", () => {
   it("returns 404 FIX_NOT_FOUND on GET /api/v1/fix/:id for unknown IDs instead of fuzzy fallback", async () => {
     const src = makeTempDir("jfx-exact-src-");
     const cat = makeTempDir("jfx-exact-cat-");

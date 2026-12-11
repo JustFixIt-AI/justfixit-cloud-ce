@@ -2,7 +2,7 @@
  * Deterministic unit tests for `@justfixit/jfx-lang` real command executor
  * (`validateExecutorCommand` and `createRealExecutor`).
  *
- * Proves the BUG-003 security invariants:
+ * Proves the security invariants:
  *   1. Target executable allowlist validation runs *before* elevation handling
  *      so `elevated: true` can never smuggle a disallowed binary through `sudo`
  *      (under both `skipElevated: false` and `skipElevated: true`).
@@ -401,7 +401,7 @@ describe("createRealExecutor (fail-closed pre-elevation security & execFile wiri
   });
 });
 
-describe("validateExecutorCommand — every allowlisted executable has an argv policy (BUG-003 QA follow-up)", () => {
+describe("validateExecutorCommand — every allowlisted executable has an argv policy (QA follow-up)", () => {
   it("accepts the exact argv shapes emitted by the platform translators", () => {
     const ok: Array<[string, string[]]> = [
       ["brew", ["install", "--", "wget"]],

@@ -10,6 +10,10 @@ import type { JFXOperation } from "../parser.js";
 import {
   buildModifyConfigArgs,
   expandSystemToolArgs,
+  isCriticalProcess,
+  isCriticalService,
+  isCryptsvcService,
+  isUnconditionallyCriticalService,
   isWindowsMachineRegistryHive,
   validateAdapterName,
   validateBrowserName,
@@ -18,6 +22,7 @@ import {
   validateDnsServer,
   validateHostnameOrIp,
   validateIdentifier,
+  validateMutatingWindowsRegistryPath,
   validatePathArg,
   validatePort,
   validateReadonlyPathArg,
@@ -38,7 +43,10 @@ export type { PlatformCommand };
  * @returns Typed argv command descriptor (`executable`, `args`, optional `elevated`).
  * @throws {Error} If the operation is unknown or any argument fails validation.
  */
-export function translateToWindows(op: JFXOperation): PlatformCommand {
+export function translateToWindows(
+  op: JFXOperation,
+  options: { allowPairedCryptsvcStop?: boolean } = {},
+): PlatformCommand {
   switch (op.type) {
     // ── Services ──
     case "RESTART_SERVICE": {
@@ -52,6 +60,12 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
     }
     case "STOP_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isUnconditionallyCriticalService(name)) {
+        throw new Error(`Blocked STOP_SERVICE on critical service: "${name}"`);
+      }
+      if (isCryptsvcService(name) && options.allowPairedCryptsvcStop !== true) {
+        throw new Error(`Blocked unpaired STOP_SERVICE on critical service: "${name}"`);
+      }
       return { executable: "sc.exe", args: ["stop", name], elevated: true };
     }
     case "ENABLE_SERVICE": {
@@ -60,16 +74,25 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
     }
     case "DISABLE_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked DISABLE_SERVICE on critical service: "${name}"`);
+      }
       return { executable: "sc.exe", args: ["config", name, "start=disabled"], elevated: true };
     }
 
     // ── Process ──
     case "KILL_PROCESS": {
       const name = validateIdentifier(op.args[0], "process name");
+      if (isCriticalProcess(name)) {
+        throw new Error(`Blocked KILL_PROCESS on critical process: "${name}"`);
+      }
       return { executable: "taskkill.exe", args: ["/F", "/IM", name], elevated: true };
     }
     case "STOP_PROCESS": {
       const name = validateIdentifier(op.args[0], "process name");
+      if (isCriticalProcess(name)) {
+        throw new Error(`Blocked STOP_PROCESS on critical process: "${name}"`);
+      }
       return { executable: "taskkill.exe", args: ["/IM", name] };
     }
     case "WAIT_FOR_PROCESS": {
@@ -119,8 +142,8 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
 
     // ── Registry ──
     case "SET_REGISTRY": {
-      const keyPath = validateWindowsRegistryPath(op.args[0]);
       const valueName = validateConfigKey(op.args[1]);
+      const keyPath = validateMutatingWindowsRegistryPath(op.args[0], { valueName });
       const valueData = validateConfigValue(op.args[2]);
       return {
         executable: "reg.exe",
@@ -129,7 +152,7 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
       };
     }
     case "DELETE_REGISTRY": {
-      const keyPath = validateWindowsRegistryPath(op.args[0]);
+      const keyPath = validateMutatingWindowsRegistryPath(op.args[0], { isDelete: true });
       return {
         executable: "reg.exe",
         args: ["delete", keyPath, "/f"],
@@ -171,7 +194,7 @@ export function translateToWindows(op: JFXOperation): PlatformCommand {
 
     // ── Software ──
     // Pin WinGet install/upgrade/repair to `--exact --source winget --disable-interactivity`
-    // so a rogue custom WinGet source or substring match cannot hijack resolution (BUG-035).
+    // so a rogue custom WinGet source or substring match cannot hijack resolution.
     case "INSTALL_PACKAGE": {
       const id = validateIdentifier(op.args[0], "package id");
       return {

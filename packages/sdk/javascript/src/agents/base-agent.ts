@@ -1,5 +1,5 @@
 /**
- * Shared Fail-Closed Base Class & Security Validators for IoT `ExecutionAgent` Plugins (`FEAT-031` / `ADR-023` / `BUG-054`).
+ * Shared Fail-Closed Base Class & Security Validators for IoT `ExecutionAgent` Plugins (`ADR-023`).
  *
  * Centralizes the non-negotiable security invariants enforced by every concrete
  * IoT/device plugin (`NetworkSshSnmpAgent`, `PrinterIppMdnsAgent`,
@@ -168,7 +168,7 @@ export function isValidIpv6Address(raw: string): boolean {
  * Returns `true` iff `host` is a strict local RFC1918 IPv4 address, IPv6 ULA
  * (`fc00::/7`), or mDNS `.local` hostname.
  *
- * Security invariant (`ADR-023` §2.1 & §2.2, `BUG-054`):
+ * Security invariant (`ADR-023` §2.1 & §2.2):
  * Aligned with `isStrictPrivateLanIp`: rejects public internet IPs, DNS
  * hostnames outside `.local`, malformed IPv6 literals (`fd00:80`, `fd00::::1`),
  * link-local (`169.254.0.0/16`, `fe80::/10`), and loopback/metadata endpoints

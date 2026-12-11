@@ -75,7 +75,7 @@ export const fileOperations: Record<string, OperationDefinition> = {
     riskLevel: "medium",
     platforms: ["windows", "macos", "linux"],
     description: "Modify a configuration file key-value pair",
-    argSchema: { minArgs: 3, maxArgs: 3, pattern: /^(.+?)\s+(.+?)\s+(.+)$/ },
+    argSchema: { minArgs: 3, maxArgs: 4, pattern: /^(.+?)\s+(.+?)\s+(.+)$/ },
     producesVariable: false,
   },
   SET_PERMISSION: {

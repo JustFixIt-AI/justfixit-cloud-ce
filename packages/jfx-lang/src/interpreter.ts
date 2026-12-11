@@ -17,7 +17,16 @@ import type {
   ExecutionResult,
   ExecutionOutcome,
 } from "@justfixit/shared-types";
-import { parseOperation, validateOperation, type JFXOperation, type OnFail } from "./parser.js";
+import {
+  parseOperation,
+  validateConditionExpression,
+  validateOperation,
+  type JFXOperation,
+  type OnFail,
+  type ValidateOperationOptions,
+} from "./parser.js";
+import { isPackagePairedCryptsvcStopAllowed } from "./validator.js";
+import type { SnapshotProvider } from "./snapshot.js";
 import { translateToWindows, type PlatformCommand as WinCmd } from "./platform/windows.js";
 import { translateToMacos, type PlatformCommand as MacCmd } from "./platform/macos.js";
 import { translateToLinux, type PlatformCommand as LinuxCmd } from "./platform/linux.js";
@@ -49,6 +58,12 @@ export interface InterpreterOptions {
   executor?: CommandExecutor;
   /** Called for each step before and after execution. */
   onStep?: (event: StepEvent) => void;
+  /**
+   * Optional fail-closed pre-execution snapshot provider.
+   * When provided, `execute()` awaits this hook before any pre-flight check or
+   * step and aborts with `outcome: "failure"` if snapshot creation fails.
+   */
+  createSnapshot?: SnapshotProvider;
 }
 
 export interface StepEvent {
@@ -56,6 +71,18 @@ export interface StepEvent {
   stepNumber: number;
   op: string;
   error?: string;
+}
+
+/** Strips an optional safe trailing comparison suffix (`==`, `!=`, `in [...]`) from a condition/verify expression. */
+function stripConditionPredicateForExec(expr: string): string {
+  const trimmed = expr.trim();
+  for (const sep of [" == ", " != ", " in ", " IN "]) {
+    const idx = trimmed.indexOf(sep);
+    if (idx !== -1) {
+      return trimmed.slice(0, idx).trim();
+    }
+  }
+  return trimmed;
 }
 
 // ─── Variable store ─────────────────────────────────────────────
@@ -119,10 +146,14 @@ function detectPlatform(): Platform {
 
 // ─── Translate operation ────────────────────────────────────────
 
-function translateOp(op: JFXOperation, platform: Platform): PlatformCommand {
+function translateOp(
+  op: JFXOperation,
+  platform: Platform,
+  allowPairedCryptsvcStop = false,
+): PlatformCommand {
   switch (platform) {
     case "windows":
-      return translateToWindows(op);
+      return translateToWindows(op, { allowPairedCryptsvcStop });
     case "macos":
       return translateToMacos(op);
     case "linux":
@@ -141,6 +172,7 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
   const defaultTimeout = (options.defaultTimeoutSeconds ?? 300) * 1000;
   const executor = options.executor ?? noopExecutor;
   const onStep = options.onStep;
+  const createSnapshot = options.createSnapshot;
 
   /**
    * Execute a single operation. Returns ok/error plus stdout for variable capture.
@@ -150,6 +182,7 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
     action: string,
     timeoutMs: number,
     vars: Map<string, string>,
+    validationOptions: ValidateOperationOptions = {},
   ): Promise<{ ok: boolean; error?: string; stdout?: string; variable?: string }> {
     // Substitute variables before parsing
     const resolvedAction = substituteVariables(action, vars);
@@ -163,7 +196,7 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
     }
 
     // Validate
-    const validation = validateOperation(op);
+    const validation = validateOperation(op, validationOptions);
     if (!validation.valid) {
       return { ok: false, error: validation.errors.join("; ") };
     }
@@ -175,9 +208,15 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
 
     // IF condition: evaluate the condition (everything after "IF ") as a command
     if (op.type === "IF") {
-      // The condition is the args joined — this is a diagnostic operation to evaluate
-      const conditionStr = op.args.join(" ");
-      const condResult = await runOperation(conditionStr, timeoutMs, vars);
+      // Preserve quoting from rawArgs and strip any trailing comparison predicate
+      const rawCondition =
+        typeof op.rawArgs === "string" && op.rawArgs.trim().length > 0
+          ? op.rawArgs.trim()
+          : op.args.join(" ");
+      const conditionStr = stripConditionPredicateForExec(rawCondition);
+      const condResult = await runOperation(conditionStr, timeoutMs, vars, {
+        platforms: [platform],
+      });
       // Return ok=true if condition passes, ok=false if it doesn't
       return { ok: condResult.ok, stdout: condResult.stdout };
     }
@@ -199,7 +238,7 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
     // Translate
     let cmd: PlatformCommand;
     try {
-      cmd = translateOp(op, platform);
+      cmd = translateOp(op, platform, validationOptions.allowPairedCryptsvcStop === true);
     } catch (e: unknown) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
@@ -229,6 +268,8 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
     steps: JfxStep[],
     rollbackSteps: JfxStep[],
     vars: Map<string, string>,
+    execValidationOptions: ValidateOperationOptions,
+    rollbackValidationOptions: ValidateOperationOptions,
   ): Promise<{
     completed: number;
     outcome: ExecutionOutcome;
@@ -259,7 +300,12 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
           op: step.op,
         });
 
-        const condResult = await runOperation(step.op, timeoutMs, vars);
+        const condResult = await runOperation(
+          step.op,
+          timeoutMs,
+          vars,
+          execValidationOptions,
+        );
         const endIfIndex = ifBlockMap.get(i);
 
         if (!condResult.ok) {
@@ -308,7 +354,12 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
         op: step.op,
       });
 
-      const result = await runOperation(step.op, timeoutMs, vars);
+      const result = await runOperation(
+        step.op,
+        timeoutMs,
+        vars,
+        execValidationOptions,
+      );
 
       if (result.ok) {
         completed++;
@@ -342,9 +393,24 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
           i++;
           continue;
 
+        case "SKIP":
+          onStep?.({
+            kind: "skip",
+            stepNumber: step.step,
+            op: step.op,
+            error: result.error,
+          });
+          i++;
+          continue;
+
         case "RETRY": {
           // One retry attempt
-          const retry = await runOperation(step.op, timeoutMs, vars);
+          const retry = await runOperation(
+            step.op,
+            timeoutMs,
+            vars,
+            execValidationOptions,
+          );
           if (retry.ok) {
             completed++;
             if (retry.variable && retry.stdout !== undefined) {
@@ -368,7 +434,7 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
         }
 
         case "ROLLBACK":
-          // Execute rollback steps
+          // Execute rollback steps (paired cryptsvc stop is NEVER allowed in rollback)
           for (const rStep of rollbackSteps) {
             onStep?.({
               kind: "rollback",
@@ -381,6 +447,7 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
                 ? rStep.timeout_seconds * 1000
                 : defaultTimeout,
               vars,
+              rollbackValidationOptions,
             );
           }
           rollbackPerformed = true;
@@ -412,11 +479,62 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
     // Shared variable store for the entire package execution
     const vars = new Map<string, string>();
 
+    // Optional fail-closed pre-execution snapshot gate (runs before any pre-flight or step)
+    if (createSnapshot) {
+      try {
+        const snapshot = await createSnapshot(pkg);
+        if (
+          !snapshot ||
+          typeof snapshot.id !== "string" ||
+          snapshot.id.trim().length === 0 ||
+          typeof snapshot.backupDir !== "string" ||
+          snapshot.backupDir.trim().length === 0
+        ) {
+          return {
+            fix_id: fixId,
+            package_id: pkg.package_id,
+            outcome: "failure",
+            steps_completed: 0,
+            steps_total: pkg.execution.steps.length,
+            execution_time_seconds: (Date.now() - startTime) / 1000,
+            health_score_before: 0,
+            health_score_after: 0,
+            rollback_performed: false,
+            error: "Pre-execution snapshot failed: provider returned an invalid snapshot record",
+          };
+        }
+      } catch (err: unknown) {
+        return {
+          fix_id: fixId,
+          package_id: pkg.package_id,
+          outcome: "failure",
+          steps_completed: 0,
+          steps_total: pkg.execution.steps.length,
+          execution_time_seconds: (Date.now() - startTime) / 1000,
+          health_score_before: 0,
+          health_score_after: 0,
+          rollback_performed: false,
+          error: `Pre-execution snapshot failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    // Compute paired cryptsvc stop allowance once using the hardened validator helper
+    const allowPairedCryptsvcStop = isPackagePairedCryptsvcStopAllowed(pkg);
+    const execValidationOptions: ValidateOperationOptions = {
+      platforms: [platform],
+      allowPairedCryptsvcStop,
+    };
+    const rollbackValidationOptions: ValidateOperationOptions = {
+      platforms: [platform],
+      allowPairedCryptsvcStop: false,
+    };
+
     // Pre-flight checks
     for (const check of pkg.execution.pre_flight ?? []) {
       // Support legacy string format and new JfxStep object format
       const opStr = typeof check === "string" ? check : check.op;
-      const result = await runOperation(opStr, defaultTimeout, vars);
+      const result = await runOperation(opStr, defaultTimeout, vars, execValidationOptions);
       if (!result.ok) {
         return {
           fix_id: fixId,
@@ -439,14 +557,20 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
       outcome,
       rollbackPerformed,
       error,
-    } = await runSteps(pkg.execution.steps, pkg.rollback.steps, vars);
+    } = await runSteps(
+      pkg.execution.steps,
+      pkg.rollback.steps,
+      vars,
+      execValidationOptions,
+      rollbackValidationOptions,
+    );
 
     // Post-flight (only on success or partial)
     if (outcome === "success") {
       for (const check of pkg.execution.post_flight ?? []) {
         // Support legacy string format and new JfxStep object format
         const opStr = typeof check === "string" ? check : check.op;
-        await runOperation(opStr, defaultTimeout, vars);
+        await runOperation(opStr, defaultTimeout, vars, execValidationOptions);
       }
     }
 
@@ -455,7 +579,15 @@ export function createInterpreter(options: InterpreterOptions = {}): JFXInterpre
     if (outcome === "success" && pkg.verification.success_criteria.length > 0) {
       let allPassed = true;
       for (const criterion of pkg.verification.success_criteria) {
-        const result = await runOperation(criterion, defaultTimeout, vars);
+        const condValidation = validateConditionExpression(criterion, {
+          platforms: [platform],
+        });
+        if (!condValidation.valid) {
+          allPassed = false;
+          break;
+        }
+        const opToRun = stripConditionPredicateForExec(criterion);
+        const result = await runOperation(opToRun, defaultTimeout, vars, rollbackValidationOptions);
         if (!result.ok) {
           allPassed = false;
           break;

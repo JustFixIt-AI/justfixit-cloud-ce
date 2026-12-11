@@ -1,5 +1,5 @@
 /**
- * SSH / SNMP Network Device `ExecutionAgent` Plugin (`FEAT-031` / `ADR-023` §2.1).
+ * SSH / SNMP Network Device `ExecutionAgent` Plugin (`ADR-023` §2.1).
  *
  * Manages LAN routers, switches, and wireless access points over an injected,
  * strictly constrained SSH/NETCONF/UCI + SNMPv3 transport adapter.

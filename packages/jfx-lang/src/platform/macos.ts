@@ -11,6 +11,8 @@ import {
   CANONICAL_MACOS_SOCKETFILTERFW,
   buildModifyConfigArgs,
   expandSystemToolArgs,
+  isCriticalProcess,
+  isCriticalService,
   macosSystemToolRequiresAdmin,
   validateAdapterName,
   validateBrowserName,
@@ -52,6 +54,9 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     }
     case "STOP_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked STOP_SERVICE on critical service: "${name}"`);
+      }
       return { executable: "launchctl", args: ["stop", name], elevated: true };
     }
     case "ENABLE_SERVICE": {
@@ -64,6 +69,9 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     }
     case "DISABLE_SERVICE": {
       const name = validateIdentifier(op.args[0], "service name");
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked DISABLE_SERVICE on critical service: "${name}"`);
+      }
       return {
         executable: "launchctl",
         args: ["disable", `system/${name}`],
@@ -74,10 +82,16 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     // ── Process ──
     case "KILL_PROCESS": {
       const name = validateIdentifier(op.args[0], "process name");
+      if (isCriticalProcess(name)) {
+        throw new Error(`Blocked KILL_PROCESS on critical process: "${name}"`);
+      }
       return { executable: "killall", args: ["--", name] };
     }
     case "STOP_PROCESS": {
       const name = validateIdentifier(op.args[0], "process name");
+      if (isCriticalProcess(name)) {
+        throw new Error(`Blocked STOP_PROCESS on critical process: "${name}"`);
+      }
       return { executable: "pkill", args: ["-TERM", "-x", "--", name] };
     }
     case "WAIT_FOR_PROCESS": {

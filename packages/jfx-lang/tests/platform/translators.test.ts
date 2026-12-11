@@ -606,7 +606,7 @@ describe("Fail-closed argument validation across all three translators", () => {
     ).toThrow(/leading '\/' rejected/);
   });
 
-  it("pins Windows WinGet install/upgrade/repair to --exact --source winget --disable-interactivity (BUG-035)", () => {
+  it("pins Windows WinGet install/upgrade/repair to --exact --source winget --disable-interactivity", () => {
     expect(translateToWindows({ type: "INSTALL_PACKAGE", args: ["Malwarebytes.AdwCleaner"] })).toEqual({
       executable: "winget.exe",
       args: [
@@ -655,7 +655,7 @@ describe("Fail-closed argument validation across all three translators", () => {
   });
 });
 
-describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed (BUG-003 QA follow-up)", () => {
+describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed (QA follow-up)", () => {
   it("accepts the exact catalog argv shapes for previously policy-less tools", () => {
     const ok: Array<[(op: JFXOperation) => { args: string[] }, string[]]> = [
       [translateToWindows, ["dism", "/Online /Cleanup-Image /RestoreHealth"]],
@@ -680,6 +680,8 @@ describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed 
       [translateToMacos, ["networksetup", "-setdnsservers Wi-Fi Empty"]],
       [translateToLinux, ["journalctl", "--vacuum-time=7d"]],
       [translateToLinux, ["journalctl", "--vacuum-size=500M"]],
+      [translateToLinux, ["journalctl", "-u", "sshd", "-n", "50", "--no-pager"]],
+      [translateToLinux, ["journalctl", "--disk-usage"]],
       [translateToLinux, ["lsblk", "-f"]],
       [translateToLinux, ["uname", "-a"]],
     ];
@@ -717,10 +719,17 @@ describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed 
       [translateToMacos, ["networksetup", "-setairportpower en0 on extra"]],
       [translateToLinux, ["journalctl", "--rotate"]],
       [translateToLinux, ["journalctl", "--flush"]],
+      [translateToLinux, ["journalctl", "--relinquish-var"]],
+      [translateToLinux, ["journalctl", "--vacuum-size=1K"]],
+      [translateToLinux, ["journalctl", "--vacuum-size=99M"]],
+      [translateToLinux, ["journalctl", "--vacuum-time=6d"]],
+      [translateToLinux, ["journalctl", "--vacuum-time=1h"]],
+      [translateToLinux, ["journalctl", "--vacuum-files=1"]],
+      [translateToLinux, ["journalctl", "--vacuum-size", "500M"]],
       [translateToLinux, ["journalctl", "-D /tmp/evil"]],
       [translateToLinux, ["lsblk", "/dev/sda"]],
       [translateToLinux, ["uname", "-a -r"]],
-      // BUG-026: pmset -g Rust parity (at most 1 safe alphanumeric sub-query <= 24 chars)
+      // pmset -g Rust parity (at most 1 safe alphanumeric sub-query <= 24 chars)
       [translateToMacos, ["pmset", "-g batt extra"]],
       [translateToMacos, ["pmset", "-g -a"]],
       [translateToMacos, ["pmset", "-g batt;whoami"]],
@@ -732,7 +741,7 @@ describe("RUN_SYSTEM_TOOL argv policies — every allowlisted tool fails closed 
     }
   });
 
-  it("BUG-026: accepts safe pmset -g and single alphanumeric pmset -g <subquery> forms", () => {
+  it("accepts safe pmset -g and single alphanumeric pmset -g <subquery> forms", () => {
     for (const args of [
       ["pmset", "-g"],
       ["pmset", "-g batt"],

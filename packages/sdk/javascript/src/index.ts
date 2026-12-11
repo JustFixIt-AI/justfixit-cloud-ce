@@ -60,7 +60,7 @@ export type {
   OutcomeReportRequest,
 } from "./types.js";
 
-// Reference IoT / Device ExecutionAgent plugins (FEAT-031 / ADR-023)
+// Reference IoT / Device ExecutionAgent plugins (ADR-023)
 export {
   DEVICE_CLASSES,
   AGENT_TRANSPORTS,

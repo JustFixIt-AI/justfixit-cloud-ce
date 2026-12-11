@@ -37,7 +37,7 @@
 export { createCommunityRouter } from "./community-router.js";
 export type { CommunityInferenceClient, CommunityRouterOptions } from "./community-router.js";
 
-// Multi-model OSS fallback router (ADR-021 / FEAT-029)
+// Multi-model OSS fallback router (ADR-021)
 export {
   DEFAULT_OSS_MODEL_POOL,
   OSS_ROUTER_LIMITS,

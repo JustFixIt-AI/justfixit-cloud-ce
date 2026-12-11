@@ -1,13 +1,47 @@
 /**
  * JFX Package Validator
  *
- * Validates entire JFX packages against the JSON Schema and also
- * performs semantic checks (operation validity, safety constraints).
+ * Validates entire JFX packages against the JSON Schema and performs full
+ * semantic, safety, platform-scoping, size-limit, signature-integrity (VAL-01),
+ * destructive rollback-coverage (VAL-02), and provenance validation with
+ * 1:1 parity against the Rust `justfixit-jfx` validator.
  */
 
 import type { JfxPackage } from "@justfixit/shared-types";
 import schema from "./schema/jfx-package.schema.json" with { type: "json" };
-import { parseOperation, validateOperation } from "./parser.js";
+import { getOperation, type Platform } from "./operations/index.js";
+import {
+  MAX_OPERATION_LENGTH,
+  parseOperation,
+  validateConditionExpression,
+  validateOperation,
+  type ValidateOperationOptions,
+} from "./parser.js";
+import { isCryptsvcService } from "./platform/validate.js";
+
+// ─── Constants ───────────────────────────────────────────────────
+
+/** Maximum total execution steps allowed in a single JFX package (matches Rust validator). */
+export const MAX_STEPS = 10_000;
+
+export { MAX_OPERATION_LENGTH };
+
+const VALID_PLATFORMS: ReadonlySet<Platform> = new Set(["windows", "macos", "linux"]);
+
+/** Destructive operation categories requiring restorative rollback coverage (VAL-02). */
+const DESTRUCTIVE_CATEGORIES: ReadonlySet<string> = new Set([
+  "file",
+  "registry",
+  "software",
+  "system",
+]);
+
+/** Specific non-file/registry/software/system operations that mutate persistent state (VAL-02). */
+const DESTRUCTIVE_OP_NAMES: ReadonlySet<string> = new Set([
+  "STOP_SERVICE",
+  "DISABLE_SERVICE",
+  "SET_DNS_SERVER",
+]);
 
 // ─── Types ───────────────────────────────────────────────────────
 
@@ -167,45 +201,271 @@ function validateSchema(
   }
 }
 
-// ─── Semantic validation ────────────────────────────────────────
+// ─── Semantic validation helpers ─────────────────────────────────
 
-function validateOperationsInList(
-  operations: unknown,
+/**
+ * Returns `true` if `opName` is a destructive operation requiring restorative
+ * rollback coverage under VAL-02 (`file`, `registry`, `software`, `system`,
+ * `STOP_SERVICE`, `DISABLE_SERVICE`, `SET_DNS_SERVER`).
+ */
+export function isDestructiveOperation(opName: string): boolean {
+  if (DESTRUCTIVE_OP_NAMES.has(opName)) {
+    return true;
+  }
+  const def = getOperation(opName);
+  return def !== undefined && DESTRUCTIVE_CATEGORIES.has(def.category);
+}
+
+/**
+ * Returns `true` if `opName` can serve as a restorative rollback action
+ * (any non-`flow`, non-`diagnostic` operation).
+ */
+export function isRestorativeOperation(opName: string): boolean {
+  const def = getOperation(opName);
+  return def !== undefined && def.category !== "flow" && def.category !== "diagnostic";
+}
+
+/** Extracts validated target platforms from `pkg.metadata.platform`. */
+function extractTargetPlatforms(pkg: JfxPackage): Platform[] {
+  const raw = (pkg.metadata as { platform?: unknown } | undefined)?.platform;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const platforms: Platform[] = [];
+  for (const item of raw) {
+    if (
+      typeof item === "string" &&
+      VALID_PLATFORMS.has(item as Platform) &&
+      !platforms.includes(item as Platform)
+    ) {
+      platforms.push(item as Platform);
+    }
+  }
+  return platforms;
+}
+
+/** Collects raw operation strings from an array of step objects. */
+function collectStepOpStrings(steps: unknown): string[] {
+  if (!Array.isArray(steps)) {
+    return [];
+  }
+  const ops: string[] = [];
+  for (const step of steps) {
+    if (step && typeof step === "object" && !Array.isArray(step)) {
+      const opVal = (step as Record<string, unknown>)["op"];
+      if (typeof opVal === "string") {
+        ops.push(opVal);
+      }
+    }
+  }
+  return ops;
+}
+
+/**
+ * Determines whether a package satisfies the strict paired `cryptsvc` policy:
+ *   1. Execution (`pre_flight` -> `steps` -> `post_flight`) tracks `IF`/`END_IF`
+ *      nesting depth; EVERY `STOP_SERVICE cryptsvc` at any depth MUST be
+ *      followed later in execution by an **unconditional** (`depth === 0`)
+ *      `START_SERVICE cryptsvc` or `RESTART_SERVICE cryptsvc`.
+ *   2. `rollback.steps` MUST contain at least one **unconditional** (`depth === 0`)
+ *      `START_SERVICE cryptsvc` or `RESTART_SERVICE cryptsvc` and MUST NOT
+ *      contain any `STOP_SERVICE` or `DISABLE_SERVICE` targeting `cryptsvc`.
+ */
+export function isPairedCryptsvcStopAllowed(
+  executionOps: readonly string[],
+  rollbackOps: readonly string[],
+): boolean {
+  // Check ordered execution: every STOP_SERVICE cryptsvc must precede an unconditional START/RESTART.
+  let execDepth = 0;
+  let hasStop = false;
+  let pendingStop = false;
+  for (const line of executionOps) {
+    let parsed;
+    try {
+      parsed = parseOperation(line);
+    } catch {
+      continue;
+    }
+    if (parsed.type === "IF") {
+      execDepth += 1;
+      continue;
+    }
+    if (parsed.type === "END_IF") {
+      execDepth = Math.max(0, execDepth - 1);
+      continue;
+    }
+    if (parsed.type === "STOP_SERVICE" && parsed.args[0] && isCryptsvcService(parsed.args[0])) {
+      hasStop = true;
+      pendingStop = true;
+    } else if (
+      execDepth === 0 &&
+      (parsed.type === "START_SERVICE" || parsed.type === "RESTART_SERVICE") &&
+      parsed.args[0] &&
+      isCryptsvcService(parsed.args[0])
+    ) {
+      pendingStop = false;
+    }
+  }
+  if (!hasStop || pendingStop) {
+    return false;
+  }
+
+  // Check rollback: must include an unconditional START/RESTART cryptsvc and never stop/disable it.
+  let rbDepth = 0;
+  let hasUnconditionalRollbackRestore = false;
+  for (const line of rollbackOps) {
+    let parsed;
+    try {
+      parsed = parseOperation(line);
+    } catch {
+      continue;
+    }
+    if (parsed.type === "IF") {
+      rbDepth += 1;
+      continue;
+    }
+    if (parsed.type === "END_IF") {
+      rbDepth = Math.max(0, rbDepth - 1);
+      continue;
+    }
+    if (
+      (parsed.type === "STOP_SERVICE" || parsed.type === "DISABLE_SERVICE") &&
+      parsed.args[0] &&
+      isCryptsvcService(parsed.args[0])
+    ) {
+      return false;
+    }
+    if (
+      rbDepth === 0 &&
+      (parsed.type === "START_SERVICE" || parsed.type === "RESTART_SERVICE") &&
+      parsed.args[0] &&
+      isCryptsvcService(parsed.args[0])
+    ) {
+      hasUnconditionalRollbackRestore = true;
+    }
+  }
+  return hasUnconditionalRollbackRestore;
+}
+
+/** Convenience wrapper computing {@link isPairedCryptsvcStopAllowed} for a `JfxPackage`. */
+export function isPackagePairedCryptsvcStopAllowed(pkg: JfxPackage): boolean {
+  const executionOpStrings = [
+    ...collectStepOpStrings(pkg.execution?.pre_flight),
+    ...collectStepOpStrings(pkg.execution?.steps),
+    ...collectStepOpStrings(pkg.execution?.post_flight),
+  ];
+  const rollbackOpStrings = collectStepOpStrings(pkg.rollback?.steps);
+  return isPairedCryptsvcStopAllowed(executionOpStrings, rollbackOpStrings);
+}
+
+function validateConditionList(
+  expressions: unknown,
   sectionPath: string,
+  options: ValidateOperationOptions,
   errors: PackageValidationError[],
 ): void {
-  if (!Array.isArray(operations)) {
+  if (!Array.isArray(expressions)) {
     return;
   }
-  operations.forEach((line, i) => {
+  expressions.forEach((line, i) => {
     const itemPath = `${sectionPath}[${i}]`;
     if (typeof line !== "string") {
       if (!errors.some((e) => e.path === itemPath)) {
         errors.push({
           path: itemPath,
-          message: "Operation must be a non-empty string",
+          message: "Condition expression must be a non-empty string",
         });
       }
       return;
     }
-    try {
-      const op = parseOperation(line);
-      const result = validateOperation(op);
-      if (!result.valid) {
-        for (const err of result.errors) {
-          errors.push({
-            path: itemPath,
-            message: err,
-          });
-        }
+    const result = validateConditionExpression(line, options);
+    if (!result.valid) {
+      for (const err of result.errors) {
+        errors.push({
+          path: itemPath,
+          message: err,
+        });
       }
-    } catch (e: unknown) {
-      errors.push({
-        path: itemPath,
-        message: e instanceof Error ? e.message : String(e),
-      });
     }
   });
+}
+
+function validateVerificationSteps(
+  steps: unknown,
+  sectionPath: string,
+  options: ValidateOperationOptions,
+  errors: PackageValidationError[],
+): void {
+  if (!Array.isArray(steps)) {
+    return;
+  }
+  steps.forEach((step, i) => {
+    const stepPath = `${sectionPath}[${i}]`;
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      return;
+    }
+    const opValue = (step as Record<string, unknown>)["op"];
+    if (typeof opValue !== "string") {
+      return;
+    }
+    const result = validateConditionExpression(opValue, options);
+    if (!result.valid) {
+      for (const err of result.errors) {
+        errors.push({
+          path: `${stepPath}.op`,
+          message: err,
+        });
+      }
+    }
+  });
+}
+
+/**
+ * VAL-02: Every package performing a destructive operation in `execution` must
+ * provide at least one restorative rollback step (not merely LOG/WAIT/VERIFY
+ * or read-only diagnostic checks).
+ */
+function validateRollbackCoverage(
+  executionOps: readonly string[],
+  rollbackOps: readonly string[],
+  errors: PackageValidationError[],
+): void {
+  let hasDestructive = false;
+  for (const line of executionOps) {
+    try {
+      const parsed = parseOperation(line);
+      if (isDestructiveOperation(parsed.type)) {
+        hasDestructive = true;
+        break;
+      }
+    } catch {
+      // Syntax errors are already reported by step validation.
+    }
+  }
+  if (!hasDestructive) {
+    return;
+  }
+
+  let hasRestorative = false;
+  for (const line of rollbackOps) {
+    try {
+      const parsed = parseOperation(line);
+      if (isRestorativeOperation(parsed.type)) {
+        hasRestorative = true;
+        break;
+      }
+    } catch {
+      // Syntax errors are already reported by step validation.
+    }
+  }
+
+  if (!hasRestorative) {
+    errors.push({
+      path: "$.rollback",
+      message:
+        "Package performs a destructive operation but the rollback section provides no restorative rollback coverage (only logging/diagnostic steps); each destructive package must include a restorative rollback step (VAL-02)",
+    });
+  }
 }
 
 // ─── Signature integrity (VAL-01) ───────────────────────────────
@@ -216,7 +476,6 @@ function validateOperationsInList(
 // platform signature whose value is malformed (missing field or a `signature`
 // payload that is not valid hex and could therefore never cryptographically
 // verify) is a TAMPERED/invalid signature and is hard-rejected (fail-closed).
-// Previously such a signature passed validation as a non-blocking warning.
 //
 // Per docs/architecture/SIGNATURE_CONTRACT.md the wire format is hex (case-insensitive on input).
 
@@ -288,16 +547,13 @@ function validateSignatures(
 // ─── Provenance validation (additive contract) ──────────────────
 //
 // Provenance is OPTIONAL — absence is never an error. When present, the
-// generated_by enum and generated_at ISO-date are checked semantically
-// (the schema walker covers structural shape; this handles enum + date
-// semantics that the minimal walker doesn't express).
+// generated_by enum (`"pipeline" | "human"`), forbidden internal host fields,
+// and generated_at ISO-date are checked semantically.
 //
-// A package with generated_by:"worker-farm" is signed with the provenance
-// block as part of the canonical content (computeContentHash strips only
-// `signatures`), so an attacker cannot alter the block without breaking
-// the Ed25519 signature. See docs/architecture/PROVENANCE_CONTRACT.md.
+// Provenance is part of the canonical signed payload (computeContentHash strips
+// only `signatures`), so tampering breaks signature verification.
 
-const VALID_GENERATED_BY = new Set<string>(["worker-farm", "human"]);
+const VALID_GENERATED_BY = new Set<string>(["pipeline", "human"]);
 
 export function validateProvenance(
   provenance: unknown,
@@ -315,12 +571,21 @@ export function validateProvenance(
   }
   const p = provenance as Record<string, unknown>;
 
+  if ("worker_host" in p && !errors.some((e) => e.path === "$.provenance.worker_host")) {
+    errors.push({
+      path: "$.provenance.worker_host",
+      message: 'provenance field "worker_host" is forbidden',
+    });
+  }
+
   // generated_by is required inside the block and must be an allowed enum value
   if (!("generated_by" in p)) {
-    errors.push({
-      path: "$.provenance.generated_by",
-      message: "provenance.generated_by is required",
-    });
+    if (!errors.some((e) => e.path === "$.provenance.generated_by")) {
+      errors.push({
+        path: "$.provenance.generated_by",
+        message: "provenance.generated_by is required",
+      });
+    }
   } else if (typeof p["generated_by"] !== "string" || !VALID_GENERATED_BY.has(p["generated_by"])) {
     errors.push({
       path: "$.provenance.generated_by",
@@ -342,6 +607,7 @@ export function validateProvenance(
 function validateSteps(
   steps: unknown,
   sectionPath: string,
+  options: ValidateOperationOptions,
   errors: PackageValidationError[],
 ): void {
   if (!Array.isArray(steps)) {
@@ -375,7 +641,7 @@ function validateSteps(
     }
     try {
       const op = parseOperation(opValue);
-      const result = validateOperation(op);
+      const result = validateOperation(op, options);
       if (!result.valid) {
         for (const err of result.errors) {
           errors.push({
@@ -397,7 +663,8 @@ function validateSteps(
 
 /**
  * Validate an entire JFX package — both structural (JSON Schema) and
- * semantic (operation validity, safety checks).
+ * semantic (operation validity, platform scoping, safety checks, limits,
+ * VAL-01 signature integrity, VAL-02 destructive rollback coverage, provenance).
  */
 export function validatePackage(pkg: unknown): PackageValidationResult {
   const errors: PackageValidationError[] = [];
@@ -415,43 +682,99 @@ export function validatePackage(pkg: unknown): PackageValidationResult {
 
   // Phase 2: Semantic validation of operations
   const jfx = pkg as JfxPackage;
+  const targetPlatforms = extractTargetPlatforms(jfx);
 
   // Phase 1b: Signature integrity (VAL-01) — a present signature must be
   // well-formed; a malformed/invalid signature is a hard error, not a warning.
   validateSignatures((pkg as Record<string, unknown>)["signatures"], errors);
 
-  // Phase 1c: Provenance — optional, additive; flags bad enum + bad date only
+  // Phase 1c: Provenance — optional, additive; flags forbidden fields + bad enum + bad date
   validateProvenance((pkg as Record<string, unknown>)["provenance"], errors);
 
+  // Phase 1d: Step count limits (matches Rust MAX_STEPS = 10_000)
+  const preFlightCount = Array.isArray(jfx.execution?.pre_flight)
+    ? jfx.execution.pre_flight.length
+    : 0;
+  const mainStepCount = Array.isArray(jfx.execution?.steps)
+    ? jfx.execution.steps.length
+    : 0;
+  const postFlightCount = Array.isArray(jfx.execution?.post_flight)
+    ? jfx.execution.post_flight.length
+    : 0;
+  const totalExecutionSteps = preFlightCount + mainStepCount + postFlightCount;
+  if (totalExecutionSteps > MAX_STEPS) {
+    errors.push({
+      path: "$.execution.steps",
+      message: `Package has ${totalExecutionSteps} execution steps, exceeds maximum of ${MAX_STEPS}`,
+    });
+  }
+
+  const executionOpStrings = [
+    ...collectStepOpStrings(jfx.execution?.pre_flight),
+    ...collectStepOpStrings(jfx.execution?.steps),
+    ...collectStepOpStrings(jfx.execution?.post_flight),
+  ];
+  const rollbackOpStrings = collectStepOpStrings(jfx.rollback?.steps);
+
+  // `STOP_SERVICE cryptsvc` is allowed only when every stop precedes an
+  // unconditional START/RESTART in execution AND rollback unconditionally
+  // restores cryptsvc without stopping/disabling it.
+  const allowPairedCryptsvcStop = isPairedCryptsvcStopAllowed(
+    executionOpStrings,
+    rollbackOpStrings,
+  );
+
+  const execOptions: ValidateOperationOptions = {
+    platforms: targetPlatforms,
+    allowPairedCryptsvcStop,
+  };
+  const strictOptions: ValidateOperationOptions = {
+    platforms: targetPlatforms,
+    allowPairedCryptsvcStop: false,
+  };
+
   if (jfx.prerequisites) {
-    validateOperationsInList(jfx.prerequisites, "$.prerequisites", errors);
+    validateConditionList(jfx.prerequisites, "$.prerequisites", strictOptions, errors);
   }
   if (jfx.diagnostics?.detection_rules) {
-    validateOperationsInList(
+    validateConditionList(
       jfx.diagnostics.detection_rules,
       "$.diagnostics.detection_rules",
+      strictOptions,
       errors,
     );
   }
   if (jfx.execution?.pre_flight) {
-    validateSteps(jfx.execution.pre_flight, "$.execution.pre_flight", errors);
+    validateSteps(jfx.execution.pre_flight, "$.execution.pre_flight", execOptions, errors);
   }
   if (jfx.execution?.steps) {
-    validateSteps(jfx.execution.steps, "$.execution.steps", errors);
+    validateSteps(jfx.execution.steps, "$.execution.steps", execOptions, errors);
   }
   if (jfx.execution?.post_flight) {
-    validateSteps(jfx.execution.post_flight, "$.execution.post_flight", errors);
+    validateSteps(jfx.execution.post_flight, "$.execution.post_flight", execOptions, errors);
   }
   if (jfx.rollback?.steps) {
-    validateSteps(jfx.rollback.steps, "$.rollback.steps", errors);
+    validateSteps(jfx.rollback.steps, "$.rollback.steps", strictOptions, errors);
   }
   if (jfx.verification?.success_criteria) {
-    validateOperationsInList(
+    validateConditionList(
       jfx.verification.success_criteria,
       "$.verification.success_criteria",
+      strictOptions,
       errors,
     );
   }
+  if ((jfx.verification as { verification_steps?: unknown } | undefined)?.verification_steps) {
+    validateVerificationSteps(
+      (jfx.verification as { verification_steps?: unknown }).verification_steps,
+      "$.verification.verification_steps",
+      strictOptions,
+      errors,
+    );
+  }
+
+  // Phase 2b: VAL-02 destructive rollback coverage
+  validateRollbackCoverage(executionOpStrings, rollbackOpStrings, errors);
 
   return {
     valid: errors.length === 0,

@@ -105,7 +105,7 @@ describe("JustFixItClient", () => {
       ).toThrow(AuthError);
     });
 
-    it("should fail closed with ValidationError when base_url and JUSTFIXIT_API_URL are unset and allowHostedDefault is not enabled (BUG-054)", () => {
+    it("should fail closed with ValidationError when base_url and JUSTFIXIT_API_URL are unset and allowHostedDefault is not enabled", () => {
       expect(() => new JustFixItClient({ api_key: "jfx_key" })).toThrow(ValidationError);
       expect(() =>
         new JustFixItClient({ api_key: "jfx_key", base_url: "   " }),

@@ -1,5 +1,5 @@
 /**
- * Platform co-signing via GCP Cloud KMS (`ADR-019` / `FEAT-016`).
+ * Platform co-signing via GCP Cloud KMS (`ADR-019`).
  *
  * After automated review (sandbox testing, static analysis), the platform
  * adds its own signature using a Cloud KMS-managed key. This provides

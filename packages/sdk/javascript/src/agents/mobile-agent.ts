@@ -1,5 +1,5 @@
 /**
- * Mobile Companion `ExecutionAgent` Plugin — iOS & Android (`FEAT-031` / `ADR-023` §2.4).
+ * Mobile Companion `ExecutionAgent` Plugin — iOS & Android (`ADR-023` §2.4).
  *
  * Performs OS-sanctioned mobile diagnostics and permission-guided profile
  * remediation (iOS `.mobileconfig`/MDM profiles; Android `DevicePolicyManager`

@@ -1,6 +1,6 @@
 /**
  * Deterministic Unit Tests for Reference IoT / Device `ExecutionAgent` Plugins
- * (`FEAT-031` / `ADR-023` / `BUG-054`).
+ * (`ADR-023`).
  *
  * Covers:
  * - `NetworkSshSnmpAgent`, `PrinterIppMdnsAgent`, `SmartHomePairingAgent`, `MobileCompanionAgent`
@@ -200,7 +200,7 @@ function createMockMobileTransport(): MobileCompanionTransport {
   };
 }
 
-describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023 / BUG-054)", () => {
+describe("Shared IoT ExecutionAgent Security Invariants (ADR-023)", () => {
   const buildAllFour = () => {
     const netTransport = createMockNetworkTransport();
     const printerTransport = createMockPrinterTransport();
@@ -451,7 +451,7 @@ describe("Shared IoT ExecutionAgent Security Invariants (FEAT-031 / ADR-023 / BU
   });
 });
 
-describe("BUG-054 Security Hardening: HMAC-SHA384 Consent Tokens, Persistent FileSnapshotStore, and DNS/mDNS Rebinding Protection", () => {
+describe("Security Hardening: HMAC-SHA384 Consent Tokens, Persistent FileSnapshotStore, and DNS/mDNS Rebinding Protection", () => {
   it("fails closed without consentSecret/verifyConsentToken and rejects forged, replayed, expired, wrong-package, and wrong-target HMAC-SHA384 consent tokens", async () => {
     const transport = createMockNetworkTransport();
     const pkg = buildPackage("com.justfixit.router.restart", [
