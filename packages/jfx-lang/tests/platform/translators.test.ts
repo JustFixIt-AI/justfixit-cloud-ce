@@ -19,6 +19,7 @@
 
 import { describe, it, expect } from "vitest";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { operationNames } from "../../src/operations/index.js";
 import type { JFXOperation } from "../../src/parser.js";
 import { translateToWindows } from "../../src/platform/windows.js";
@@ -261,18 +262,17 @@ describe("Platform-specific translation contracts", () => {
   });
 
   it("expands ~ and $HOME before argv and blocks concrete /Users/<user> & /home/<user> credential paths", () => {
-    const cleanHome = homedir().replace(/[/\\]+$/, "");
     const macDel = translateToMacos({
       type: "DELETE_FILE",
       args: ["~/Library/Caches/com.example.safe"],
     });
-    expect(macDel.args).toEqual(["-f", "--", `${cleanHome}/Library/Caches/com.example.safe`]);
+    expect(macDel.args).toEqual(["-f", "--", join(homedir(), "Library", "Caches", "com.example.safe")]);
 
     const linuxDel = translateToLinux({
       type: "DELETE_FILE",
       args: ["~/.cache/safe-app"],
     });
-    expect(linuxDel.args).toEqual(["-f", "--", `${cleanHome}/.cache/safe-app`]);
+    expect(linuxDel.args).toEqual(["-f", "--", join(homedir(), ".cache", "safe-app")]);
 
     const sensitiveHomePaths = [
       "/Users/alice/.aws/credentials",

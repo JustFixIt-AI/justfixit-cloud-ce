@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { JfxPackage } from "@justfixit/shared-types";
 import { computeContentHash } from "../src/signature.js";
+import { expandHomePrefix } from "../src/config/denied-paths.js";
 import { createInterpreter, type CommandExecutor } from "../src/interpreter.js";
 import {
   createPreExecutionSnapshot,
@@ -107,6 +108,58 @@ describe("extractSnapshotTargetPaths", () => {
       "/tmp/other.conf",
       "/tmp/other.custom.bak",
     ]);
+  });
+
+  it("matches Windows homeDir backslash separators when expanding ~/ and $HOME/ prefixes", () => {
+    const winHome = "C:\\Users\\Alice";
+    const pkg = buildPackage([
+      { step: 1, op: "MODIFY_CONFIG ~/sub/app.conf key val", on_fail: "ABORT" },
+      { step: 2, op: "MOVE_FILE $HOME/old.conf ${HOME}/nested/new.conf", on_fail: "ABORT" },
+    ]);
+
+    expect(extractSnapshotTargetPaths(pkg, winHome)).toEqual([
+      "C:\\Users\\Alice\\sub\\app.conf",
+      "C:\\Users\\Alice\\old.conf",
+      "C:\\Users\\Alice\\nested\\new.conf",
+    ]);
+  });
+
+  it("handles expandHomePrefix edge cases across Windows, UNC, forward-slash Windows, and POSIX roots", () => {
+    // Backslash suffix with both Windows and POSIX homeDir
+    expect(expandHomePrefix("~\\sub\\app.conf", "C:\\Users\\Alice")).toBe(
+      "C:\\Users\\Alice\\sub\\app.conf",
+    );
+    expect(expandHomePrefix("~\\sub\\app.conf", "/Users/alice")).toBe("/Users/alice/sub/app.conf");
+
+    // Trailing separators on homeDir
+    expect(expandHomePrefix("~/prefs.conf", "C:\\Users\\Alice\\")).toBe(
+      "C:\\Users\\Alice\\prefs.conf",
+    );
+    expect(expandHomePrefix("~/prefs.conf", "/Users/alice/")).toBe("/Users/alice/prefs.conf");
+
+    // Forward-slash Windows homeDir preserves forward slashes (no mixed separators)
+    expect(expandHomePrefix("~/sub/app.conf", "C:/Users/Alice")).toBe("C:/Users/Alice/sub/app.conf");
+    expect(expandHomePrefix("~/app.conf", "C:/")).toBe("C:/app.conf");
+    expect(expandHomePrefix("~", "C:/")).toBe("C:/");
+
+    // Drive-root Windows homeDir preserves root backslash
+    expect(expandHomePrefix("~/prefs.conf", "C:\\")).toBe("C:\\prefs.conf");
+    expect(expandHomePrefix("~", "C:\\")).toBe("C:\\");
+    expect(expandHomePrefix("$HOME", "C:\\")).toBe("C:\\");
+
+    // UNC Windows homeDir
+    expect(expandHomePrefix("~/prefs.conf", "\\\\server\\share\\user")).toBe(
+      "\\\\server\\share\\user\\prefs.conf",
+    );
+    expect(expandHomePrefix("~/prefs.conf", "\\\\server\\share\\")).toBe(
+      "\\\\server\\share\\prefs.conf",
+    );
+
+    // POSIX root homeDir preserves "/" fail-closed for bare ~/$HOME/${HOME}
+    expect(expandHomePrefix("~", "/")).toBe("/");
+    expect(expandHomePrefix("$HOME", "/")).toBe("/");
+    expect(expandHomePrefix("${HOME}", "/")).toBe("/");
+    expect(expandHomePrefix("~/prefs.conf", "/")).toBe("/prefs.conf");
   });
 });
 

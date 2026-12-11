@@ -146,16 +146,35 @@ export function expandHomePrefix(raw: string, homeDir: string = homedir()): stri
   }
   const cleanHome = homeDir.replace(/[/\\]+$/, "");
   if (raw === "~" || raw === "$HOME" || raw === "${HOME}") {
+    if (cleanHome === "") {
+      return homeDir.startsWith("\\") ? "\\" : "/";
+    }
+    if (/^[a-zA-Z]:$/.test(cleanHome) && homeDir.length > 2) {
+      return `${cleanHome}${homeDir[2]}`;
+    }
     return cleanHome;
   }
-  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
-    return `${cleanHome}${raw.slice(1)}`;
-  }
-  if (raw.startsWith("$HOME/") || raw.startsWith("$HOME\\")) {
-    return `${cleanHome}${raw.slice(5)}`;
-  }
-  if (raw.startsWith("${HOME}/") || raw.startsWith("${HOME}\\")) {
-    return `${cleanHome}${raw.slice(7)}`;
+  const suffix =
+    raw.startsWith("~/") || raw.startsWith("~\\")
+      ? raw.slice(1)
+      : raw.startsWith("$HOME/") || raw.startsWith("$HOME\\")
+        ? raw.slice(5)
+        : raw.startsWith("${HOME}/") || raw.startsWith("${HOME}\\")
+          ? raw.slice(7)
+          : null;
+  if (suffix !== null) {
+    // Match `cleanHome`'s path separator so Windows home paths (`C:\Users\...`,
+    // `C:\`, `\\server\share`) expand `~/prefs.conf` with `\` instead of mixing
+    // `/` and `\`, while forward-slash Windows (`C:/Users/...`) and POSIX
+    // (`/Users/...`, `/`) home paths preserve `/` on every host OS.
+    const useBackslash =
+      cleanHome.includes("\\") ||
+      (/^[a-zA-Z]:$/.test(cleanHome) && !homeDir.includes("/")) ||
+      (cleanHome === "" && homeDir.startsWith("\\"));
+    const normalizedSuffix = useBackslash
+      ? suffix.replace(/\//g, "\\")
+      : suffix.replace(/\\/g, "/");
+    return `${cleanHome}${normalizedSuffix}`;
   }
   return raw;
 }
