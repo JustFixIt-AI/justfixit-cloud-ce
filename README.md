@@ -1,10 +1,40 @@
-# JustFixIt Cloud Community Edition (`justfixit-cloud-ce`)
+<div align="center">
 
-Self-hostable Apache-2.0 Community Edition management server, BYO Ed25519 + Hybrid PQC v2
-catalog signer/verifier CLI, JavaScript/TypeScript & Python SDKs, Docker Compose homelab
-starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
+<a id="justfixit-cloud-community-edition-justfixit-cloud-ce"></a>
+<h1>JustFixIt Cloud CE</h1>
 
-> **Status: canonical public-first open-source repository.**
+<p><strong>Self-hostable Apache-2.0 management server, BYO Ed25519 catalog signer, and JS/Python SDKs.</strong></p>
+
+<p>
+  <a href="https://github.com/JustFixIt-AI/justfixit-cloud-ce/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/JustFixIt-AI/justfixit-cloud-ce/ci.yml?branch=main&label=CI" alt="CI status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="Apache-2.0 license" /></a>
+  <a href="https://github.com/JustFixIt-AI/justfixit-cloud-ce/releases/tag/v0.3.0-preview"><img src="https://img.shields.io/badge/Release-v0.3.0--preview-orange.svg" alt="Release v0.3.0-preview" /></a>
+  <a href="#option-1-docker-compose-5-minute-homelab"><img src="https://img.shields.io/badge/Docker-Compose%20Ready-2496ED.svg?logo=docker&logoColor=white" alt="Docker Compose ready" /></a>
+  <a href="#python-sdk-packagessdkpython"><img src="https://img.shields.io/badge/Python%20SDK-3.9%2B-3776AB.svg?logo=python&logoColor=white" alt="Python SDK 3.9+" /></a>
+  <a href="#option-3-bring-your-own-google-cloud-cloud-run-free-tier-0-at-idle"><img src="https://img.shields.io/badge/Self--Hosted-BYO--GCP%20%7C%20Homelab-10B981.svg" alt="Self-Hosted" /></a>
+  <a href="#trust--verification-model"><img src="https://img.shields.io/badge/Local--First-Zero--Shell%20%7C%20Ed25519-0EA5E9.svg" alt="Local-First" /></a>
+</p>
+
+<p>
+  <a href="#quick-start-3-ways-to-run"><strong>Quick Start</strong></a> ·
+  <a href="#option-1-docker-compose-5-minute-homelab"><strong>Docker Compose</strong></a> ·
+  <a href="#build-sign-and-verify-your-own-jfx-catalog"><strong>Sign a Catalog</strong></a> ·
+  <a href="#connect-the-agent-mcp-server-and-sdks"><strong>SDKs</strong></a> ·
+  <a href="#how-to-contribute--submit-a-pr"><strong>Contribute</strong></a> ·
+  <a href="#published-licenses--governance"><strong>Licenses</strong></a>
+</p>
+
+</div>
+
+---
+
+JustFixIt Cloud Community Edition (`justfixit-cloud-ce`) provides the
+self-hostable, single-tenant `/api/v1/*` management server, Bring-Your-Own
+(BYO) **Ed25519 + Hybrid PQC v2** catalog signer/verifier CLI, JavaScript/TypeScript
+& Python SDKs, Docker Compose homelab starter, and Bring-Your-Own-GCP Cloud Run
+Free-Tier template for [JustFixIt.AI](https://justfixit.ai).
+
+> **Canonical public-first open-source repository.**
 > `JustFixIt-AI/justfixit-cloud-ce` is the canonical public repository for
 > JustFixIt Cloud Community Edition and the JustFixIt SDKs. Packages
 > (`@justfixit/cloud-ce`, `@justfixit/sdk`, `justfixit`) are currently built and
@@ -17,12 +47,26 @@ starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 - [What JustFixIt is](#what-justfixit-is)
 - [Quick start (3 ways to run)](#quick-start-3-ways-to-run)
+  - [Option 1: Docker Compose (5-minute homelab)](#option-1-docker-compose-5-minute-homelab)
+  - [Option 2: From source (Node 22–26 + standalone `pnpm`)](#option-2-from-source-node-2226--standalone-pnpm)
+  - [Option 3: Bring-Your-Own Google Cloud (Cloud Run Free Tier, `$0` at idle)](#option-3-bring-your-own-google-cloud-cloud-run-free-tier-0-at-idle)
 - [Build, sign, and verify your own JFX catalog](#build-sign-and-verify-your-own-jfx-catalog)
+  - [Trust & verification model](#trust--verification-model)
+  - [Using the `cloud-ce-catalog` CLI](#using-the-cloud-ce-catalog-cli)
+  - [Programmatic API (from source)](#programmatic-api-from-source)
 - [Connect the agent, MCP server, and SDKs](#connect-the-agent-mcp-server-and-sdks)
+  - [Local agent (`justfixit-agent`)](#local-agent-justfixit-agent)
+  - [MCP server (`justfixit-mcp`)](#mcp-server-justfixit-mcp)
+  - [JavaScript / TypeScript SDK (`packages/sdk/javascript`)](#javascript--typescript-sdk-packagessdkjavascript)
+  - [Python SDK (`packages/sdk/python`)](#python-sdk-packagessdkpython)
 - [Configuration (environment variables)](#configuration-environment-variables)
 - [Community Edition vs. JustFixIt Cloud](#community-edition-vs-justfixit-cloud)
 - [Repository layout](#repository-layout)
 - [Contributing, security, and license](#contributing-security-and-license)
+  - [How to Contribute & Submit a PR](#how-to-contribute--submit-a-pr)
+  - [Security reporting](#security-reporting)
+  - [Published Licenses & Governance](#published-licenses--governance)
+  - [License](#license)
 
 ## What JustFixIt is
 
@@ -61,6 +105,10 @@ flowchart TB
 
 ## Quick start (3 ways to run)
 
+> **Security default:** Every deployment mode fails closed without
+> `CLOUD_CE_CONFIRMATION_SECRET` (`>= 32` UTF-8 bytes) and `CLOUD_CE_API_KEY`
+> (`>= 16` chars). Never commit private signing keys or API keys to git.
+
 ### Option 1: Docker Compose (5-minute homelab)
 
 ```bash
@@ -68,6 +116,7 @@ git clone https://github.com/JustFixIt-AI/justfixit-cloud-ce.git
 cd justfixit-cloud-ce/packages/cloud-ce
 export CLOUD_CE_API_KEY="jfx_$(openssl rand -hex 24)"
 export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
+
 # Catalog-only default (no Ollama container started):
 docker compose up -d
 curl -s http://127.0.0.1:8080/health
@@ -81,8 +130,9 @@ export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
 OLLAMA_BASE_URL="http://ollama:11434" docker compose --profile ollama up -d
 ```
 
-If you populate `packages/cloud-ce/catalog` with a signed catalog (see below), also
-export `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX` before starting Compose.
+If you populate `packages/cloud-ce/catalog` with a signed catalog (see
+[Build, sign, and verify your own JFX catalog](#build-sign-and-verify-your-own-jfx-catalog)),
+also export `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX` before starting Compose.
 
 ### Option 2: From source (Node 22–26 + standalone `pnpm`)
 
@@ -120,8 +170,9 @@ export CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat "$KEYS/catalog-public.hex")"
 node packages/cloud-ce/dist/index.js
 ```
 
-`./out/catalog` holds only public material (`catalog.json`, its signature and the package
-files). `keygen` prints a warning when its output directory is inside a git repository.
+`./out/catalog` holds only public material (`catalog.json`, its signature, and the
+package files). `keygen` prints a warning when its output directory is inside a git
+repository.
 
 ### Option 3: Bring-Your-Own Google Cloud (Cloud Run Free Tier, `$0` at idle)
 
@@ -133,14 +184,16 @@ confirmation tokens):
 # 1. Create BOTH required secrets in YOUR GCP Secret Manager first:
 #    - cloud-ce-api-key             (>= 16 chars, high entropy)
 #    - cloud-ce-confirmation-secret (>= 32 bytes, high entropy)
+#
 # 2. Build your signed catalog into packages/cloud-ce/catalog (the image bakes this directory).
-#    Keep the private key in a directory outside the repository.
+#    Keep the private key in a durable, private directory outside the repository.
 KEYS="$(mktemp -d)"
 node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir "$KEYS"
 node packages/cloud-ce/dist/catalog-cli.js build \
   --source packages/cloud-ce/examples/sample-fixes \
   --out packages/cloud-ce/catalog \
   --private-key "$KEYS/catalog-private.pem"
+
 # 3. Deploy (sets CLOUD_CE_HOST=0.0.0.0 and defaults to --no-allow-unauthenticated):
 GCP_PROJECT="your-gcp-project-id" \
 CLOUD_CE_API_KEY_SECRET="cloud-ce-api-key" \
@@ -164,9 +217,11 @@ CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat "$KEYS/catalog-public.hex")" \
 > `--allow-unauthenticated` (or `ALLOW_UNAUTHENTICATED=true` / `allow_unauthenticated = true`).
 > All `/api/v1/*` endpoints still enforce `CLOUD_CE_API_KEY` Bearer auth.
 
-A Terraform starter is included at `packages/cloud-ce/infra/gcp-ce/main.tf`. It requires
-`catalog_public_key_hex` and expects `container_image` to be built after step 2 above. The GCS
-bucket it creates is storage for your catalog files only; the server does not read it.
+A Terraform starter is included at
+[`packages/cloud-ce/infra/gcp-ce/main.tf`](packages/cloud-ce/infra/gcp-ce/main.tf).
+It requires `catalog_public_key_hex` and expects `container_image` to be built after step 2
+above. The GCS bucket it creates is storage for your catalog files only; the server does not
+read it.
 
 ## Build, sign, and verify your own JFX catalog
 
@@ -194,7 +249,7 @@ KEYS="$HOME/.justfixit-dev/keys"
 mkdir -p "$KEYS" && chmod 700 "$KEYS"
 node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir "$KEYS"
 
-# 2. Build & sign a catalog from the shipped sample fixes (or your own .jfx.json dir)
+# 2. Build & sign a catalog from the shipped sample fixes (or your own .jfx.json dir).
 #    --sequence defaults to 1 (increment on every release); --expires-in-days defaults to 30.
 node packages/cloud-ce/dist/catalog-cli.js build \
   --source packages/cloud-ce/examples/sample-fixes \
@@ -203,7 +258,7 @@ node packages/cloud-ce/dist/catalog-cli.js build \
   --sequence 1 \
   --expires-in-days 30
 
-# 3. Verify signature + every package SHA-384 digest offline
+# 3. Verify signature + every package SHA-384 digest offline.
 node packages/cloud-ce/dist/catalog-cli.js verify \
   --catalog ./out/catalog \
   --public-key "$KEYS/catalog-public.hex"
@@ -236,7 +291,9 @@ console.log(`Built ${result.packageCount} package(s), sha384=${result.sha384}, v
 
 ### Local agent (`justfixit-agent`)
 
-**Release builds (production):** Configure paired `self_hosted_catalog_url` (`https://`, no embedded credentials) and `self_hosted_public_key` (64-hex Ed25519) in the root/admin-owned, non-user-writable system `catalog-policy.json`:
+**Release builds (production):** Configure paired `self_hosted_catalog_url` (`https://`, no
+embedded credentials) and `self_hosted_public_key` (64-hex Ed25519) in the root/admin-owned,
+non-user-writable system `catalog-policy.json`:
 
 - **Linux:** `/etc/justfixit/catalog-policy.json`
 - **macOS:** `/Library/Application Support/JustFixItPolicy/catalog-policy.json`
@@ -249,7 +306,8 @@ console.log(`Built ${result.packageCount} package(s), sha384=${result.sha384}, v
 }
 ```
 
-**Debug / test builds (local development):** You may pass the paired environment variables directly (loopback `http://127.0.0.1` / `http://localhost` is allowed in debug/test builds):
+**Debug / test builds (local development):** You may pass the paired environment variables
+directly (loopback `http://127.0.0.1` / `http://localhost` is allowed in debug/test builds):
 
 ```bash
 JUSTFIXIT_SELF_HOSTED_CATALOG_URL="http://127.0.0.1:8080" \
@@ -357,7 +415,8 @@ results = client.search_sync("dns")
 
 ```text
 justfixit-cloud-ce/
-├── README.md, CONTRIBUTING.md, GOVERNANCE.md, MAINTAINERS.md
+├── README.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md
+├── GOVERNANCE.md, MAINTAINERS.md, SECURITY.md
 ├── LICENSE, LICENSE-CC-BY-SA-4.0, NOTICE, TRADEMARKS.md
 ├── THIRD_PARTY_NOTICES.md, sbom.cdx.json
 ├── docs/public/                        shared public guides (SELF_HOSTING, INSTALL, DEVELOP_JFX, …)
@@ -374,16 +433,51 @@ justfixit-cloud-ce/
 
 ## Contributing, security, and license
 
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/public/CONTRIBUTING.md](docs/public/CONTRIBUTING.md). All commits require a [DCO 1.1](https://developercertificate.org/) `Signed-off-by:` trailer (`git commit -s`); no CLA is required.
-- **Governance & Maintainers:** See [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
-- **Legal:** Terms of Service, Privacy Policy, and Legal FAQ are published at [https://legal.justfixit.ai](https://legal.justfixit.ai).
+### How to Contribute & Submit a PR
+
+Contributions are welcome under Apache License 2.0 (no CLA required).
+
+1. **Fork & clone** `JustFixIt-AI/justfixit-cloud-ce`, then create a focused branch.
+2. **Make your change** with deterministic offline unit tests (never commit API keys, private signing keys, or credentials).
+3. **Run checks locally** before opening a pull request:
+   ```bash
+   pnpm install --frozen-lockfile
+   pnpm build
+   pnpm test
+   # If you touched packages/sdk/python:
+   # python3 -m pip install -e "packages/sdk/python[dev]" && pytest packages/sdk/python/tests
+   ```
+4. **Sign off every commit with DCO 1.1** (`git commit -s` adds the required `Signed-off-by:` trailer per the [Developer Certificate of Origin 1.1](https://developercertificate.org/)).
+5. **Open a pull request** against `main`. Fork-safe public CI validates Node workspaces (Linux, macOS, Windows), Python SDK tests, Docker/Compose configs, secret scanning (`gitleaks`), markdown link/anchor integrity, and dependency review before maintainer review.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/public/CONTRIBUTING.md](docs/public/CONTRIBUTING.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for full details.
 
 ### Security reporting
 
 Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
+### Published Licenses & Governance
+
+| Document / Resource | Purpose |
+| --- | --- |
+| [LICENSE](LICENSE) | Apache License 2.0 for source code |
+| [LICENSE-CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0) | CC-BY-SA-4.0 license for community JFX fix catalog packages ([policy](docs/public/CATALOG_LICENSE_POLICY.md)) |
+| [NOTICE](NOTICE) | Required Apache-2.0 attribution notices |
+| [TRADEMARKS.md](TRADEMARKS.md) | Brand and trademark usage rules |
+| [GOVERNANCE.md](GOVERNANCE.md) | Project governance, decision-making, and release process |
+| [MAINTAINERS.md](MAINTAINERS.md) | Active maintainers and review ownership |
+| [SECURITY.md](SECURITY.md) | Coordinated vulnerability disclosure policy |
+| [https://justfixit.ai/support](https://justfixit.ai/support) | Support channels and community help |
+| [https://legal.justfixit.ai](https://legal.justfixit.ai) | Terms of Service, Privacy Policy, and Legal FAQ |
+
+Third-party dependency notices and CycloneDX SBOM are published in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [sbom.cdx.json](sbom.cdx.json).
+
 ### License
 
-Apache License 2.0 for source code — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [TRADEMARKS.md](TRADEMARKS.md). Community JFX fix catalog packages use [CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0); see [docs/public/CATALOG_LICENSE_POLICY.md](docs/public/CATALOG_LICENSE_POLICY.md). Third-party dependency notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [sbom.cdx.json](sbom.cdx.json).
+Apache License 2.0 for source code — see [LICENSE](LICENSE), [NOTICE](NOTICE), and
+[TRADEMARKS.md](TRADEMARKS.md). Community JFX fix catalog packages use
+[CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0); see
+[docs/public/CATALOG_LICENSE_POLICY.md](docs/public/CATALOG_LICENSE_POLICY.md).
 
-Copyright 2026 JustFixIt.AI LLC.
+<div align="center"><sub>Copyright 2026 JustFixIt.AI LLC.</sub></div>
