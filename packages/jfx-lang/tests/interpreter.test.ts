@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterpreter as createRawInterpreter } from "../src/interpreter.js";
@@ -1279,7 +1279,7 @@ describe("createInterpreter snapshot default-ON and lazy $var target capture", (
   });
 
   function makeTempDir(prefix = "jfx-interp-snap-"): string {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
     createdTempDirs.push(dir);
     return dir;
   }

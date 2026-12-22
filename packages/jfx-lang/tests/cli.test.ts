@@ -18,6 +18,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -45,7 +46,7 @@ import { createPreExecutionSnapshot, type SnapshotManifest } from "../src/snapsh
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "jfx-cli-test-"));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "jfx-cli-test-")));
   tempDirs.push(dir);
   return dir;
 }
