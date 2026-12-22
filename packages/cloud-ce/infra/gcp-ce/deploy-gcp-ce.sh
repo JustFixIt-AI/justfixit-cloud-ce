@@ -7,8 +7,15 @@
 #   - CLOUD_CE_API_KEY_SECRET            (default: cloud-ce-api-key; >= 16 chars, high entropy)
 #   - CLOUD_CE_CONFIRMATION_SECRET_NAME  (default: cloud-ce-confirmation-secret; >= 32 bytes, high entropy)
 #
+# Required signed catalog (baked into the image; the server has no other way to load one):
+#   - Build it into packages/cloud-ce/catalog/ first, with the private key kept OUTSIDE the repository:
+#       node packages/cloud-ce/dist/catalog-cli.js build --source <your fixes> \
+#         --out packages/cloud-ce/catalog --private-key <path outside the repo>
+#   - CLOUD_CE_CATALOG_PUBLIC_KEY_HEX    (required 64-hex Ed25519 public key matching that catalog)
+#   The deploy stops before any build if catalog.json / catalog.json.sig are missing or the key is unset.
+#   To change the catalog later, rebuild it and deploy again. Nothing reads a storage bucket.
+#
 # Optional environment variables:
-#   - CLOUD_CE_CATALOG_PUBLIC_KEY_HEX    (optional 64-hex Ed25519 public key for server-side catalog verification)
 #   - ALLOW_UNAUTHENTICATED=true         (or pass `--allow-unauthenticated` flag)
 #
 # Security note:
@@ -40,7 +47,7 @@ for arg in "$@"; do
       ALLOW_UNAUTHENTICATED="false"
       ;;
     -h|--help)
-      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -76,16 +83,36 @@ elif [ "$ALLOW_UNAUTHENTICATED" != "false" ]; then
   die "ALLOW_UNAUTHENTICATED must be 'true' or 'false' (got: $ALLOW_UNAUTHENTICATED)"
 fi
 
-ENV_VARS="CLOUD_CE_HOST=0.0.0.0"
-if [ -n "$CATALOG_PUBLIC_KEY_HEX" ]; then
-  ENV_VARS="${ENV_VARS},CLOUD_CE_CATALOG_PUBLIC_KEY_HEX=${CATALOG_PUBLIC_KEY_HEX}"
-fi
-
-SECRETS_ARG="CLOUD_CE_API_KEY=${API_KEY_SECRET}:latest,CLOUD_CE_CONFIRMATION_SECRET=${CONFIRMATION_SECRET}:latest"
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 IMAGE_URI="gcr.io/${GCP_PROJECT}/${SERVICE_NAME}:latest"
+
+# The image is the only way a catalog reaches the service: the Dockerfile copies this
+# directory to /data/catalog. Without it the service would start healthy and serve nothing.
+CATALOG_SOURCE_DIR="$REPO_ROOT/packages/cloud-ce/catalog"
+CATALOG_HELP="Build a signed catalog into packages/cloud-ce/catalog first (keep the private key outside the repository): node packages/cloud-ce/dist/catalog-cli.js build --source <your fixes> --out packages/cloud-ce/catalog --private-key <path outside the repo>"
+for required in catalog.json catalog.json.sig; do
+  if [ ! -f "$CATALOG_SOURCE_DIR/$required" ] || [ -L "$CATALOG_SOURCE_DIR/$required" ]; then
+    die "No signed catalog to deploy: packages/cloud-ce/catalog/$required is missing. $CATALOG_HELP"
+  fi
+done
+if [ ! -d "$CATALOG_SOURCE_DIR/packages" ] || [ -L "$CATALOG_SOURCE_DIR/packages" ]; then
+  die "No signed catalog to deploy: packages/cloud-ce/catalog/packages/ is missing. $CATALOG_HELP"
+fi
+[ -n "$CATALOG_PUBLIC_KEY_HEX" ] || die "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX is required: the 64-hex Ed25519 public key that verifies packages/cloud-ce/catalog/catalog.json.sig (the server refuses a catalog it cannot verify)"
+
+CATALOG_CLI="$REPO_ROOT/packages/cloud-ce/dist/catalog-cli.js"
+if [ -f "$CATALOG_CLI" ] && command -v node >/dev/null 2>&1; then
+  node "$CATALOG_CLI" verify --catalog "$CATALOG_SOURCE_DIR" --public-key "$CATALOG_PUBLIC_KEY_HEX" >/dev/null \
+    || die "packages/cloud-ce/catalog does not verify under CLOUD_CE_CATALOG_PUBLIC_KEY_HEX; the deployed server would refuse to start"
+  CATALOG_CHECK="verified locally"
+else
+  CATALOG_CHECK="present (not verified locally: run pnpm build to enable the check; the server verifies it at startup)"
+fi
+
+ENV_VARS="CLOUD_CE_HOST=0.0.0.0,CLOUD_CE_CATALOG_DIR=/data/catalog,CLOUD_CE_CATALOG_PUBLIC_KEY_HEX=${CATALOG_PUBLIC_KEY_HEX}"
+
+SECRETS_ARG="CLOUD_CE_API_KEY=${API_KEY_SECRET}:latest,CLOUD_CE_CONFIRMATION_SECRET=${CONFIRMATION_SECRET}:latest"
 
 echo "▸ project  $GCP_PROJECT"
 echo "▸ region   $GCP_REGION"
@@ -93,10 +120,11 @@ echo "▸ service  $SERVICE_NAME"
 echo "▸ image    $IMAGE_URI"
 echo "▸ secrets  $SECRETS_ARG"
 echo "▸ env      $ENV_VARS"
+echo "▸ catalog  packages/cloud-ce/catalog -> /data/catalog ($CATALOG_CHECK)"
 echo "▸ access   $AUTH_FLAG"
 
 if [ "$DRY_RUN" = "1" ]; then
-  echo "▸ DRY_RUN=1: validated project/region/service/secrets/env/access; skipping Cloud Build and Cloud Run deploy"
+  echo "▸ DRY_RUN=1: validated project/region/service/secrets/env/catalog/access; skipping Cloud Build and Cloud Run deploy"
   exit 0
 fi
 

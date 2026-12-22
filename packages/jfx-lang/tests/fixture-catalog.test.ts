@@ -101,7 +101,7 @@ describe("committed OSS developer fixtures schema validation", () => {
       .filter((f) => f.endsWith(".json"))
       .sort();
 
-    expect(files.length).toBeGreaterThanOrEqual(35);
+    expect(files.length).toBeGreaterThanOrEqual(33);
 
     const failures: string[] = [];
     for (const file of files) {

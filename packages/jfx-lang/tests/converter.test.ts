@@ -143,19 +143,24 @@ describe("convertScriptToJfx — PowerShell (Windows)", () => {
     expect(ops).toContain("LOG 'Remediation completed successfully'");
     expect(ops).toContain("WAIT 2");
 
-    // Pre-flight includes snapshot note and BACKUP_FILE for DELETE_FILE
+    // Pre-flight includes accurate backup-manifest note, BACKUP_FILE for DELETE_FILE, and READ_REGISTRY capture for SET_REGISTRY
     const preFlightOps = (pkg.execution.pre_flight ?? []).map((s) => s.op);
-    expect(preFlightOps.some((o) => o.includes("CREATE_SNAPSHOT"))).toBe(true);
+    expect(preFlightOps.some((o) => o.includes("CREATE_SNAPSHOT"))).toBe(false);
+    expect(preFlightOps.some((o) => o.includes("backup manifest"))).toBe(true);
     expect(preFlightOps).toContain("BACKUP_FILE 'C:\\Temp\\stale-spool.tmp'");
+    expect(preFlightOps).toContain("READ_REGISTRY 'HKCU\\Software\\Example\\App\\Enabled' → $prev_reg_1");
 
-    // Rollback synthesized cleanly
+    // Rollback synthesized cleanly (conditional READ_REGISTRY restore instead of naive '0')
     const rollbackOps = pkg.rollback.steps.map((s) => s.op);
     expect(rollbackOps).toContain("START_SERVICE 'Spooler'");
     expect(rollbackOps).toContain("STOP_SERVICE 'Spooler'");
     expect(rollbackOps).toContain("DISABLE_SERVICE 'Spooler'");
     expect(rollbackOps).toContain("RESTORE_FILE 'C:\\Temp\\stale-spool.tmp'");
     expect(rollbackOps).toContain("UNINSTALL_PACKAGE 'Mozilla.Firefox'");
-    expect(rollbackOps.some((o) => o.startsWith("LOG 'Rollback hint: restore previous registry value"))).toBe(true);
+    expect(rollbackOps).toContain("IF $prev_reg_1");
+    expect(rollbackOps).toContain("SET_REGISTRY 'HKCU\\Software\\Example\\App' 'Enabled' '$prev_reg_1'");
+    expect(rollbackOps).not.toContain("SET_REGISTRY 'HKCU\\Software\\Example\\App' 'Enabled' '0'");
+    expect(pkg.provenance?.generated_by).toBe("converted");
 
     // Verification & canonical content_hash round-trip
     expect(pkg.verification.success_criteria).toContain("CHECK_SERVICE status 'Spooler'");
@@ -508,37 +513,8 @@ describe("CLI `jfx convert` end-to-end", () => {
     expect(errLines.some((l) => l.includes("Strict mode rejected"))).toBe(true);
   });
 
-  it("rejects symlink input, symlink --out destination, and oversized scripts fail-closed", async () => {
+  it("rejects oversized scripts fail-closed", async () => {
     const dir = makeTempDir();
-    const realScript = join(dir, "real.sh");
-    const linkScript = join(dir, "link.sh");
-    writeFileSync(realScript, "echo hello\n", "utf-8");
-    symlinkSync(realScript, linkScript);
-
-    const symlinkErrs: string[] = [];
-    const linkExit = await runCli(["convert", linkScript, "--platform", "linux"], {
-      stdout: () => {},
-      stderr: (l) => symlinkErrs.push(l),
-    });
-    expect(linkExit).toBe(1);
-    expect(symlinkErrs.some((l) => l.includes("symbolic link"))).toBe(true);
-
-    // Symlink --out target
-    const realTarget = join(dir, "real-out.json");
-    const linkOut = join(dir, "link-out.json");
-    writeFileSync(realTarget, "{}", "utf-8");
-    symlinkSync(realTarget, linkOut);
-    const outErrs: string[] = [];
-    const outExit = await runCli(
-      ["convert", realScript, "--platform", "linux", "--out", linkOut],
-      {
-        stdout: () => {},
-        stderr: (l) => outErrs.push(l),
-      },
-    );
-    expect(outExit).toBe(1);
-    expect(outErrs.some((l) => l.includes("symlink"))).toBe(true);
-
     // Oversized script (> 256 KiB)
     const hugePath = join(dir, "huge.sh");
     writeFileSync(hugePath, "x".repeat(MAX_CONVERTER_SCRIPT_BYTES + 1), "utf-8");
@@ -549,6 +525,50 @@ describe("CLI `jfx convert` end-to-end", () => {
     });
     expect(sizeExit).toBe(1);
     expect(sizeErrs.some((l) => l.includes("exceeds maximum allowed size"))).toBe(true);
+  });
+
+  it("rejects symlink input and symlink --out destination fail-closed", async (ctx) => {
+    const dir = makeTempDir();
+    const realScript = join(dir, "real.sh");
+    const linkScript = join(dir, "link.sh");
+    writeFileSync(realScript, "echo hello\n", "utf-8");
+    const realTarget = join(dir, "real-out.json");
+    const linkOut = join(dir, "link-out.json");
+    writeFileSync(realTarget, "{}", "utf-8");
+
+    try {
+      symlinkSync(realScript, linkScript);
+      symlinkSync(realTarget, linkOut);
+    } catch (err) {
+      if (
+        process.env.JFX_REQUIRE_SYMLINK_TESTS === "1" ||
+        process.platform !== "win32" ||
+        (err as NodeJS.ErrnoException)?.code !== "EPERM"
+      ) {
+        throw err;
+      }
+      ctx.skip("Unprivileged Windows runner lacks SeCreateSymbolicLinkPrivilege for file symlinks");
+      return;
+    }
+
+    const symlinkErrs: string[] = [];
+    const linkExit = await runCli(["convert", linkScript, "--platform", "linux"], {
+      stdout: () => {},
+      stderr: (l) => symlinkErrs.push(l),
+    });
+    expect(linkExit).toBe(1);
+    expect(symlinkErrs.some((l) => l.includes("symbolic link"))).toBe(true);
+
+    const outErrs: string[] = [];
+    const outExit = await runCli(
+      ["convert", realScript, "--platform", "linux", "--out", linkOut],
+      {
+        stdout: () => {},
+        stderr: (l) => outErrs.push(l),
+      },
+    );
+    expect(outExit).toBe(1);
+    expect(outErrs.some((l) => l.includes("symlink"))).toBe(true);
   });
 
   it("writes clean parseable JSON to stdout and human summary to stderr when --out is omitted (P2-5)", async () => {
@@ -740,5 +760,146 @@ describe("Dual-review security & correctness regressions (P1-1..P1-3, P2-1..P2-3
       expect(res.valid).toBe(false);
       expect(res.diagnostics[0]).toContain("Invalid package_id");
     }
+  });
+});
+
+describe("Converter fail-safe registry rollback, strict default, VAL-02 parity, and cp/Copy-Item", () => {
+  it("defaults strict mode to true when omitted and annotates metadata.description + warnings when strict is false", () => {
+    const mixed = "Restart-Service -Name Spooler\niex 'bad'\nClear-DnsClientCache";
+    const defaultStrict = convertScriptToJfx(mixed, {
+      language: "powershell",
+      platform: "windows",
+    });
+    expect(defaultStrict.valid).toBe(false);
+    expect(defaultStrict.package).toBeNull();
+    expect(defaultStrict.diagnostics.some((d) => d.includes("Strict mode rejected"))).toBe(true);
+
+    const optOut = convertScriptToJfx(mixed, {
+      language: "powershell",
+      platform: "windows",
+      strict: false,
+    });
+    expect(optOut.valid).toBe(true);
+    expect(optOut.package).not.toBeNull();
+    expect(optOut.package!.metadata.description).toMatch(/UNVERIFIED \/ NON-STRICT CONVERSION/i);
+    expect(optOut.package!.metadata.description).toContain("1 unsupported line(s) excluded");
+    expect(optOut.warnings.some((w) => /non-strict conversion/i.test(w))).toBe(true);
+    expect(optOut.package!.provenance?.generated_by).toBe("converted");
+  });
+
+  it("captures $prev_reg_<idx> in pre_flight and restores via balanced IF/END_IF blocks across multiple Set-ItemProperty steps", () => {
+    const script = [
+      "Set-ItemProperty -Path 'HKCU:\\Software\\Example\\One' -Name 'Alpha' -Value 'on'",
+      "Set-ItemProperty -Path 'HKCU:\\Software\\Example\\Two' -Name 'Beta' -Value '2'",
+    ].join("\n");
+    const res = convertScriptToJfx(script, {
+      language: "powershell",
+      platform: "windows",
+    });
+    expect(res.valid).toBe(true);
+    const pkg = res.package!;
+
+    const preFlight = pkg.execution.pre_flight ?? [];
+    expect(preFlight.map((s) => s.op)).toContain(
+      "READ_REGISTRY 'HKCU\\Software\\Example\\One\\Alpha' → $prev_reg_1",
+    );
+    expect(preFlight.map((s) => s.op)).toContain(
+      "READ_REGISTRY 'HKCU\\Software\\Example\\Two\\Beta' → $prev_reg_2",
+    );
+    expect(
+      preFlight.find((s) => s.op.includes("$prev_reg_1"))?.on_fail,
+    ).toBe("CONTINUE");
+
+    const rbOps = pkg.rollback.steps.map((s) => s.op);
+    expect(rbOps).toEqual([
+      "IF $prev_reg_2",
+      "SET_REGISTRY 'HKCU\\Software\\Example\\Two' 'Beta' '$prev_reg_2'",
+      "END_IF",
+      "IF $prev_reg_1",
+      "SET_REGISTRY 'HKCU\\Software\\Example\\One' 'Alpha' '$prev_reg_1'",
+      "END_IF",
+    ]);
+    expect(validatePackage(pkg).valid).toBe(true);
+  });
+
+  it("fails closed at conversion time on denied registry keys including EnableLUA and ConsentPromptBehaviorAdmin", () => {
+    const res = convertScriptToJfx(
+      [
+        "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name 'EnableLUA' -Value '0'",
+        "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name 'ConsentPromptBehaviorAdmin' -Value '0'",
+        "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Persist' -Value 'evil.exe'",
+        "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name 'EnableLUA'",
+      ].join("\n"),
+      { language: "powershell", platform: "windows" },
+    );
+    expect(res.valid).toBe(false);
+    expect(res.package).toBeNull();
+    expect(res.unsupportedLines).toHaveLength(4);
+    expect(res.unsupportedLines.every((u) => u.reason.toLowerCase().includes("denied"))).toBe(true);
+  });
+
+  it("allows standalone idempotent sfc and dism scan/repair conversions to pass VAL-02", () => {
+    for (const cmd of [
+      "sfc /scannow",
+      "sfc /verifyonly",
+      "dism /Online /Cleanup-Image /CheckHealth",
+      "dism /Online /Cleanup-Image /ScanHealth",
+      "dism /Online /Cleanup-Image /RestoreHealth",
+    ]) {
+      const res = convertScriptToJfx(cmd, {
+        language: "powershell",
+        platform: "windows",
+      });
+      expect(res.valid, `expected standalone '${cmd}' conversion to pass`).toBe(true);
+      expect(res.package).not.toBeNull();
+      expect(validatePackage(res.package!).valid).toBe(true);
+    }
+  });
+
+  it("emits conditional BACKUP_FILE pre-flight and RESTORE_FILE/DELETE_FILE rollback for cp and Copy-Item", () => {
+    const bashCp = convertScriptToJfx(
+      "cp /tmp/source-a.conf /tmp/dest-a.conf\ncp /tmp/source-b.conf /tmp/dest-b.conf",
+      { language: "bash", platform: "linux" },
+    );
+    expect(bashCp.valid).toBe(true);
+    const bashPkg = bashCp.package!;
+    expect(bashPkg.execution.steps.map((s) => s.op)).toEqual([
+      "COPY_FILE '/tmp/source-a.conf' '/tmp/dest-a.conf'",
+      "COPY_FILE '/tmp/source-b.conf' '/tmp/dest-b.conf'",
+    ]);
+    const bashPre = (bashPkg.execution.pre_flight ?? []).map((s) => s.op);
+    expect(bashPre).toContain("IF CHECK_FILE exists '/tmp/dest-a.conf'");
+    expect(bashPre).toContain("BACKUP_FILE '/tmp/dest-a.conf'");
+    expect(bashPre).toContain("BACKUP_FILE '/tmp/dest-b.conf'");
+    expect(bashPre.filter((op) => op === "END_IF")).toHaveLength(2);
+
+    const bashRb = bashPkg.rollback.steps.map((s) => s.op);
+    expect(bashRb).toContain("RESTORE_FILE '/tmp/dest-a.conf'");
+    expect(bashRb).toContain("DELETE_FILE '/tmp/dest-a.conf'");
+    expect(bashRb).toContain("RESTORE_FILE '/tmp/dest-b.conf'");
+    expect(bashRb).toContain("DELETE_FILE '/tmp/dest-b.conf'");
+    expect(bashRb.filter((op) => op === "END_IF")).toHaveLength(4);
+    expect(validatePackage(bashPkg).valid).toBe(true);
+
+    const psCopy = convertScriptToJfx(
+      "Copy-Item -Path 'C:\\Temp\\src.txt' -Destination 'C:\\Temp\\dst.txt' -Force",
+      { language: "powershell", platform: "windows" },
+    );
+    expect(psCopy.valid).toBe(true);
+    const psPkg = psCopy.package!;
+    expect(psPkg.execution.steps.map((s) => s.op)).toEqual([
+      "COPY_FILE 'C:\\Temp\\src.txt' 'C:\\Temp\\dst.txt'",
+    ]);
+    expect(psPkg.execution.pre_flight?.map((s) => s.op)).toContain("BACKUP_FILE 'C:\\Temp\\dst.txt'");
+    expect(psPkg.rollback.steps.map((s) => s.op)).toContain("RESTORE_FILE 'C:\\Temp\\dst.txt'");
+    expect(psPkg.rollback.steps.map((s) => s.op)).toContain("DELETE_FILE 'C:\\Temp\\dst.txt'");
+    expect(validatePackage(psPkg).valid).toBe(true);
+
+    const blockedCopy = convertScriptToJfx(
+      "Copy-Item -Recurse 'C:\\Temp\\a' 'C:\\Temp\\b'\nCopy-Item 'C:\\Temp\\a.txt' 'C:\\Windows\\System32\\evil.dll'",
+      { language: "powershell", platform: "windows" },
+    );
+    expect(blockedCopy.valid).toBe(false);
+    expect(blockedCopy.unsupportedLines).toHaveLength(2);
   });
 });

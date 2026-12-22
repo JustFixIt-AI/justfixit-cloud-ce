@@ -29,6 +29,10 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
 COPY --from=builder /app/prod ./
+# Bake whatever is in packages/cloud-ce/catalog at build time (only .gitkeep in a clean
+# checkout). The server verifies it at startup; Docker Compose mounts over the same path.
+COPY --from=builder --chown=node:node /app/packages/cloud-ce/catalog /data/catalog
+ENV CLOUD_CE_CATALOG_DIR=/data/catalog
 USER node
 EXPOSE 8080
 CMD ["node", "dist/index.js"]

@@ -6,14 +6,15 @@
  *
  * Subcommands:
  *   - `keygen --out-dir <dir> [--force]`
- *   - `build --source <dir> --out <dir> [--private-key <pem-path>]`
+ *   - `build --source <dir> --out <dir> [--private-key <pem-path>] [--no-sign-packages]`
  *   - `verify --catalog <dir> --public-key <64-hex-or-file>`
  *
  * Security invariants:
  *   - Private keys are written with mode `0600`, never printed to stdout/stderr,
  *     and never written through symlinks.
  *   - `verify` enforces domain-separated Ed25519 signature verification
- *     (`justfixit-catalog-v2\n`) and checks every `.jfx` file's `sha384` hash on disk.
+ *     (`justfixit-catalog-v2\n`), checks every `.jfx` file's `sha384` hash on
+ *     disk, and verifies each package's Ed25519 signature against `--public-key`.
  */
 import {
   chmodSync,
@@ -24,7 +25,7 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildSignedCatalog,
@@ -39,9 +40,17 @@ export interface CatalogCliIo {
 
 const USAGE = `Usage:
   cloud-ce-catalog keygen --out-dir <dir> [--force]
-  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>]
+  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>]
   cloud-ce-catalog verify --catalog <dir> --public-key <64-hex-or-file>
   cloud-ce-catalog --help`;
+
+/** Nearest enclosing directory that holds a `.git` entry, or `undefined`. */
+function findEnclosingGitRepository(dir: string): string | undefined {
+  for (let current = dir; ; current = dirname(current)) {
+    if (existsSync(join(current, ".git"))) return current;
+    if (dirname(current) === current) return undefined;
+  }
+}
 
 function parseFlags(args: string[]): Map<string, string | boolean> {
   const flags = new Map<string, string | boolean>();
@@ -51,11 +60,15 @@ function parseFlags(args: string[]): Map<string, string | boolean> {
       flags.set("help", true);
     } else if (token === "--force") {
       flags.set("force", true);
+    } else if (token === "--no-sign-packages") {
+      flags.set("no-sign-packages", true);
     } else if (
       token === "--out-dir" ||
       token === "--source" ||
       token === "--out" ||
       token === "--private-key" ||
+      token === "--sequence" ||
+      token === "--expires-in-days" ||
       token === "--catalog" ||
       token === "--public-key"
     ) {
@@ -163,6 +176,12 @@ export function runCatalogCli(
       io.stdout(`  private_key: ${privPath} (mode 0600 — keep offline, never commit)`);
       io.stdout(`  public_key:  ${pubPath}`);
       io.stdout(`  public_key_hex: ${kp.publicKeyHex}`);
+      const enclosingRepo = findEnclosingGitRepository(outDir);
+      if (enclosingRepo) {
+        io.stderr(
+          `warning: ${privPath} is inside the git repository ${enclosingRepo}; move it outside the repository ("git add -A" would stage the private key)`,
+        );
+      }
       return 0;
     }
 
@@ -194,17 +213,41 @@ export function runCatalogCli(
         privateKeyPem = readFileSync(privPath, "utf8");
       }
 
+      const parsePositiveIntFlag = (flagName: string): number | undefined => {
+        const raw = flags.get(flagName);
+        if (raw === undefined) return undefined;
+        if (typeof raw !== "string" || !/^[1-9]\d*$/.test(raw.trim())) {
+          throw new Error(`--${flagName} must be a positive integer (>= 1)`);
+        }
+        const parsed = Number(raw.trim());
+        if (!Number.isSafeInteger(parsed) || parsed < 1) {
+          throw new Error(`--${flagName} must be a positive safe integer (>= 1)`);
+        }
+        return parsed;
+      };
+      const sequence = parsePositiveIntFlag("sequence");
+      const expiresInDays = parsePositiveIntFlag("expires-in-days");
+      const noSignPackages = flags.get("no-sign-packages") === true;
+
       const result = buildSignedCatalog(
         sourceArg.trim(),
         outArg.trim(),
         privateKeyPem,
+        {
+          ...(sequence !== undefined ? { sequence } : {}),
+          ...(expiresInDays !== undefined ? { expiresInDays } : {}),
+          ...(noSignPackages ? { signPackages: false } : {}),
+        },
       );
       io.stdout(
         `Built ${result.packageCount} package(s) -> ${result.catalogPath}`,
       );
+      io.stdout(`  sequence: ${result.catalog.sequence}`);
+      io.stdout(`  expires_at: ${result.catalog.expires_at}`);
       io.stdout(`  sha384: ${result.sha384}`);
       io.stdout(`  domain: ${JSON.stringify(result.signatureDomain)}`);
       io.stdout(`  signed: ${Boolean(result.ed25519Sig)}`);
+      io.stdout(`  packages_signed: ${result.packagesSigned}`);
       return 0;
     }
 

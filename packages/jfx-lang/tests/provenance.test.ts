@@ -97,6 +97,17 @@ describe("JfxProvenance — backward compatibility and strict shape validation",
     expect(result.errors).toHaveLength(0);
   });
 
+  it("passes for a converted provenance block (generated_by: converted)", () => {
+    const pkg = makeValidPackage({
+      provenance: {
+        generated_by: "converted",
+      },
+    });
+    const result = validatePackage(pkg);
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
+  });
+
   it("passes when provenance is absent (backward compat)", () => {
     const pkg = makeValidPackage();
     expect((pkg as unknown as Record<string, unknown>).provenance).toBeUndefined();
@@ -148,10 +159,10 @@ describe("JfxProvenance — backward compatibility and strict shape validation",
     expect(provenanceErrors.length).toBeGreaterThan(0);
   });
 
-  it("the real java-version.fix on-disk fixture gains NO provenance errors (backward compat)", () => {
+  it("the real windows-update.reset on-disk fixture gains NO provenance errors (backward compat)", () => {
     const fixturePath = join(
       REPO_ROOT,
-      "fixtures/structured/experimental/com.minecraft/java-version.fix/1.0.0.jfx",
+      "fixtures/structured/vendor/com.microsoft/windows-update.reset/1.0.0.jfx",
     );
     const raw = JSON.parse(readFileSync(fixturePath, "utf-8"));
     expect((raw as Record<string, unknown>).provenance).toBeUndefined();

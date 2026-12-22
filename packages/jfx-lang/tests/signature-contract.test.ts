@@ -1,9 +1,16 @@
 import { describe, it, expect } from "vitest";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { HybridPublicKeyV2, JfxPackage } from "@justfixit/shared-types";
+import { generateHybridKeyPairV2 } from "@justfixit/signing";
 import {
   assertSafeJcsJsonText,
   assertSafeJcsValue,
   computeCanonicalPackageBytes,
   computeContentHash,
+  signPackageHybridV2,
+  verifyPackageHybridV2,
 } from "../src/signature-contract.js";
 import { verifyContentHash } from "../src/signature.js";
 
@@ -113,6 +120,21 @@ describe("verifyPackage", () => {
     const p = signedPkg(priv); p.signatures.signature_format = "rsa-sha256";
     expect(verifyPackage(p, pub).valid).toBe(false);
   });
+  it("rejects v2 dual-slot packages in verifyPackage when vendor and platform share signature bytes or key_id", () => {
+    const pSameSig = signedPkg(priv);
+    pSameSig.signatures.content_hash_sha384 = "sha384:" + "00".repeat(48);
+    const resSameSig = verifyPackage(pSameSig, pub);
+    expect(resSameSig.valid).toBe(false);
+    expect(resSameSig.error).toContain("identical vendor and platform signature bytes");
+
+    const pSameKeyId = signedPkg(priv);
+    pSameKeyId.signatures.platform.key_id = "shared-key-id";
+    pSameKeyId.signatures.vendor.key_id = "shared-key-id";
+    pSameKeyId.signatures.vendor.signature = "bb".repeat(64);
+    const resSameKey = verifyPackage(pSameKeyId, pub);
+    expect(resSameKey.valid).toBe(false);
+    expect(resSameKey.error).toContain("key_id");
+  });
 });
 
 describe("RFC 8785 (JCS) canonicalization hardening", () => {
@@ -136,13 +158,26 @@ describe("RFC 8785 (JCS) canonicalization hardening", () => {
     );
   });
 
-  it("rejects unsafe integers, non-finite numbers, and BigInt values on JS objects", () => {
-    const unsafeInt = Number.MAX_SAFE_INTEGER + 1;
-    expect(() => computeCanonicalPackageBytes({ a: unsafeInt })).toThrow(/unsafe integer/i);
-    expect(() => computeCanonicalPackageBytes({ a: Number("9007199254740993") })).toThrow(/unsafe integer/i);
+  it("accepts finite IEEE-754 floats and rejects non-finite numbers and BigInt values on JS objects", () => {
+    expect(computeCanonicalPackageBytes({ a: 1e20 }).toString("utf8")).toBe(
+      '{"a":100000000000000000000}',
+    );
+    expect(computeCanonicalPackageBytes({ a: 1e21 }).toString("utf8")).toBe('{"a":1e+21}');
+    expect(computeCanonicalPackageBytes({ a: 1.7976931348623157e308 }).toString("utf8")).toBe(
+      '{"a":1.7976931348623157e+308}',
+    );
     expect(() => computeCanonicalPackageBytes({ a: Number.NaN })).toThrow(/non-finite/i);
     expect(() => computeCanonicalPackageBytes({ a: Number.POSITIVE_INFINITY })).toThrow(/non-finite/i);
     expect(() => assertSafeJcsValue({ a: 9007199254740993n })).toThrow(/BigInt/i);
+  });
+
+  it("rejects duplicate JSON object keys (including Unicode-escaped duplicates) before JSON.parse", () => {
+    expect(() => assertSafeJcsJsonText('{"a":1,"a":2}')).toThrow(/duplicate object key/i);
+    expect(() =>
+      assertSafeJcsJsonText('{"execution":{"steps":[]},"execution":{"steps":[{"op":"FLUSH_DNS"}]}}'),
+    ).toThrow(/duplicate object key/i);
+    expect(() => assertSafeJcsJsonText('{"\\u0061":1,"a":2}')).toThrow(/duplicate object key/i);
+    expect(() => assertSafeJcsJsonText('{"a":{"k":1},"b":{"k":2}}')).not.toThrow();
   });
 
   it("rejects lone UTF-16 surrogates in both string values, object keys, and raw JSON text (literal and escaped)", () => {
@@ -182,5 +217,96 @@ describe("RFC 8785 (JCS) canonicalization hardening", () => {
     const res = verifyPackage(pkg, pub);
     expect(res.valid).toBe(false);
     expect(res.error).toMatch(/lone UTF-16 surrogate/i);
+  });
+});
+
+function walkJfxFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkJfxFiles(full, out);
+    } else if (entry.isFile() && entry.name.endsWith(".jfx")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe("Canonical revocation enforcement in verifyPackage and verifyPackageHybridV2", () => {
+  it("rejects revoked packages by (package_id, version) and by content_hash in both v1 and v2", () => {
+    const priv = "66".repeat(32);
+    const pub = derivePublicKeyHex(priv);
+    const kpV2 = generateHybridKeyPairV2("ts-rev-v2-test");
+
+    // 1. Revoked by (package_id, version)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const pkgById: any = {
+      jfx_version: "1.0",
+      package_id: "com.justfixit.macos.network.fix-slow-internet",
+      version: "1.0.0",
+      metadata: { name: "Revoked ID", platform: ["macos"] },
+      execution: { steps: [] },
+    };
+    const chId = computeContentHash(pkgById);
+    pkgById.signatures = {
+      platform: { signer: "justfixit.ai", signature: signContentHash(chId, priv), certificate: "" },
+      content_hash: chId,
+      signature_format: "ed25519",
+    };
+    const signedV2 = signPackageHybridV2(pkgById as JfxPackage, kpV2);
+
+    const r1 = verifyPackage(pkgById as JfxPackage, pub);
+    expect(r1.valid).toBe(false);
+    expect(r1.error).toMatch(/revoked/i);
+
+    const r2 = verifyPackageHybridV2(signedV2, [kpV2.publicKey] as HybridPublicKeyV2[]);
+    expect(r2.valid).toBe(false);
+    expect(r2.error).toMatch(/revoked/i);
+
+    // 2. Revoked by content_hash even with a non-revoked package_id/version
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const pkgByHash: any = {
+      jfx_version: "1.0",
+      package_id: "com.example.renamed",
+      version: "9.9.9",
+      metadata: { name: "Renamed", platform: ["macos"] },
+      execution: { steps: [] },
+    };
+    const revokedHash =
+      "sha256:e29de3f337ea4148abb98b3174c3408dac3af8fa259381d8e657b2b1b6bab7bf";
+    pkgByHash.signatures = {
+      platform: {
+        signer: "justfixit.ai",
+        signature: signContentHash(revokedHash, priv),
+        certificate: "",
+      },
+      content_hash: revokedHash,
+      signature_format: "ed25519",
+    };
+    const rHash = verifyPackage(pkgByHash as JfxPackage, pub);
+    expect(rHash.valid).toBe(false);
+    expect(rHash.error).toMatch(/revoked/i);
+  });
+
+  it("rejects every quarantined fixture under fixtures/quarantined/ with a revoked error", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const quarantinedDir = resolve(here, "../../../fixtures/quarantined");
+    if (!existsSync(quarantinedDir)) {
+      // Quarantined fixtures are excluded from OSS export snapshots; skip gracefully there.
+      return;
+    }
+    const prodPubHex = readFileSync(
+      resolve(here, "../../../config/trust/jfx-production-public-key.hex"),
+      "utf8",
+    ).trim();
+    const files = walkJfxFiles(quarantinedDir).sort();
+    expect(files.length).toBe(22);
+
+    for (const file of files) {
+      const pkg = JSON.parse(readFileSync(file, "utf8")) as JfxPackage;
+      const res = verifyPackage(pkg, prodPubHex);
+      expect(res.valid, `${file} must fail verifyPackage`).toBe(false);
+      expect(res.error, `${file} must report revoked`).toMatch(/revoked/i);
+    }
   });
 });

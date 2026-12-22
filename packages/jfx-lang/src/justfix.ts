@@ -455,6 +455,7 @@ export async function runJustfix(
   const interpreter = createInterpreter({
     platform,
     executor,
+    createSnapshot: async () => snapshot,
     onStep: (event: StepEvent) => {
       const icon = {
         start: "->",

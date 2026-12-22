@@ -45,6 +45,22 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import {
+  checkPackageAgainstRevocationManifest,
+  computeCanonicalContentHashSha384,
+  computeContentHash,
+  derivePublicKeyHex,
+  getDefaultRevocationManifest,
+  mergeRevocationManifests,
+  parseRevocationManifest,
+  signContentHash,
+  validatePackage,
+  verifyPackage,
+  verifyPackageHybridV2,
+  verifyRevocationsV1,
+  verifyRevocationsV2,
+  type RevocationManifest,
+} from "@justfixit/jfx-lang";
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_JFX_BYTES = 1024 * 1024; // 1 MiB per package file
@@ -163,19 +179,53 @@ export interface CatalogPackageEntry {
 export interface StaticCatalog {
   version: 2;
   digest_alg: "sha384";
+  /** Monotonic positive integer anti-rollback sequence number (>= 1). */
+  sequence: number;
   updated_at: string;
+  /** RFC 3339 freshness deadline (TUF freeze-attack defense). */
+  expires_at: string;
   packages: Record<string, CatalogPackageEntry>;
 }
+
+/** Default catalog freshness lifetime in days when not explicitly overridden. */
+export const DEFAULT_CATALOG_EXPIRES_IN_DAYS = 30;
+
+/** Upper bound on `expiresInDays` (10 years) to reject unbounded expiration dates. */
+export const MAX_CATALOG_EXPIRES_IN_DAYS = 3650;
 
 export interface BuildCatalogOptions {
   /** Optional Hybrid PQC v2 (`ML-DSA-87 + ECDSA P-384`) signer bundle. */
   hybridSigner?: HybridCatalogSignerV2;
+  /**
+   * Monotonic anti-rollback sequence number (positive safe integer, default `1`).
+   * Release local agents require `sequence >= 1` on signed catalogs.
+   */
+  sequence?: number;
+  /**
+   * Catalog freshness window in days from `updated_at` (positive safe integer
+   * in `1..=3650`, default `30`). Ignored if `expiresAt` is provided explicitly.
+   */
+  expiresInDays?: number;
+  /**
+   * Explicit RFC 3339 expiration timestamp (must be strictly after `updated_at`).
+   */
+  expiresAt?: string;
+  /**
+   * Sign each unsigned `.jfx` package with the catalog's Ed25519 private key
+   * (`signatures.platform`) when `privateKeyPem` is provided. Defaults to `true`.
+   * Set `false` (`--no-sign-packages` on CLI) to sign only `catalog.json`.
+   */
+  signPackages?: boolean;
+  /** Optional clock source returning epoch milliseconds (for deterministic tests). */
+  now?: () => number;
 }
 
 export interface BuildCatalogResult {
   catalog: StaticCatalog;
   catalogPath: string;
   packageCount: number;
+  /** Number of `.jfx` packages signed with the catalog key during build. */
+  packagesSigned: number;
   /** Lowercase 96-hex SHA-384 digest of `catalog.json`. */
   sha384: string;
   /** Exact wire domain prefix used for catalog signatures. */
@@ -550,6 +600,23 @@ function walkJfxFiles(dir: string, rootReal: string): string[] {
   return found.sort();
 }
 
+const MAX_REPORTED_VALIDATION_ERRORS = 10;
+
+/**
+ * Describe why a parsed package fails the JFX validator (schema + operation
+ * vocabulary), or return `undefined` when it is valid. The catalog signature
+ * covers bytes only, so every package must pass this before it is signed or served.
+ */
+export function describeJfxValidationFailure(pkg: unknown): string | undefined {
+  const result = validatePackage(pkg);
+  if (result.valid) return undefined;
+  const shown = result.errors
+    .slice(0, MAX_REPORTED_VALIDATION_ERRORS)
+    .map((e) => `[${e.path}] ${e.message}`);
+  const more = result.errors.length - shown.length;
+  return `${shown.join("; ")}${more > 0 ? `; and ${more} more` : ""}`;
+}
+
 function assertNotSymlink(pathToCheck: string): void {
   try {
     if (lstatSync(pathToCheck).isSymbolicLink()) {
@@ -560,11 +627,131 @@ function assertNotSymlink(pathToCheck: string): void {
   }
 }
 
+const RFC3339_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function resolveBuildSequence(sequence: number | undefined): number {
+  const value = sequence ?? 1;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(
+      `Catalog sequence must be a positive integer (>= 1), got: ${String(value)}`,
+    );
+  }
+  return value;
+}
+
+function resolveBuildTimestamps(options: BuildCatalogOptions): {
+  updatedAt: string;
+  expiresAt: string;
+} {
+  const nowMs = options.now ? options.now() : Date.now();
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+    throw new Error("Catalog clock source returned a non-finite timestamp");
+  }
+  const updatedAt = new Date(nowMs).toISOString();
+
+  if (options.expiresAt !== undefined) {
+    const trimmed =
+      typeof options.expiresAt === "string" ? options.expiresAt.trim() : "";
+    const parsedMs = Date.parse(trimmed);
+    const maxAllowedMs = nowMs + MAX_CATALOG_EXPIRES_IN_DAYS * 24 * 60 * 60 * 1000;
+    if (
+      !trimmed ||
+      !RFC3339_TIMESTAMP_RE.test(trimmed) ||
+      !Number.isFinite(parsedMs) ||
+      parsedMs <= nowMs
+    ) {
+      throw new Error(
+        `Catalog expiresAt must be a valid RFC 3339 timestamp strictly after updated_at (${updatedAt})`,
+      );
+    }
+    if (parsedMs > maxAllowedMs) {
+      throw new Error(
+        `Catalog expiresAt must not exceed ${MAX_CATALOG_EXPIRES_IN_DAYS} days after updated_at (${updatedAt})`,
+      );
+    }
+    return { updatedAt, expiresAt: trimmed };
+  }
+
+  const days = options.expiresInDays ?? DEFAULT_CATALOG_EXPIRES_IN_DAYS;
+  if (
+    typeof days !== "number" ||
+    !Number.isSafeInteger(days) ||
+    days < 1 ||
+    days > MAX_CATALOG_EXPIRES_IN_DAYS
+  ) {
+    throw new Error(
+      `Catalog expiresInDays must be an integer between 1 and ${MAX_CATALOG_EXPIRES_IN_DAYS}, got: ${String(days)}`,
+    );
+  }
+  const expiresAt = new Date(nowMs + days * 24 * 60 * 60 * 1000).toISOString();
+  return { updatedAt, expiresAt };
+}
+
+function extractEd25519PrivateKeyHex(privateKeyPem: string): string {
+  const key = createPrivateKey(privateKeyPem);
+  if (key.asymmetricKeyType !== "ed25519") {
+    throw new Error(
+      `Catalog signing private key must be Ed25519, got '${String(key.asymmetricKeyType)}'`,
+    );
+  }
+  const jwk = key.export({ format: "jwk" }) as { d?: string };
+  if (typeof jwk.d !== "string" || jwk.d.length === 0) {
+    throw new Error("Failed to export Ed25519 private key scalar");
+  }
+  const raw = Buffer.from(jwk.d, "base64url");
+  if (raw.length !== 32) {
+    throw new Error(`Unexpected Ed25519 private key length: ${raw.length}`);
+  }
+  return raw.toString("hex");
+}
+
+function hasPlatformSignature(pkg: Record<string, unknown>): boolean {
+  const sigs = pkg["signatures"];
+  if (!isPlainRecord(sigs)) return false;
+  const platform = sigs["platform"];
+  return (
+    isPlainRecord(platform) &&
+    typeof platform["signature"] === "string" &&
+    platform["signature"].trim().length > 0
+  );
+}
+
+function signPackageForCatalog(
+  pkg: Record<string, unknown>,
+  privateKeyHex: string,
+  signer = "cloud-ce-catalog",
+): Buffer {
+  const contentHash = computeContentHash(pkg);
+  const sigHex = signContentHash(contentHash, privateKeyHex);
+  const existingSigs = isPlainRecord(pkg["signatures"])
+    ? (pkg["signatures"] as Record<string, unknown>)
+    : undefined;
+  const signedPkg: Record<string, unknown> = {
+    ...pkg,
+    signatures: {
+      ...(existingSigs?.["vendor"] !== undefined
+        ? { vendor: existingSigs["vendor"] }
+        : {}),
+      content_hash: contentHash,
+      signature_format: "ed25519",
+      platform: {
+        signer,
+        signature: sigHex,
+        certificate: "",
+      },
+    },
+  };
+  return Buffer.from(`${JSON.stringify(signedPkg, null, 2)}\n`, "utf8");
+}
+
 /**
  * Build a static `catalog.json` + `packages/<id>/<version>.jfx` tree from a
- * directory of JFX JSON packages, computing `SHA-384` package/catalog digests
- * and optionally signing `catalog.json` under the mandatory
- * `justfixit-catalog-v2\n` domain prefix (Ed25519 and/or Hybrid PQC v2).
+ * directory of JFX JSON packages, computing `SHA-384` package/catalog digests,
+ * emitting monotonic `sequence` and RFC 3339 `expires_at` anti-rollback fields,
+ * and optionally signing unsigned `.jfx` packages (`signatures.platform`) and
+ * `catalog.json` under the mandatory `justfixit-catalog-v2\n` domain prefix
+ * (Ed25519 and/or Hybrid PQC v2).
  */
 export function buildSignedCatalog(
   sourceDir: string,
@@ -572,6 +759,18 @@ export function buildSignedCatalog(
   privateKeyPem?: string,
   options: BuildCatalogOptions = {},
 ): BuildCatalogResult {
+  const sequence = resolveBuildSequence(options.sequence);
+  const { updatedAt, expiresAt } = resolveBuildTimestamps(options);
+
+  let signingPrivHex: string | undefined;
+  let signingPubHex: string | undefined;
+  if (privateKeyPem) {
+    signingPrivHex = extractEd25519PrivateKeyHex(privateKeyPem);
+    signingPubHex = derivePublicKeyHex(signingPrivHex);
+  }
+  const shouldSignPackages =
+    Boolean(privateKeyPem) && options.signPackages !== false;
+
   const srcRoot = realpathSync(resolve(sourceDir));
   mkdirSync(resolve(outDir), { recursive: true });
   const dstRoot = realpathSync(resolve(outDir));
@@ -579,6 +778,7 @@ export function buildSignedCatalog(
   // Null-prototype map prevents prototype-property collisions (`constructor`, `toString`, etc.).
   const packages: Record<string, CatalogPackageEntry> = Object.create(null);
   const files = walkJfxFiles(srcRoot, srcRoot);
+  let packagesSigned = 0;
 
   for (const filePath of files) {
     const raw = readFileSync(filePath);
@@ -598,6 +798,13 @@ export function buildSignedCatalog(
       );
     }
 
+    const invalid = describeJfxValidationFailure(parsed);
+    if (invalid) {
+      throw new Error(
+        `Refusing to build catalog: ${relative(srcRoot, filePath)} (${packageId}@${version}) failed JFX validation: ${invalid}`,
+      );
+    }
+
     const meta = (parsed["metadata"] ?? {}) as Record<string, unknown>;
     const platforms = Array.isArray(meta["platform"])
       ? meta["platform"].map(String).filter(Boolean)
@@ -609,8 +816,22 @@ export function buildSignedCatalog(
     const tier: 1 | 2 | 3 =
       tierRaw === "vendor" ? 1 : tierRaw === "experimental" ? 3 : 2;
 
-    const sha384 = computeArtifactSha384(raw);
-    const sizeKb = Math.max(1, Math.ceil(raw.length / 1024));
+    let packageBytes: Buffer = raw;
+    if (shouldSignPackages && signingPrivHex && signingPubHex) {
+      const alreadySignedForCatalog =
+        hasPlatformSignature(parsed) ||
+        verifyPackage(
+          parsed as unknown as Parameters<typeof verifyPackage>[0],
+          signingPubHex,
+        ).valid;
+      if (!alreadySignedForCatalog) {
+        packageBytes = signPackageForCatalog(parsed, signingPrivHex);
+        packagesSigned += 1;
+      }
+    }
+
+    const sha384 = computeArtifactSha384(packageBytes);
+    const sizeKb = Math.max(1, Math.ceil(packageBytes.length / 1024));
 
     const packagesRoot = join(dstRoot, "packages");
     assertNotSymlink(packagesRoot);
@@ -625,17 +846,21 @@ export function buildSignedCatalog(
 
     const pkgFile = join(pkgDestDir, `${version}.jfx`);
     assertNotSymlink(pkgFile);
-    writeFileSync(pkgFile, raw);
+    writeFileSync(pkgFile, packageBytes);
+
+    const versionEntry: CatalogVersionEntry = {
+      hash: `sha384:${sha384}`,
+      size_kb: sizeKb,
+      platforms,
+      // Include both Rust `std::env::consts::ARCH` identifiers (`x86_64`, `aarch64`)
+      // and Node/TS aliases (`x64`, `arm64`) so `justfixit-agent` resolves packages cleanly.
+      arch: ["x86_64", "aarch64", "x64", "arm64"],
+      min_agent: "0.1.0",
+    };
 
     if (!Object.hasOwn(packages, packageId)) {
       const versions: Record<string, CatalogVersionEntry> = Object.create(null);
-      versions[version] = {
-        hash: `sha384:${sha384}`,
-        size_kb: sizeKb,
-        platforms,
-        arch: ["x64", "arm64"],
-        min_agent: "0.1.0",
-      };
+      versions[version] = versionEntry;
       packages[packageId] = {
         latest: version,
         tier,
@@ -648,20 +873,16 @@ export function buildSignedCatalog(
     } else {
       const existing = packages[packageId];
       existing.latest = version;
-      existing.versions[version] = {
-        hash: `sha384:${sha384}`,
-        size_kb: sizeKb,
-        platforms,
-        arch: ["x64", "arm64"],
-        min_agent: "0.1.0",
-      };
+      existing.versions[version] = versionEntry;
     }
   }
 
   const catalog: StaticCatalog = {
     version: 2,
     digest_alg: "sha384",
-    updated_at: new Date().toISOString(),
+    sequence,
+    updated_at: updatedAt,
+    expires_at: expiresAt,
     packages,
   };
 
@@ -698,6 +919,7 @@ export function buildSignedCatalog(
     catalog,
     catalogPath,
     packageCount: Object.keys(packages).length,
+    packagesSigned,
     sha384,
     signatureDomain: ARTIFACT_SIG_DOMAINS.catalog,
     ed25519Sig,
@@ -722,6 +944,14 @@ export interface VerifyCatalogOptions {
    * Defaults to `false` (fail-closed).
    */
   allowUnsignedCatalog?: boolean;
+  /**
+   * Explicit opt-in to accept catalogs whose `expires_at` timestamp is in the past
+   * (useful only for offline inspection of archival fixtures). Defaults to `false`
+   * (fail-closed).
+   */
+  allowExpired?: boolean;
+  /** Optional clock source returning epoch milliseconds (for deterministic expiry checks). */
+  now?: () => number;
 }
 
 /** Verified static catalog contents and per-package SHA-384 digests. */
@@ -816,9 +1046,12 @@ export function readContainedRegularFileSafe(
  * 4. Validates `catalog.json` structure and verifies EVERY listed package file
  *    (`packages/<id>/<version>.jfx`) exists as a non-symlink regular file inside
  *    `catalogDir` and matches its declared `sha384:<96-hex>` digest on disk.
+ * 5. Parses EVERY listed package and requires it to pass the JFX validator
+ *    (`validatePackage`) and to declare the listed `package_id` and `version`.
  *
  * @throws Error on missing/tampered catalog, missing/invalid signature, unsafe
- *   path segments, missing package files, or mismatched SHA-384 package digests.
+ *   path segments, missing package files, mismatched SHA-384 package digests,
+ *   or packages that fail JFX validation.
  */
 export function verifyCatalogDirectory(
   catalogDir: string,
@@ -937,6 +1170,89 @@ export function verifyCatalogDirectory(
     );
   }
 
+  // Enforce canonical built-in revocations merged monotonically with any
+  // catalog-local `revocations.json` (which MUST be validly signed when a
+  // trusted key is configured).
+  let revocationManifest: RevocationManifest = getDefaultRevocationManifest();
+  const catalogRevPath = join(rootReal, "revocations.json");
+  let catalogRevExists = false;
+  try {
+    lstatSync(catalogRevPath);
+    catalogRevExists = true;
+  } catch {
+    catalogRevExists = false;
+  }
+  const catalogRevBytes = readContainedRegularFileSafe(
+    rootReal,
+    catalogRevPath,
+    MAX_CATALOG_JSON_BYTES,
+  );
+  if (catalogRevExists && !catalogRevBytes) {
+    throw new Error(
+      "Refusing to load catalog: revocations.json is symlinked, non-regular, or exceeds size limit",
+    );
+  }
+  if (catalogRevBytes) {
+    if (hasTrustedKey) {
+      if (cleanEd25519Key) {
+        const revSig = readContainedRegularFileSafe(
+          rootReal,
+          join(rootReal, "revocations.json.sig"),
+          MAX_SIG_FILE_BYTES,
+        );
+        if (!revSig || !verifyRevocationsV1(catalogRevBytes, revSig, [cleanEd25519Key]).valid) {
+          throw new Error(
+            "Refusing to load catalog: revocations.json failed Ed25519 signature verification or is missing revocations.json.sig",
+          );
+        }
+      }
+      if (hybridKey) {
+        const revSigV2 =
+          readContainedRegularFileSafe(
+            rootReal,
+            join(rootReal, "revocations.json.sig.v2.json"),
+            MAX_SIG_FILE_BYTES,
+          ) ??
+          readContainedRegularFileSafe(
+            rootReal,
+            join(rootReal, "revocations.json.sig.v2"),
+            MAX_SIG_FILE_BYTES,
+          );
+        if (!revSigV2) {
+          throw new Error(
+            "Refusing to load catalog: revocations.json is missing its Hybrid PQC v2 companion signature",
+          );
+        }
+        let revEnv: unknown;
+        try {
+          revEnv = JSON.parse(revSigV2.toString("utf8")) as unknown;
+        } catch (err) {
+          throw new Error(
+            `Refusing to load catalog: revocations.json.sig.v2 is invalid JSON (${err instanceof Error ? err.message : String(err)})`,
+            { cause: err },
+          );
+        }
+        const v2Res = verifyRevocationsV2(catalogRevBytes, revEnv, [hybridKey]);
+        if (!v2Res.valid) {
+          throw new Error(
+            `Refusing to load catalog: revocations.json failed Hybrid PQC v2 signature verification: ${v2Res.error ?? "invalid signature"}`,
+          );
+        }
+      }
+    }
+    try {
+      const localRev = parseRevocationManifest(catalogRevBytes);
+      revocationManifest = mergeRevocationManifests(revocationManifest, localRev, {
+        enforceMonotonicSequence: false,
+      });
+    } catch (err) {
+      throw new Error(
+        `Refusing to load catalog: invalid revocations.json (${err instanceof Error ? err.message : String(err)})`,
+        { cause: err },
+      );
+    }
+  }
+
   // Also pin optional companion signature files present on disk at load time so
   // post-startup disk tampering cannot alter them without detection.
   if (catalogSigSha384 === null) {
@@ -976,6 +1292,34 @@ export function verifyCatalogDirectory(
     throw new Error(
       "Refusing to load catalog: catalog.json must be a JSON object with a packages map",
     );
+  }
+  if (parsedCatalog["sequence"] !== undefined) {
+    const seq = parsedCatalog["sequence"];
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
+      throw new Error(
+        "Refusing to load catalog: catalog.json sequence must be a positive integer (>= 1)",
+      );
+    }
+  }
+  if (parsedCatalog["expires_at"] !== undefined) {
+    const exp = parsedCatalog["expires_at"];
+    const expTrimmed = typeof exp === "string" ? exp.trim() : "";
+    const expMs = expTrimmed ? Date.parse(expTrimmed) : Number.NaN;
+    if (
+      !expTrimmed ||
+      !RFC3339_TIMESTAMP_RE.test(expTrimmed) ||
+      !Number.isFinite(expMs)
+    ) {
+      throw new Error(
+        "Refusing to load catalog: catalog.json expires_at must be a valid RFC 3339 timestamp",
+      );
+    }
+    const nowMs = options.now ? options.now() : Date.now();
+    if (options.allowExpired !== true && expMs <= nowMs) {
+      throw new Error(
+        `Refusing to load catalog: catalog.json expired at ${expTrimmed}`,
+      );
+    }
   }
 
   const packageFiles = new Map<string, { bytes: Buffer; sha384: string }>();
@@ -1039,6 +1383,73 @@ export function verifyCatalogDirectory(
         throw new Error(
           `Refusing to load catalog: SHA-384 hash mismatch for '${pkgId}@${ver}' (expected ${expectedSha384}, got ${actualSha384})`,
         );
+      }
+
+      let parsedPkg: unknown;
+      try {
+        parsedPkg = JSON.parse(pkgBytes.toString("utf8"));
+      } catch (err) {
+        throw new Error(
+          `Refusing to load catalog: package '${pkgId}@${ver}' is not valid JSON`,
+          { cause: err },
+        );
+      }
+      const invalid = describeJfxValidationFailure(parsedPkg);
+      if (invalid) {
+        throw new Error(
+          `Refusing to load catalog: package '${pkgId}@${ver}' failed JFX validation: ${invalid}`,
+        );
+      }
+      if (
+        (parsedPkg as Record<string, unknown>)["package_id"] !== pkgId ||
+        (parsedPkg as Record<string, unknown>)["version"] !== ver
+      ) {
+        throw new Error(
+          `Refusing to load catalog: package file '${pkgRelPath}' declares a different package_id or version`,
+        );
+      }
+      const pkgRec = parsedPkg as Record<string, unknown>;
+      const sigBlock = isPlainRecord(pkgRec["signatures"]) ? pkgRec["signatures"] : undefined;
+      if (cleanEd25519Key) {
+        const sigCheck = verifyPackage(
+          parsedPkg as Parameters<typeof verifyPackage>[0],
+          cleanEd25519Key,
+          { revocationManifest },
+        );
+        if (!sigCheck.valid) {
+          throw new Error(
+            `Refusing to load catalog: package '${pkgId}@${ver}' failed Ed25519 signature verification: ${sigCheck.error ?? "invalid signature"}`,
+          );
+        }
+      }
+      if (hybridKey && (!cleanEd25519Key || sigBlock?.["v2"] !== undefined)) {
+        const hybridCheck = verifyPackageHybridV2(
+          parsedPkg as Parameters<typeof verifyPackageHybridV2>[0],
+          [hybridKey],
+          { revocationManifest },
+        );
+        if (!hybridCheck.valid) {
+          throw new Error(
+            `Refusing to load catalog: package '${pkgId}@${ver}' failed Hybrid PQC v2 signature verification: ${hybridCheck.error ?? "invalid signature"}`,
+          );
+        }
+      }
+      if (!hasTrustedKey) {
+        const rawContentHash =
+          typeof sigBlock?.["content_hash"] === "string"
+            ? sigBlock["content_hash"]
+            : computeContentHash(parsedPkg);
+        const revHit = checkPackageAgainstRevocationManifest(revocationManifest, {
+          packageId: pkgId,
+          version: ver,
+          contentHash: rawContentHash,
+          contentHashSha384: `sha384:${computeCanonicalContentHashSha384(parsedPkg)}`,
+        });
+        if (revHit.revoked) {
+          throw new Error(
+            `Refusing to load catalog: package '${pkgId}@${ver}' is revoked: ${revHit.reason}`,
+          );
+        }
       }
 
       packageFiles.set(`${pkgId}/${ver}`, {

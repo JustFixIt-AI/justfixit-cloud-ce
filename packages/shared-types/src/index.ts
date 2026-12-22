@@ -115,13 +115,14 @@ export type ProblemCategory =
 // ─── JFX Package ────────────────────────────────────────────────
 
 /** Allowed package provenance origin values (aligned across TS and Rust validators). */
-export type ProvenanceOrigin = "pipeline" | "human";
+export type ProvenanceOrigin = "pipeline" | "human" | "converted";
 
 /**
  * Provenance metadata for a JFX package.
  *
  * OPTIONAL and additive — hand-authored packages may omit this entirely.
- * A pipeline-generated package MUST carry `generated_by: "pipeline"`.
+ * A pipeline-generated package MUST carry `generated_by: "pipeline"`, and a
+ * deterministically converted script package carries `generated_by: "converted"`.
  * Internal host metadata (such as `worker_host`) is forbidden and rejected
  * fail-closed by both TypeScript and Rust validators.
  *
@@ -132,7 +133,7 @@ export type ProvenanceOrigin = "pipeline" | "human";
  * See `docs/architecture/PROVENANCE_CONTRACT.md`.
  */
 export interface JfxProvenance {
-  /** Origin of the package (`"pipeline"` or `"human"`). */
+  /** Origin of the package (`"pipeline"`, `"human"`, or `"converted"`). */
   generated_by: ProvenanceOrigin;
   /** The model that generated this package (e.g. "claude-opus-4"). */
   model?: string;
@@ -168,6 +169,8 @@ export interface JfxMetadata {
   requires_reboot: boolean;
   tags: string[];
   tier?: PackageTier;
+  /** Optional SPDX license identifier (e.g. "CC-BY-SA-4.0"). */
+  license?: string;
 }
 
 /**
@@ -222,10 +225,17 @@ export interface JfxSignatures {
   signature_format?: "ed25519" | "rsa-sha256" | "sigstore";
   /**
    * Optional hybrid post-quantum (`ML-DSA-87 + ECDSA P-384 / SHA-384`) v2
-   * dual-signature envelope (`ADR-019` Phase 2). Additive alongside v1 Ed25519
-   * during transition so v1-only agents continue working without breakage.
+   * dual-signature envelope (`ADR-019` Phase 2) for the platform slot.
+   * Additive alongside v1 Ed25519 during transition so v1-only agents continue
+   * working without breakage.
    */
   v2?: SignatureEnvelopeV2;
+  /**
+   * Optional independent vendor hybrid v2 dual-signature envelope
+   * (`fix-packages-vendor`). Must carry a distinct `key_id` and distinct
+   * signature bytes from `v2` (`fix-packages-platform`).
+   */
+  v2_vendor?: SignatureEnvelopeV2;
 }
 
 export interface JfxSignature {
@@ -308,7 +318,8 @@ export interface OutcomeReport {
   fix_id: string;
   outcome: ExecutionOutcome;
   health_delta: number;
-  execution_time_seconds: number;
+  /** Optional execution duration in seconds; omit when unmeasured rather than fabricating `0`. */
+  execution_time_seconds?: number;
   system_profile_hash: string;
   problem_signature_hash: string;
 }

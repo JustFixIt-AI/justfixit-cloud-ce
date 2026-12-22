@@ -165,7 +165,7 @@ class JustFixItClient:
         return {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": "justfixit-python/0.1.0",
+            "User-Agent": "justfixit-python/0.2.0rc0",
         }
 
     # ── Core request with retry / backoff ────────────────────────
@@ -176,6 +176,9 @@ class JustFixItClient:
         path: str,
         body: Optional[dict] = None,
         params: Optional[dict] = None,
+        *,
+        max_retries: Optional[int] = None,
+        headers: Optional[dict[str, str]] = None,
     ) -> Any:
         """Make an HTTP request with retry and exponential backoff."""
         client = self._async_client or httpx.AsyncClient(
@@ -184,11 +187,17 @@ class JustFixItClient:
             headers=self._default_headers(),
         )
         own_client = self._async_client is None
+        effective_max_retries = (
+            max(0, max_retries) if max_retries is not None else self._max_retries
+        )
+        request_headers = (
+            {**headers, **self._default_headers()} if headers is not None else None
+        )
 
         last_error: Exception | None = None
 
         try:
-            for attempt in range(self._max_retries + 1):
+            for attempt in range(effective_max_retries + 1):
                 if attempt > 0:
                     delay = INITIAL_RETRY_DELAY * (2 ** (attempt - 1)) + random.random() * 0.1
                     await asyncio.sleep(delay)
@@ -204,7 +213,11 @@ class JustFixItClient:
                         )
 
                     response = await client.request(
-                        method, path, json=body, params=params
+                        method,
+                        path,
+                        json=body,
+                        params=params,
+                        headers=request_headers,
                     )
 
                     if self._log_requests:

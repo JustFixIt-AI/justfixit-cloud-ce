@@ -32,9 +32,10 @@ describe("Service operations", () => {
   });
 
   it("parses STOP_SERVICE", () => {
-    const op = parseOperation("STOP_SERVICE wuauserv");
+    const op = parseOperation("STOP_SERVICE Spooler");
     expect(op.type).toBe("STOP_SERVICE");
     expect(validateOperation(op).valid).toBe(true);
+    expect(validateOperation(parseOperation("STOP_SERVICE wuauserv")).valid).toBe(false);
   });
 
   it("parses ENABLE_SERVICE", () => {
@@ -44,8 +45,9 @@ describe("Service operations", () => {
   });
 
   it("parses DISABLE_SERVICE", () => {
-    const op = parseOperation("DISABLE_SERVICE wuauserv");
+    const op = parseOperation("DISABLE_SERVICE Spooler");
     expect(op.type).toBe("DISABLE_SERVICE");
     expect(validateOperation(op).valid).toBe(true);
+    expect(validateOperation(parseOperation("DISABLE_SERVICE wuauserv")).valid).toBe(false);
   });
 });

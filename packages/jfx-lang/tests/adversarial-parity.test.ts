@@ -339,12 +339,14 @@ describe("3. Full Rust-parity validator rules", () => {
     expect(validatePackage(makePkg({ category: "nonexistent-category" })).valid).toBe(false);
   });
 
-  it("enforces VAL-02 destructive rollback coverage (requiring restorative rollback for destructive ops, keeping KILL_PROCESS non-destructive)", () => {
+  it("enforces VAL-02 destructive rollback coverage (requiring restorative rollback for destructive ops, keeping KILL_PROCESS and idempotent scan/repair RUN_SYSTEM_TOOL non-destructive)", () => {
     const destructiveOps = [
       "DELETE_FILE 'C:\\Temp\\stale.tmp'",
       "SET_REGISTRY 'HKCU\\Software\\Example' 'Flag' '1'",
       "INSTALL_PACKAGE 'Mozilla.Firefox'",
-      "RUN_SYSTEM_TOOL 'sfc' '/scannow'",
+      "RUN_SYSTEM_TOOL 'netsh' 'winsock' 'reset'",
+      "RUN_SYSTEM_TOOL 'chkdsk' 'C:' '/f'",
+      "RUN_SYSTEM_TOOL 'dism' '/Online /Cleanup-Image /StartComponentCleanup'",
       "STOP_SERVICE 'Spooler'",
       "DISABLE_SERVICE 'SysMain'",
       "SET_DNS_SERVER 'Ethernet' '1.1.1.1'",
@@ -372,14 +374,26 @@ describe("3. Full Rust-parity validator rules", () => {
       ).toBe(true);
     }
 
-    // KILL_PROCESS and ephemeral cache/DNS flushes remain non-destructive for VAL-02
-    const killWithLogRollback = validatePackage(
-      makePkg({
-        steps: [{ step: 1, op: "KILL_PROCESS 'chrome.exe'", on_fail: "CONTINUE" }],
-        rollbackSteps: [{ step: 1, op: "LOG 'browser can be reopened'", on_fail: "LOG_WARNING" }],
-      }),
-    );
-    expect(killWithLogRollback.valid).toBe(true);
+    // KILL_PROCESS, ephemeral DNS/cache flushes, and idempotent scan/repair RUN_SYSTEM_TOOL ops remain non-destructive for VAL-02
+    const nonDestructiveOps = [
+      "KILL_PROCESS 'chrome.exe'",
+      "RUN_SYSTEM_TOOL 'sfc' '/scannow'",
+      "RUN_SYSTEM_TOOL 'sfc' '/verifyonly'",
+      "RUN_SYSTEM_TOOL 'dism' '/Online /Cleanup-Image /CheckHealth'",
+      "RUN_SYSTEM_TOOL 'dism' '/Online /Cleanup-Image /ScanHealth'",
+      "RUN_SYSTEM_TOOL 'dism' '/Online /Cleanup-Image /RestoreHealth'",
+      "RUN_SYSTEM_TOOL 'chkdsk' '/scan'",
+      "RUN_SYSTEM_TOOL 'ipconfig' '/flushdns'",
+    ];
+    for (const op of nonDestructiveOps) {
+      const res = validatePackage(
+        makePkg({
+          steps: [{ step: 1, op, on_fail: "CONTINUE" }],
+          rollbackSteps: [{ step: 1, op: "LOG 'idempotent operation; no rollback needed'", on_fail: "LOG_WARNING" }],
+        }),
+      );
+      expect(res.valid, `expected idempotent op '${op}' to pass VAL-02 with LOG rollback`).toBe(true);
+    }
   });
 });
 
@@ -505,6 +519,9 @@ describe("4. Security-critical service, process, and registry denylists", () => 
       "HKLM\\SYSTEM\\CurrentControlSet\\Services\\mpssvc",
       "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SecurityHealthService",
       "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths",
+      "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\EnableLUA",
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\ConsentPromptBehaviorAdmin",
       "HKLM\\SAM\\Domains\\Account",
       "HKLM\\SECURITY\\Policy\\Secrets",
       "HKLM\\BCD00000000\\Objects",
@@ -522,12 +539,23 @@ describe("4. Security-critical service, process, and registry denylists", () => 
       ).toBe(false);
     }
 
-    // AppInit_DLLs passed as the value name under CurrentVersion\Windows is also blocked
+    // AppInit_DLLs and EnableLUA passed as the value name are also blocked
     expect(
       parseAndValidate(
         "SET_REGISTRY 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows' 'AppInit_DLLs' 'evil.dll'",
       ).validation.valid,
     ).toBe(false);
+    expect(
+      parseAndValidate(
+        "SET_REGISTRY 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' 'EnableLUA' '0'",
+      ).validation.valid,
+    ).toBe(false);
+    // Benign Policies\System value remains allowed
+    expect(
+      parseAndValidate(
+        "SET_REGISTRY 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' 'VerboseStatus' '1'",
+      ).validation.valid,
+    ).toBe(true);
   });
 
   it("enforces DELETE_REGISTRY minimum path depth >= 3 segments (HIVE\\Sub1\\Sub2)", () => {

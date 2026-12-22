@@ -10,12 +10,96 @@
  *   - Option-injection, traversal, control-char, and metacharacter rejection.
  */
 
-import { isIP } from "node:net";
 import {
   expandHomePrefix,
+  isDeniedPath,
   isSensitivePath,
-  normalizePathForDeniedCheck,
+  isSensitiveStatPath,
 } from "../config/denied-paths.js";
+import {
+  SECURITY_POLICY_V1,
+  analyzePath,
+  isCriticalProcessPolicy,
+  isCriticalServicePolicy,
+  isForbiddenSystemdTargetPolicy,
+  isSensitiveRegistryPathPolicy,
+  isTransientStopExemptServicePolicy,
+  isUnconditionallyCriticalServicePolicy,
+  normalizeRegistryPathPolicy,
+  normalizeServiceNamePolicy,
+  validateMutatingRegistryTargetPolicy,
+  validatePackageOperandPolicy,
+  validatePackageVersionOperandPolicy,
+  validateProcessNamePolicy,
+  validateServiceOperandPolicy,
+  validateSocketfilterfwArgsPolicy,
+  validateUnixOctalModePolicy,
+} from "../config/security-policy.js";
+
+const IPV4_RE =
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const IPV6_HEXTET_RE = /^[0-9a-fA-F]{1,4}$/;
+
+/**
+ * Strict RFC 4291 IPv4/IPv6 literal validator (browser-safe parity with Node `net.isIP()`).
+ * Rejects multiple `::`, leading/trailing single `:`, invalid hextets, and wrong group counts.
+ */
+export function isIpLiteral(val: string | undefined): boolean {
+  if (typeof val !== "string" || val.length === 0 || val.length > 45) {
+    return false;
+  }
+  if (IPV4_RE.test(val)) {
+    return true;
+  }
+  if (!val.includes(":") || val.includes(":::")) {
+    return false;
+  }
+  if (
+    (val.startsWith(":") && !val.startsWith("::")) ||
+    (val.endsWith(":") && !val.endsWith("::"))
+  ) {
+    return false;
+  }
+
+  const doubleColonParts = val.split("::");
+  if (doubleColonParts.length > 2) {
+    return false;
+  }
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number | null => {
+    if (side === "") {
+      return 0;
+    }
+    const tokens = side.split(":");
+    let count = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes(".")) {
+        if (!IPV4_RE.test(tok)) {
+          return null;
+        }
+        count += 2;
+      } else {
+        if (!IPV6_HEXTET_RE.test(tok)) {
+          return null;
+        }
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  if (doubleColonParts.length === 1) {
+    return parseSide(doubleColonParts[0], true) === 8;
+  }
+
+  const leftCount = parseSide(doubleColonParts[0], false);
+  const rightCount = parseSide(doubleColonParts[1], true);
+  if (leftCount === null || rightCount === null) {
+    return false;
+  }
+  return leftCount + rightCount < 8;
+}
 
 /** Shared translated platform command contract. */
 export interface PlatformCommand {
@@ -73,29 +157,6 @@ const SHELL_METACHARS = /[\0\r\n;|&`$()<>'"\\{}!*?^%]/;
 
 /** Shell metacharacters forbidden in `RUN_SYSTEM_TOOL` arguments. */
 const SYSTEM_TOOL_BAD_CHARS = /[\0\r\n;|&`$()<>]/;
-
-/**
- * Exact protected filesystem roots that must never be mutated by file ops.
- * Aligned with Rust `justfixit-jfx/src/platform/mod.rs::DENIED_PATHS`.
- */
-const EXACT_DENIED_ROOTS = new Set([
-  "/",
-  "/system",
-  "/usr",
-  "/bin",
-  "/sbin",
-  "/etc",
-  "/private/etc",
-  "/var",
-  "/private/var",
-  "/library",
-  "c:",
-  "c:/",
-  "c:/windows",
-  "c:/windows/system32",
-  "c:/program files",
-  "c:/program files (x86)",
-]);
 
 /** Platform-scoped `RUN_SYSTEM_TOOL` allowlists (subsets of `WHITELISTED_SYSTEM_TOOLS`). */
 const PLATFORM_SYSTEM_TOOLS: Record<TargetPlatform, ReadonlySet<string>> = {
@@ -271,182 +332,102 @@ function isSafeNetworkOperand(val: string | undefined): boolean {
   }
 }
 
-/** Sensitive Windows registry subtrees blocked for mutation and readback. */
-const SENSITIVE_WINDOWS_REGISTRY_PREFIXES = [
-  "HKLM\\SAM",
-  "HKLM\\SECURITY",
-  "HKEY_LOCAL_MACHINE\\SAM",
-  "HKEY_LOCAL_MACHINE\\SECURITY",
-];
-
 /**
  * Unconditionally security-critical OS and endpoint-protection services that
  * must never be stopped or disabled (`STOP_SERVICE`, `DISABLE_SERVICE`,
- * `systemctl stop/disable`). Matched case-insensitively after stripping
- * optional `system/` prefix and `.service` suffix.
+ * `RESTART_SERVICE`, `systemctl stop/disable/restart`).
  */
-export const UNCONDITIONALLY_CRITICAL_SERVICES: ReadonlySet<string> = new Set([
-  "windefend",
-  "mpssvc",
-  "wscsvc",
-  "securityhealthservice",
-  "sense",
-  "bdefender",
-  "samss",
-  "lsass",
-  "eventlog",
-  "rpcss",
-  "dcomlaunch",
-  "plugplay",
-  "lsm",
-  "trustedinstaller",
-  "com.apple.endpointsecurity",
-  "com.apple.securityd",
-  "com.apple.trustd",
-  "sshd",
-  "ssh",
-  "systemd-journald",
-  "auditd",
-  "firewalld",
-  "ufw",
-  "apparmor",
-  "justfixit-agent",
-  "justfixit-helper",
-  "iptables",
-  "nftables",
-  "dbus",
-]);
+export const UNCONDITIONALLY_CRITICAL_SERVICES: ReadonlySet<string> = new Set(
+  SECURITY_POLICY_V1.services.criticalServices.filter(
+    (svc) => !SECURITY_POLICY_V1.services.transientStopExemptServices.includes(svc),
+  ),
+);
 
 /**
  * Windows Cryptographic Services (`cryptsvc`): unconditionally blocked for
- * `DISABLE_SERVICE`, and blocked for `STOP_SERVICE` unless paired with a
- * matching `START_SERVICE` / `RESTART_SERVICE` in both execution and rollback.
+ * `DISABLE_SERVICE` and `RESTART_SERVICE`, and blocked for `STOP_SERVICE`
+ * unless paired with a matching `START_SERVICE` in both execution and rollback.
  */
 export const CRYPTSVC_SERVICE = "cryptsvc";
 
-/** Complete set of security-critical services (unconditional + `cryptsvc`). */
-export const CRITICAL_SERVICES: ReadonlySet<string> = new Set([
-  ...UNCONDITIONALLY_CRITICAL_SERVICES,
-  CRYPTSVC_SERVICE,
-]);
+/** Complete set of security-critical services (unconditional + transient-stop-exempt). */
+export const CRITICAL_SERVICES: ReadonlySet<string> = new Set(
+  SECURITY_POLICY_V1.services.criticalServices,
+);
 
 /**
  * Security-critical OS and endpoint-protection processes that must never be
  * terminated via `KILL_PROCESS` or `STOP_PROCESS`. Matched case-insensitively
  * with or without `.exe`.
  */
-export const CRITICAL_PROCESSES: ReadonlySet<string> = new Set([
-  "csrss",
-  "lsass",
-  "smss",
-  "wininit",
-  "winlogon",
-  "services",
-  "svchost",
-  "system",
-  "ntoskrnl",
-  "msmpeng",
-  "nissrv",
-  "securityhealthservice",
-  "launchd",
-  "kernel_task",
-  "windowserver",
-  "securityd",
-  "systemd",
-  "init",
-  "sshd",
-  "auditd",
-]);
+export const CRITICAL_PROCESSES: ReadonlySet<string> = new Set(
+  SECURITY_POLICY_V1.processes.criticalProcesses,
+);
 
 /**
  * Persistence and security-critical Windows registry key/value patterns blocked
  * for `SET_REGISTRY` and `DELETE_REGISTRY` (case-insensitive segment match).
  */
-export const BLOCKED_MUTATING_REGISTRY_PATTERNS: readonly string[] = [
-  "currentversion\\run",
-  "currentversion\\runonce",
-  "currentversion\\runservices",
-  "currentversion\\runservicesonce",
-  "winlogon",
-  "image file execution options",
-  "appinit_dlls",
-  "policies\\explorer\\run",
-  "services\\windefend",
-  "services\\mpssvc",
-  "services\\securityhealthservice",
-  "windows defender\\exclusions",
-  "\\sam",
-  "\\security",
-  "bcd00000000",
-  "\\lsa",
-  "safeboot",
-];
+export const BLOCKED_MUTATING_REGISTRY_PATTERNS: readonly string[] =
+  SECURITY_POLICY_V1.registry.mutatingDeniedPatterns;
 
 /** Normalizes a service name for critical-service denylist checks. */
 export function normalizeServiceNameForPolicy(name: string): string {
-  let norm = name.trim().toLowerCase();
-  if (norm.startsWith("system/")) {
-    norm = norm.slice("system/".length);
-  }
-  if (norm.endsWith(".service")) {
-    norm = norm.slice(0, -".service".length);
-  }
-  return norm;
+  return normalizeServiceNamePolicy(name);
 }
 
 /** Returns true if `name` is an unconditionally blocked critical service. */
 export function isUnconditionallyCriticalService(name: string): boolean {
-  return UNCONDITIONALLY_CRITICAL_SERVICES.has(normalizeServiceNameForPolicy(name));
+  return isUnconditionallyCriticalServicePolicy(name);
 }
 
 /** Returns true if `name` refers to Windows `cryptsvc`. */
 export function isCryptsvcService(name: string): boolean {
-  return normalizeServiceNameForPolicy(name) === CRYPTSVC_SERVICE;
+  return normalizeServiceNamePolicy(name) === CRYPTSVC_SERVICE;
 }
 
-/** Returns true if `name` is any security-critical service (including `cryptsvc`). */
+/** Returns true if `name` is eligible for transient paired `STOP_SERVICE` + `START_SERVICE`. */
+export function isTransientStopExemptService(name: string): boolean {
+  return isTransientStopExemptServicePolicy(name);
+}
+
+/** Returns true if `name` is any security-critical service (unconditional or transient-stop-exempt). */
 export function isCriticalService(name: string): boolean {
-  return CRITICAL_SERVICES.has(normalizeServiceNameForPolicy(name));
+  return isCriticalServicePolicy(name);
 }
 
 /** Returns true if `name` is a security-critical OS or endpoint-protection process. */
 export function isCriticalProcess(name: string): boolean {
-  const norm = name.trim().toLowerCase().replace(/\.exe$/, "");
-  return CRITICAL_PROCESSES.has(norm);
+  return isCriticalProcessPolicy(name);
 }
 
 /**
- * Returns true if `unit` is a systemd `.target` unit (e.g., `poweroff.target`,
- * `reboot.target`, `rescue.target`, `emergency.target`), which must never be
- * mutated via `systemctl` or typed service operations.
+ * Returns true if `unit` is a forbidden systemd target, slice, shutdown unit,
+ * or `debug-shell`, which must never be mutated via `systemctl` or typed service ops.
  */
 export function isBlockedSystemdTargetUnit(unit: string): boolean {
-  return unit.trim().toLowerCase().endsWith(".target");
+  return isForbiddenSystemdTargetPolicy(unit);
 }
 
 /**
  * Returns true if a Windows registry key path (or combined `keyPath\\valueName`)
  * targets a persistence or security-critical subtree blocked for mutation.
  */
-export function isBlockedMutatingRegistryKey(regPath: string, valueName?: string): boolean {
-  const normKey = regPath
-    .trim()
-    .replace(/[\\/]+/g, "\\")
-    .replace(/\\+$/, "")
-    .toLowerCase();
-  const candidates = [normKey];
-  if (typeof valueName === "string" && valueName.trim().length > 0) {
-    const normVal = valueName
-      .trim()
-      .replace(/[\\/]+/g, "\\")
-      .replace(/^\\+|\\+$/g, "")
-      .toLowerCase();
-    candidates.push(`${normKey}\\${normVal}`);
+export function isBlockedMutatingRegistryKey(
+  regPath: string,
+  valueName?: string,
+  writeValue?: string,
+): boolean {
+  try {
+    validateMutatingRegistryTargetPolicy(regPath, {
+      valueName,
+      writeValue,
+      isDelete: false,
+    });
+    return false;
+  } catch {
+    return true;
   }
-  return BLOCKED_MUTATING_REGISTRY_PATTERNS.some((pattern) => {
-    const seg = pattern.startsWith("\\") ? pattern : `\\${pattern}`;
-    return candidates.some((c) => c.endsWith(seg) || c.includes(`${seg}\\`));
-  });
 }
 
 /**
@@ -570,18 +551,47 @@ export function hasControlChar(val: string): boolean {
  * @returns `true` if mutating or accessing this path is forbidden.
  */
 export function isDeniedOrSensitivePath(rawPath: string): boolean {
-  const normalized = normalizePathForDeniedCheck(rawPath);
-  const isBareDrive = /^[a-z]:\/?$/.test(normalized);
-  if (isBareDrive || EXACT_DENIED_ROOTS.has(normalized)) {
-    return true;
+  return isDeniedPath(rawPath) || isSensitivePath(rawPath);
+}
+
+/** Validates a process name operand (rejects regex metacharacters and bare/trailing `.`). */
+export function validateProcessName(val: string | undefined): string {
+  if (typeof val !== "string") {
+    throw new Error('Invalid process name: ""');
   }
-  if (normalized.startsWith("/private/")) {
-    const unwrapped = normalized.slice("/private".length);
-    if (EXACT_DENIED_ROOTS.has(unwrapped)) {
-      return true;
-    }
+  return validateProcessNamePolicy(val);
+}
+
+/** Validates a typed `*_SERVICE` operand (rejects `--*` flags, URLs, `./*`, slashes). */
+export function validateServiceOperand(val: string | undefined): string {
+  if (typeof val !== "string") {
+    throw new Error('Invalid service name: ""');
   }
-  return isSensitivePath(rawPath);
+  return validateServiceOperandPolicy(val);
+}
+
+/** Validates a typed `*_PACKAGE` operand (rejects `--*` flags, URLs, `./*`, slashes). */
+export function validatePackageOperand(val: string | undefined): string {
+  if (typeof val !== "string") {
+    throw new Error('Invalid package name: ""');
+  }
+  return validatePackageOperandPolicy(val);
+}
+
+/** Validates an optional package version operand. */
+export function validatePackageVersionOperand(val: string | undefined): string {
+  if (typeof val !== "string") {
+    throw new Error('Invalid package version: ""');
+  }
+  return validatePackageVersionOperandPolicy(val);
+}
+
+/** Validates a strict Unix octal permission mode (`0000..=0777`). */
+export function validateUnixOctalMode(val: string | undefined): number {
+  if (typeof val !== "string") {
+    throw new Error('Invalid Unix octal permission mode: ""');
+  }
+  return validateUnixOctalModePolicy(val);
 }
 
 /**
@@ -667,6 +677,16 @@ export function validateReadonlyPathArg(val: string | undefined): string {
   }
   validatePathLength(val);
   validatePathAscii(val);
+  const analysis = analyzePath(val);
+  if (analysis.syntaxError !== null) {
+    throw new Error(analysis.syntaxError);
+  }
+  if (analysis.isUnc) {
+    throw new Error(`UNC paths are not allowed: "${val}"`);
+  }
+  if (isSensitiveStatPath(val)) {
+    throw new Error(`Denied sensitive path: "${val}"`);
+  }
   const expanded = expandHomePrefix(val);
   validatePathLength(expanded);
   validatePathAscii(expanded);
@@ -675,7 +695,8 @@ export function validateReadonlyPathArg(val: string | undefined): string {
 
 /**
  * Validates a mutating filesystem path argument: expands `~` / `$HOME` first,
- * rejects Win32 device prefixes, traversal `..`, lexically normalized denied
+ * rejects Win32 device prefixes, traversal `..`, Windows 8.3 short names,
+ * ADS, non-C drives, UNC, sensitive `%ENV%`, lexically normalized denied
  * roots, and sensitive paths (including home-relative credential entries).
  *
  * @param val - Raw mutating path operand.
@@ -683,20 +704,34 @@ export function validateReadonlyPathArg(val: string | undefined): string {
  * @throws {Error} If invalid, traverses via `..`, or targets a denied/sensitive path.
  */
 export function validatePathArg(val: string | undefined): string {
-  const path = validateReadonlyPathArg(val);
-  // Reject Win32 device / extended-length prefixes (`\\?\`, `\\.\`, `//?/`, `//./`).
-  const slashNorm = path.trim().replace(/\\/g, "/");
-  if (slashNorm.startsWith("//?/") || slashNorm.startsWith("//./")) {
-    throw new Error(`Denied Win32 device path prefix: "${path}"`);
+  if (typeof val !== "string" || val.length === 0 || val.startsWith("-") || hasControlChar(val)) {
+    throw new Error(`Invalid path argument: "${val ?? ""}"`);
   }
-  const segments = path.split(/[/\\]/);
-  if (segments.some((seg) => seg === "..")) {
-    throw new Error(`Path traversal not allowed: "${path}"`);
+  validatePathLength(val);
+  validatePathAscii(val);
+  const analysis = analyzePath(val);
+  if (analysis.syntaxError !== null) {
+    throw new Error(analysis.syntaxError);
   }
-  if (isDeniedOrSensitivePath(path)) {
-    throw new Error(`Denied path: "${path}"`);
+  if (analysis.isUnc) {
+    throw new Error(`UNC paths are not allowed: "${val}"`);
   }
-  return path;
+  if (analysis.isNonCDrive) {
+    throw new Error(`Non-C: Windows drive letters are not allowed: "${val}"`);
+  }
+  if (analysis.isBareDriveRoot) {
+    throw new Error(`Bare Windows drive root is not allowed: "${val}"`);
+  }
+  if (analysis.hasSystemEnvPrefix || analysis.isBareProfileEnv) {
+    throw new Error(`Blocked sensitive unexpanded Windows environment prefix in "${val}"`);
+  }
+  const expanded = expandHomePrefix(val);
+  validatePathLength(expanded);
+  validatePathAscii(expanded);
+  if (isDeniedOrSensitivePath(val) || isDeniedOrSensitivePath(expanded)) {
+    throw new Error(`Denied path: "${expanded}"`);
+  }
+  return expanded;
 }
 
 /**
@@ -820,7 +855,7 @@ export function validateHostnameOrIp(val: string | undefined, label: string): st
   ) {
     throw new Error(`Invalid ${label}: "${val ?? ""}"`);
   }
-  if (isIP(val) !== 0) {
+  if (isIpLiteral(val)) {
     return val;
   }
   if (!/^[A-Za-z0-9.-]+$/.test(val) || val.includes("..")) {
@@ -845,7 +880,7 @@ export function validateDnsServer(val: string | undefined, allowEmptyKeyword: bo
   if (allowEmptyKeyword && val.toLowerCase() === "empty") {
     return "empty";
   }
-  if (isIP(val) === 0) {
+  if (!isIpLiteral(val)) {
     throw new Error(`Invalid DNS server IP: "${val}"`);
   }
   return val;
@@ -897,50 +932,16 @@ export function validateSeconds(val: string | undefined): string {
  * @throws {Error} If missing a valid hive/subkey or targets a sensitive hive.
  */
 export function validateWindowsRegistryPath(val: string | undefined): string {
-  if (
-    typeof val !== "string" ||
-    val.length === 0 ||
-    val.trim() !== val ||
-    val.startsWith("-") ||
-    val.includes("..") ||
-    val.includes("/") ||
-    val.includes("\\\\") ||
-    hasControlChar(val)
-  ) {
+  if (typeof val !== "string" || val.length === 0 || val.trim() !== val || val.startsWith("-")) {
     throw new Error(`Invalid Windows registry path: "${val ?? ""}"`);
   }
-  validatePathLength(val);
-  validatePathAscii(val);
-  const upper = val.toUpperCase();
-  const matchedPrefix = [
-    "HKLM\\",
-    "HKCU\\",
-    "HKCR\\",
-    "HKU\\",
-    "HKCC\\",
-    "HKEY_LOCAL_MACHINE\\",
-    "HKEY_CURRENT_USER\\",
-    "HKEY_CLASSES_ROOT\\",
-    "HKEY_USERS\\",
-    "HKEY_CURRENT_CONFIG\\",
-  ].find((prefix) => upper.startsWith(prefix));
-  if (!matchedPrefix) {
-    throw new Error(`Invalid Windows registry hive in path: "${val}"`);
+  try {
+    normalizeRegistryPathPolicy(val);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid Windows registry path (${msg}): "${val}"`, { cause: err });
   }
-  const subkeyRaw = val.slice(matchedPrefix.length);
-  const subkeyTrimmed = subkeyRaw.trim().replace(/^\\+|\\+$/g, "");
-  if (subkeyTrimmed.length === 0) {
-    throw new Error(`Windows registry path must include a non-empty subkey: "${val}"`);
-  }
-  const rawSegments = val.split("\\");
-  if (rawSegments.some((seg) => seg.trim().length === 0)) {
-    throw new Error(`Windows registry path contains empty or whitespace-only segment: "${val}"`);
-  }
-  if (
-    SENSITIVE_WINDOWS_REGISTRY_PREFIXES.some(
-      (prefix) => upper === prefix || upper.startsWith(`${prefix}\\`),
-    )
-  ) {
+  if (isSensitiveRegistryPathPolicy(val)) {
     throw new Error(`Denied sensitive Windows registry hive: "${val}"`);
   }
   return val;
@@ -949,27 +950,17 @@ export function validateWindowsRegistryPath(val: string | undefined): string {
 /**
  * Validates a mutating Windows registry path (`SET_REGISTRY` / `DELETE_REGISTRY`).
  *
- * Enforces base hive/syntax/ASCII/length checks, blocks persistence and
- * security-critical keys (`BLOCKED_MUTATING_REGISTRY_PATTERNS`), and requires
- * `DELETE_REGISTRY` paths to have at least `MIN_DELETE_REGISTRY_SEGMENTS` (`3`)
- * non-blank segments (`HIVE\Sub1\Sub2`) to prevent top-level hive deletion.
+ * Enforces base hive/syntax/ASCII/length checks, `ControlSet001..999` normalization,
+ * blocks persistence and security-critical keys, enforces minimum segments (`>= 3`
+ * default, `>= 4` for `HKLM\\SOFTWARE\\*` & `HKLM\\SYSTEM\\*`), and blocks deleting
+ * ancestors of protected subtrees.
  */
 export function validateMutatingWindowsRegistryPath(
   val: string | undefined,
-  options: { isDelete?: boolean; valueName?: string } = {},
+  options: { isDelete?: boolean; valueName?: string; writeValue?: string } = {},
 ): string {
   const validated = validateWindowsRegistryPath(val);
-  if (isBlockedMutatingRegistryKey(validated, options.valueName)) {
-    throw new Error(`Denied persistence or security-critical Windows registry key: "${validated}"`);
-  }
-  if (options.isDelete) {
-    const segments = validated.split("\\").map((seg) => seg.trim());
-    if (segments.some((seg) => seg.length === 0) || segments.length < MIN_DELETE_REGISTRY_SEGMENTS) {
-      throw new Error(
-        `DELETE_REGISTRY requires at least ${MIN_DELETE_REGISTRY_SEGMENTS} non-empty path segments (HIVE\\Sub1\\Sub2): "${validated}"`,
-      );
-    }
-  }
+  validateMutatingRegistryTargetPolicy(validated, options);
   return validated;
 }
 
@@ -1110,22 +1101,7 @@ export function validateSystemToolArgs(
       throw new Error(`Blocked non-allowlisted spctl flag: "${args[0] ?? ""}"`);
     }
     case "socketfilterfw": {
-      // Exact allowlist matching Rust `command_whitelist.rs` (forbids `--add`, `--remove`, `--setglobalstate off`, `=`).
-      if (lowerArgs.some((a) => a.includes("="))) {
-        throw new Error(`Blocked getopt '=' syntax in socketfilterfw flag: "${args.join(" ")}"`);
-      }
-      const allowed =
-        (lowerArgs.length === 1 &&
-          ["--getglobalstate", "--getstealthmode", "--getallowsigned", "--listapps"].includes(
-            lowerArgs[0],
-          )) ||
-        (lowerArgs.length === 2 && lowerArgs[0] === "--setglobalstate" && lowerArgs[1] === "on") ||
-        (lowerArgs.length === 2 &&
-          ["--setallowsigned", "--setallowsignedapp", "--setstealthmode"].includes(lowerArgs[0]) &&
-          (lowerArgs[1] === "on" || lowerArgs[1] === "off"));
-      if (!allowed) {
-        throw new Error(`Blocked non-allowlisted socketfilterfw arguments: "${args.join(" ")}"`);
-      }
+      validateSocketfilterfwArgsPolicy(args);
       break;
     }
     case "fdesetup": {
@@ -1294,7 +1270,7 @@ export function validateSystemToolArgs(
         allowed =
           isSafeNetworkOperand(args[1]) &&
           ((servers.length === 1 && servers[0].toLowerCase() === "empty") ||
-            servers.every((srv) => isIP(srv) !== 0));
+            servers.every((srv) => isIpLiteral(srv)));
       }
       if (!allowed) {
         throw new Error(`Blocked non-allowlisted networksetup arguments: "${args.join(" ")}"`);
@@ -1384,7 +1360,7 @@ export function validateSystemToolArgs(
           lowerArgs[3] === "dns" &&
           isSafeNetworkOperand(args[4]) &&
           lowerArgs[5] === "static" &&
-          isIP(args[6]) !== 0) ||
+          isIpLiteral(args[6])) ||
         (args.length === 3 &&
           first === "wlan" &&
           lowerArgs[1] === "show" &&
@@ -1447,6 +1423,10 @@ export function validateSystemToolArgs(
         allowed =
           args.length === 1 || (args.length === 2 && lowerArgs[1] === "--no-pager");
       } else if (first === "reset-failed") {
+        const unitArg = args.length === 2 ? args[1] : args.length === 3 ? args[2] : undefined;
+        if (unitArg !== undefined && isBlockedSystemdTargetUnit(unitArg)) {
+          throw new Error(`Blocked systemd target/unit in systemctl reset-failed: "${unitArg}"`);
+        }
         allowed =
           args.length === 1 ||
           (args.length === 2 && isSafeUnit(args[1])) ||
@@ -1465,6 +1445,7 @@ export function validateSystemToolArgs(
         ].includes(first)
       ) {
         const isReadonly = ["status", "is-active", "is-enabled"].includes(first);
+        const isDisruptive = ["stop", "disable", "restart", "reload"].includes(first);
         let seenDoubleDash = false;
         let units = 0;
         let valid = true;
@@ -1478,9 +1459,9 @@ export function validateSystemToolArgs(
           }
           if (isSafeUnit(arg)) {
             if (!isReadonly && isBlockedSystemdTargetUnit(arg)) {
-              throw new Error(`Blocked systemd .target unit in mutating systemctl ${first}: "${arg}"`);
+              throw new Error(`Blocked systemd target/unit in mutating systemctl ${first}: "${arg}"`);
             }
-            if ((first === "stop" || first === "disable") && isCriticalService(arg)) {
+            if (isDisruptive && isCriticalService(arg)) {
               throw new Error(`Blocked critical service target in systemctl ${first}: "${arg}"`);
             }
             units += 1;

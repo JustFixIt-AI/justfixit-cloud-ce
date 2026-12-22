@@ -13,6 +13,7 @@ export {
   validatePackage,
   validateProvenance,
   isDestructiveOperation,
+  isIdempotentSystemTool,
   isRestorativeOperation,
   isPairedCryptsvcStopAllowed,
   isPackagePairedCryptsvcStopAllowed,
@@ -38,10 +39,26 @@ export type {
   OnFail,
 } from "./parser.js";
 
+export {
+  parseConditionPredicate,
+  evaluatePredicateComparison,
+  normalizeDiagnosticValue,
+  parseDfAvailableGb,
+} from "./predicate.js";
+export type {
+  ComparisonOperator,
+  ParsedConditionPredicate,
+  PredicateParseResult,
+  DiagnosticCommandOutput,
+} from "./predicate.js";
+
 // ── Signature verification (Ed25519 v1 + Hybrid ML-DSA-87/P-384 v2) ──
 export {
+  MAX_JCS_DEPTH,
+  REVOCATIONS_SIG_DOMAIN_V1,
   assertSafeJcsJsonText,
   assertSafeJcsValue,
+  prepareCanonicalPackageObject,
   computeCanonicalPackageBytes,
   computeContentHash,
   computeCanonicalContentHashSha384,
@@ -51,16 +68,30 @@ export {
   signPackageHybridV2,
   verifyPackageHybridV2,
   derivePublicKeyHex,
+  getDefaultRevocationManifest,
+  parseRevocationManifest,
+  mergeRevocationManifests,
+  checkPackageAgainstRevocationManifest,
+  verifyHybridV2,
+  verifyRevocationsV1,
+  verifyRevocationsV2,
   isHexSignature,
   verifyContentHash,
 } from "./signature.js";
 export type {
+  RevocationManifest,
   VerificationResult,
+  VerifyPackageOptions,
   HybridVerificationResultV2,
 } from "./signature.js";
 
 // ── Interpreter ──
-export { createInterpreter } from "./interpreter.js";
+export {
+  createInterpreter,
+  DEFAULT_SERVICE_STOP_POLL_INTERVAL_MS,
+  DEFAULT_SERVICE_STOP_TIMEOUT_MS,
+  DEFAULT_SERVICE_STOP_MAX_ATTEMPTS,
+} from "./interpreter.js";
 export type {
   JFXInterpreter,
   InterpreterOptions,
@@ -122,6 +153,7 @@ export {
   validateMutatingWindowsRegistryPath,
   validatePathAscii,
   validatePathLength,
+  isIpLiteral,
   MAX_PATH_LENGTH,
   MIN_DELETE_REGISTRY_SEGMENTS,
 } from "./platform/validate.js";
@@ -144,19 +176,40 @@ export type {
   UnsupportedScriptLine,
 } from "./converter.js";
 
-// ── Pre-execution snapshots ──
+// ── Pre-execution snapshots & restore ──
 export {
+  attachSnapshotSession,
   createPreExecutionSnapshot,
+  createSnapshotSession,
   extractSnapshotTargetPaths,
+  restorePreExecutionSnapshot,
   DEFAULT_SNAPSHOT_MAX_FILE_BYTES,
   DEFAULT_SNAPSHOT_MAX_TOTAL_BYTES,
+  DEFAULT_SNAPSHOT_MAX_FILES,
 } from "./snapshot.js";
 export type {
   CreateSnapshotOptions,
+  PackageRestorePlanItem,
   PreExecutionSnapshot,
+  RestoreActionRecord,
+  RestoreSnapshotOptions,
+  RestoreSnapshotResult,
   SnapshotDirectoryEntry,
+  SnapshotDnsEntry,
+  SnapshotDnsState,
+  SnapshotExecFileRunner,
   SnapshotFileEntry,
   SnapshotManifest,
   SnapshotMethod,
+  SnapshotPackageEntry,
+  SnapshotPackageState,
   SnapshotProvider,
+  SnapshotRegistryEntry,
+  SnapshotRegistryState,
+  SnapshotServiceEntry,
+  SnapshotServiceState,
+  SnapshotSession,
+  SnapshotStateReader,
+  SnapshotStateRestorer,
+  SnapshotUncapturableOp,
 } from "./snapshot.js";

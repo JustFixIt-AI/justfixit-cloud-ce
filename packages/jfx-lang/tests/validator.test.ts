@@ -431,3 +431,165 @@ describe("validatePackage — signature integrity (VAL-01)", () => {
     ).toBe(true);
   });
 });
+
+describe("validatePackage — metadata.license and signature block shape", () => {
+  const withLicense = (license: unknown): JfxPackage => {
+    const pkg = makeValidPackage();
+    (pkg.metadata as unknown as Record<string, unknown>)["license"] = license;
+    return pkg;
+  };
+
+  it("accepts the SPDX identifiers named by the catalog license policy", () => {
+    for (const license of ["CC-BY-SA-4.0", "Apache-2.0"]) {
+      const result = validatePackage(withLicense(license));
+      expect(result.errors).toEqual([]);
+      expect(result.valid).toBe(true);
+    }
+  });
+
+  it("still accepts a package without metadata.license", () => {
+    expect(validatePackage(makeValidPackage()).valid).toBe(true);
+  });
+
+  it("rejects an empty or non-SPDX-shaped metadata.license", () => {
+    for (const license of ["", "CC BY-SA 4.0", 42]) {
+      const result = validatePackage(withLicense(license));
+      expect(result.valid).toBe(false);
+      expect(result.errors.some((e) => e.path === "$.metadata.license")).toBe(true);
+    }
+  });
+
+  it("rejects fields outside the signature contract (signer, signature, certificate) such as timestamp", () => {
+    const result = validatePackage(
+      makeValidPackage({
+        signatures: {
+          content_hash: "abc123",
+          vendor: {
+            signer: "local-dev",
+            signature: "ab".repeat(64),
+            timestamp: "2026-12-10T00:00:00.000Z",
+          },
+        },
+      } as unknown as Partial<JfxPackage>),
+    );
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.path === "$.signatures.vendor.timestamp")).toBe(true);
+  });
+});
+
+describe("validatePackage — empty rollback", () => {
+  const withSteps = (op: string): JfxPackage =>
+    makeValidPackage({
+      execution: { steps: [{ step: 1, op, on_fail: "ABORT" }] },
+      rollback: { steps: [] },
+    } as Partial<JfxPackage>);
+
+  const emptyRollbackError = {
+    path: "$.rollback.steps",
+    message:
+      "rollback steps must not be empty when the package contains a destructive operation (file, registry, software, system, STOP_SERVICE, DISABLE_SERVICE, or SET_DNS_SERVER)",
+  };
+
+  it("rejects an empty rollback when a step is destructive", () => {
+    for (const op of [
+      "DELETE_FILE '/tmp/justfixit-example.log'",
+      "INSTALL_PACKAGE 'Example.Tool'",
+      "STOP_SERVICE 'Spooler'",
+    ]) {
+      const result = validatePackage(withSteps(op));
+      expect(result.valid).toBe(false);
+      expect(result.errors).toContainEqual(emptyRollbackError);
+    }
+  });
+
+  it("rejects an empty rollback when only pre_flight or post_flight is destructive", () => {
+    for (const section of ["pre_flight", "post_flight"]) {
+      const pkg = withSteps("GET_OS_VERSION");
+      (pkg.execution as unknown as Record<string, unknown>)[section] = [
+        { step: 1, op: "INSTALL_PACKAGE 'Example.Tool'", on_fail: "CONTINUE" },
+      ];
+      expect(validatePackage(pkg).errors).toContainEqual(emptyRollbackError);
+    }
+  });
+
+  it("still accepts an empty rollback for read-only and self-recovering packages", () => {
+    for (const op of ["GET_OS_VERSION", "FLUSH_DNS"]) {
+      expect(validatePackage(withSteps(op)).errors).toEqual([]);
+    }
+  });
+
+  it("the public authoring example declares a rollback step so it passes both validators", () => {
+    const pkg = JSON.parse(
+      readFileSync(
+        new URL("../../../docs/public/examples/preview.jfx.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    expect(validatePackage(pkg)).toEqual({ valid: true, errors: [] });
+    expect(pkg.rollback.steps.length).toBeGreaterThan(0);
+  });
+});
+
+describe("validatePackage — category enum and legacy step forms", () => {
+  it("accepts every category the Rust validator recognises (26 categories)", () => {
+    for (const category of [
+      "software-repair",
+      "system-update",
+      "network",
+      "disk",
+      "storage",
+      "performance",
+      "driver",
+      "security",
+      "printer",
+      "printing",
+      "browser",
+      "audio",
+      "display",
+      "apps",
+      "application",
+      "system",
+      "software",
+      "hardware",
+      "gaming",
+      "privacy",
+      "power",
+      "peripherals",
+      "update",
+      "updates",
+      "maintenance",
+      "other",
+    ]) {
+      const pkg = makeValidPackage();
+      (pkg.metadata as unknown as Record<string, unknown>)["category"] = category;
+      expect(validatePackage(pkg).errors, category).toEqual([]);
+    }
+  });
+
+  it("still rejects a category outside the enum", () => {
+    const pkg = makeValidPackage();
+    (pkg.metadata as unknown as Record<string, unknown>)["category"] = "roblox";
+    expect(validatePackage(pkg).errors.some((e) => e.path === "$.metadata.category")).toBe(true);
+  });
+
+  it("reports legacy `action` steps and string pre_flight entries with a clear message, without throwing", () => {
+    const pkg = makeValidPackage({
+      execution: {
+        pre_flight: ["LOG 'starting'"],
+        steps: [{ step: 1, action: "FLUSH_DNS", on_fail: "CONTINUE" }],
+      },
+    } as unknown as Partial<JfxPackage>);
+    const result = validatePackage(pkg);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContainEqual({
+      path: "$.execution.steps[0].op",
+      message:
+        'Step is missing required string property "op" (legacy "action" field is not supported)',
+    });
+    expect(result.errors).toContainEqual({
+      path: "$.execution.pre_flight[0]",
+      message:
+        'Legacy string step is not supported; use an object with "step", "op" and "on_fail"',
+    });
+  });
+});

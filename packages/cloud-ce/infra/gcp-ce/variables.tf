@@ -17,7 +17,7 @@ variable "service_name" {
 
 variable "container_image" {
   type        = string
-  description = "Container image URI built from the repo root using packages/cloud-ce/Dockerfile."
+  description = "Container image URI built from the repo root using packages/cloud-ce/Dockerfile, after building your signed catalog into packages/cloud-ce/catalog/ (the image is the only way a catalog reaches the server)."
 }
 
 variable "api_key_secret_id" {
@@ -34,12 +34,11 @@ variable "confirmation_secret_id" {
 
 variable "catalog_public_key_hex" {
   type        = string
-  default     = ""
-  description = "Optional 64-character hex Ed25519 public key for server-side catalog.json.sig verification (CLOUD_CE_CATALOG_PUBLIC_KEY_HEX)."
+  description = "Required 64-character hex Ed25519 public key that verifies the signed catalog baked into var.container_image (CLOUD_CE_CATALOG_PUBLIC_KEY_HEX). The server refuses to start without a matching catalog.json.sig."
 
   validation {
-    condition     = var.catalog_public_key_hex == "" || can(regex("^[0-9a-fA-F]{64}$", var.catalog_public_key_hex))
-    error_message = "catalog_public_key_hex must be empty or a 64-character hex Ed25519 public key."
+    condition     = can(regex("^[0-9a-fA-F]{64}$", var.catalog_public_key_hex))
+    error_message = "catalog_public_key_hex must be a 64-character hex Ed25519 public key."
   }
 }
 

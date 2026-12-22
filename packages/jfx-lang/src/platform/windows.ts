@@ -10,10 +10,13 @@ import type { JFXOperation } from "../parser.js";
 import {
   buildModifyConfigArgs,
   expandSystemToolArgs,
+  isBlockedSystemdTargetUnit,
   isCriticalProcess,
   isCriticalService,
   isCryptsvcService,
+  isTransientStopExemptService,
   isUnconditionallyCriticalService,
+  normalizeServiceNameForPolicy,
   isWindowsMachineRegistryHive,
   validateAdapterName,
   validateBrowserName,
@@ -23,10 +26,14 @@ import {
   validateHostnameOrIp,
   validateIdentifier,
   validateMutatingWindowsRegistryPath,
+  validatePackageOperand,
+  validatePackageVersionOperand,
   validatePathArg,
   validatePort,
+  validateProcessName,
   validateReadonlyPathArg,
   validateSeconds,
+  validateServiceOperand,
   validateSystemTool,
   validateSystemToolArgs,
   validateWindowsCliPathArg,
@@ -45,35 +52,60 @@ export type { PlatformCommand };
  */
 export function translateToWindows(
   op: JFXOperation,
-  options: { allowPairedCryptsvcStop?: boolean } = {},
+  options: {
+    allowPairedCryptsvcStop?: boolean;
+    allowedTransientStopServices?: ReadonlySet<string>;
+  } = {},
 ): PlatformCommand {
   switch (op.type) {
     // ── Services ──
     case "RESTART_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked RESTART_SERVICE on forbidden unit/target: "${name}"`);
+      }
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked RESTART_SERVICE on critical service: "${name}"`);
+      }
       // Emits the stop phase (`sc.exe` has no single-command restart; multi-phase stop->start runs in the native agent).
       return { executable: "sc.exe", args: ["stop", name], elevated: true };
     }
     case "START_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked START_SERVICE on forbidden unit/target: "${name}"`);
+      }
       return { executable: "sc.exe", args: ["start", name], elevated: true };
     }
     case "STOP_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked STOP_SERVICE on forbidden unit/target: "${name}"`);
+      }
       if (isUnconditionallyCriticalService(name)) {
         throw new Error(`Blocked STOP_SERVICE on critical service: "${name}"`);
       }
-      if (isCryptsvcService(name) && options.allowPairedCryptsvcStop !== true) {
+      const norm = normalizeServiceNameForPolicy(name);
+      const pairedAllowed =
+        options.allowedTransientStopServices?.has(norm) === true ||
+        (options.allowPairedCryptsvcStop === true && isCryptsvcService(name));
+      if (isTransientStopExemptService(name) && !pairedAllowed) {
         throw new Error(`Blocked unpaired STOP_SERVICE on critical service: "${name}"`);
       }
       return { executable: "sc.exe", args: ["stop", name], elevated: true };
     }
     case "ENABLE_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked ENABLE_SERVICE on forbidden unit/target: "${name}"`);
+      }
       return { executable: "sc.exe", args: ["config", name, "start=auto"], elevated: true };
     }
     case "DISABLE_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked DISABLE_SERVICE on forbidden unit/target: "${name}"`);
+      }
       if (isCriticalService(name)) {
         throw new Error(`Blocked DISABLE_SERVICE on critical service: "${name}"`);
       }
@@ -82,21 +114,21 @@ export function translateToWindows(
 
     // ── Process ──
     case "KILL_PROCESS": {
-      const name = validateIdentifier(op.args[0], "process name");
+      const name = validateProcessName(op.args[0]);
       if (isCriticalProcess(name)) {
         throw new Error(`Blocked KILL_PROCESS on critical process: "${name}"`);
       }
       return { executable: "taskkill.exe", args: ["/F", "/IM", name], elevated: true };
     }
     case "STOP_PROCESS": {
-      const name = validateIdentifier(op.args[0], "process name");
+      const name = validateProcessName(op.args[0]);
       if (isCriticalProcess(name)) {
         throw new Error(`Blocked STOP_PROCESS on critical process: "${name}"`);
       }
       return { executable: "taskkill.exe", args: ["/IM", name] };
     }
     case "WAIT_FOR_PROCESS": {
-      const name = validateIdentifier(op.args[0], "process name");
+      const name = validateProcessName(op.args[0]);
       const timeout = op.args[1] !== undefined ? validateSeconds(op.args[1]) : "60";
       return { executable: "justfixit-native", args: ["wait-for-process", name, timeout] };
     }
@@ -143,8 +175,11 @@ export function translateToWindows(
     // ── Registry ──
     case "SET_REGISTRY": {
       const valueName = validateConfigKey(op.args[1]);
-      const keyPath = validateMutatingWindowsRegistryPath(op.args[0], { valueName });
       const valueData = validateConfigValue(op.args[2]);
+      const keyPath = validateMutatingWindowsRegistryPath(op.args[0], {
+        valueName,
+        writeValue: valueData,
+      });
       return {
         executable: "reg.exe",
         args: ["add", keyPath, "/v", valueName, "/d", valueData, "/f"],
@@ -196,7 +231,10 @@ export function translateToWindows(
     // Pin WinGet install/upgrade/repair to `--exact --source winget --disable-interactivity`
     // so a rogue custom WinGet source or substring match cannot hijack resolution.
     case "INSTALL_PACKAGE": {
-      const id = validateIdentifier(op.args[0], "package id");
+      const id = validatePackageOperand(op.args[0]);
+      if (op.args[1] !== undefined) {
+        validatePackageVersionOperand(op.args[1]);
+      }
       return {
         executable: "winget.exe",
         args: [
@@ -214,7 +252,7 @@ export function translateToWindows(
       };
     }
     case "UNINSTALL_PACKAGE": {
-      const id = validateIdentifier(op.args[0], "package id");
+      const id = validatePackageOperand(op.args[0]);
       return {
         executable: "winget.exe",
         args: ["uninstall", "--id", id, "--silent"],
@@ -222,7 +260,10 @@ export function translateToWindows(
       };
     }
     case "UPDATE_PACKAGE": {
-      const id = validateIdentifier(op.args[0], "package id");
+      const id = validatePackageOperand(op.args[0]);
+      if (op.args[1] !== undefined) {
+        validatePackageVersionOperand(op.args[1]);
+      }
       return {
         executable: "winget.exe",
         args: [
@@ -240,7 +281,7 @@ export function translateToWindows(
       };
     }
     case "REPAIR_PACKAGE": {
-      const id = validateIdentifier(op.args[0], "package id");
+      const id = validatePackageOperand(op.args[0]);
       return {
         executable: "winget.exe",
         args: [
@@ -310,7 +351,7 @@ export function translateToWindows(
     }
     case "CHECK_DISK": {
       const rawPath =
-        op.args.length >= 2 && ["free", "used", "total", "usage"].includes(op.args[0].toLowerCase())
+        op.args.length >= 2 && ["space", "free", "used", "total", "usage"].includes(op.args[0].toLowerCase())
           ? op.args[1]
           : op.args[0] ?? "C:";
       const path = validateReadonlyPathArg(rawPath);
@@ -318,7 +359,7 @@ export function translateToWindows(
     }
     case "CHECK_NETWORK": {
       const rawTarget =
-        op.args.length >= 2 && ["connectivity", "ping", "reachability"].includes(op.args[0].toLowerCase())
+        op.args.length >= 2 && ["connectivity", "ping", "reachability", "reachable"].includes(op.args[0].toLowerCase())
           ? op.args[1]
           : op.args[0] ?? "8.8.8.8";
       const host = validateHostnameOrIp(rawTarget, "network target");
@@ -326,7 +367,7 @@ export function translateToWindows(
     }
     case "CHECK_DNS": {
       const rawDomain =
-        op.args.length >= 2 && ["resolve", "lookup"].includes(op.args[0].toLowerCase())
+        op.args.length >= 2 && ["resolves", "resolve", "lookup"].includes(op.args[0].toLowerCase())
           ? op.args[1]
           : op.args[0] ?? "example.com";
       const domain = validateHostnameOrIp(rawDomain, "DNS domain");
@@ -338,7 +379,11 @@ export function translateToWindows(
       return { executable: "justfixit-native", args: ["check-port", port] };
     }
     case "CHECK_PERMISSION": {
-      const path = validateReadonlyPathArg(op.args[0]);
+      const rawPath =
+        op.args.length >= 2 && ["readable", "writable", "executable"].includes(op.args[0].toLowerCase())
+          ? op.args[1]
+          : op.args[0];
+      const path = validateReadonlyPathArg(rawPath);
       return { executable: "justfixit-native", args: ["check-permission", path] };
     }
     case "READ_FILE_CONTENT": {

@@ -5,7 +5,7 @@ catalog signer/verifier CLI, JavaScript/TypeScript & Python SDKs, Docker Compose
 starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
 > **Status: source preview.** This repository is a curated snapshot of the
-> JustFixIt source, exported from source commit `efbfcc1f5276`. Repository
+> JustFixIt source, exported from source commit `4f81d496e42f`. Repository
 > history is not published. Packages (`@justfixit/cloud-ce`, `@justfixit/sdk`,
 > `justfixit`) are currently built and installed from source (not yet published
 > to npm or PyPI). See
@@ -102,18 +102,25 @@ Build a signed catalog from the shipped sample fix and start the server locally
 `CLOUD_CE_API_KEY`, and `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX`):
 
 ```bash
-node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir ./tmp-keys
+# Keys go OUTSIDE the repository: a private signing key inside the working tree
+# is one `git add -A` away from being committed.
+KEYS="$HOME/.justfixit-dev/keys"
+mkdir -p "$KEYS" && chmod 700 "$KEYS"
+node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir "$KEYS"
 node packages/cloud-ce/dist/catalog-cli.js build \
   --source packages/cloud-ce/examples/sample-fixes \
   --out ./out/catalog \
-  --private-key ./tmp-keys/catalog-private.pem
+  --private-key "$KEYS/catalog-private.pem"
 
 export CLOUD_CE_API_KEY="jfx_$(openssl rand -hex 24)"
 export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
 export CLOUD_CE_CATALOG_DIR="./out/catalog"
-export CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat ./tmp-keys/catalog-public.hex)"
+export CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat "$KEYS/catalog-public.hex")"
 node packages/cloud-ce/dist/index.js
 ```
+
+`./out/catalog` holds only public material (`catalog.json`, its signature and the package
+files). `keygen` prints a warning when its output directory is inside a git repository.
 
 ### Option 3: Bring-Your-Own Google Cloud (Cloud Run Free Tier, `$0` at idle)
 
@@ -125,13 +132,29 @@ confirmation tokens):
 # 1. Create BOTH required secrets in YOUR GCP Secret Manager first:
 #    - cloud-ce-api-key             (>= 16 chars, high entropy)
 #    - cloud-ce-confirmation-secret (>= 32 bytes, high entropy)
-# 2. Deploy (sets CLOUD_CE_HOST=0.0.0.0 and defaults to --no-allow-unauthenticated):
-cd packages/cloud-ce/infra/gcp-ce
+# 2. Build your signed catalog into packages/cloud-ce/catalog (the image bakes this directory).
+#    Keep the private key in a directory outside the repository.
+KEYS="$(mktemp -d)"
+node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir "$KEYS"
+node packages/cloud-ce/dist/catalog-cli.js build \
+  --source packages/cloud-ce/examples/sample-fixes \
+  --out packages/cloud-ce/catalog \
+  --private-key "$KEYS/catalog-private.pem"
+# 3. Deploy (sets CLOUD_CE_HOST=0.0.0.0 and defaults to --no-allow-unauthenticated):
 GCP_PROJECT="your-gcp-project-id" \
 CLOUD_CE_API_KEY_SECRET="cloud-ce-api-key" \
 CLOUD_CE_CONFIRMATION_SECRET_NAME="cloud-ce-confirmation-secret" \
-./deploy-gcp-ce.sh
+CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat "$KEYS/catalog-public.hex")" \
+./packages/cloud-ce/infra/gcp-ce/deploy-gcp-ce.sh
 ```
+
+> **Catalog on Cloud Run:** the server loads its catalog only from the container image.
+> `packages/cloud-ce/Dockerfile` copies `packages/cloud-ce/catalog/` to `/data/catalog` and sets
+> `CLOUD_CE_CATALOG_DIR`. `deploy-gcp-ce.sh` stops before any build when `catalog.json` or
+> `catalog.json.sig` is missing or `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX` is unset, so it cannot deploy
+> a healthy service with nothing to serve. To change the catalog, rebuild it and deploy again.
+> The server does not read from a storage bucket. Store the private key somewhere durable and
+> private afterwards; `mktemp -d` directories do not survive a reboot.
 
 > **Cloud Run access security note:** `deploy-gcp-ce.sh` and `main.tf` default to
 > **authenticated Cloud Run IAM** (`--no-allow-unauthenticated` / `allow_unauthenticated = false`).
@@ -140,7 +163,9 @@ CLOUD_CE_CONFIRMATION_SECRET_NAME="cloud-ce-confirmation-secret" \
 > `--allow-unauthenticated` (or `ALLOW_UNAUTHENTICATED=true` / `allow_unauthenticated = true`).
 > All `/api/v1/*` endpoints still enforce `CLOUD_CE_API_KEY` Bearer auth.
 
-A Terraform starter is included at `packages/cloud-ce/infra/gcp-ce/main.tf`.
+A Terraform starter is included at `packages/cloud-ce/infra/gcp-ce/main.tf`. It requires
+`catalog_public_key_hex` and expects `container_image` to be built after step 2 above. The GCS
+bucket it creates is storage for your catalog files only; the server does not read it.
 
 ## Build, sign, and verify your own JFX catalog
 
@@ -152,25 +177,35 @@ A Terraform starter is included at `packages/cloud-ce/infra/gcp-ce/main.tf`.
   hash on disk at startup and on static serve — refusing to start or serve if any file is
   tampered or unsigned (unless `CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true` is explicitly set for
   local development with no trusted key configured).
+- **Package validation:** Every package is run through the JFX validator (schema plus the typed
+  operation vocabulary) when the catalog is built and again when the server loads it, in signed
+  and unsigned mode alike. A package with an unknown operation or raw shell text fails
+  `catalog-cli.js build` (the error names the file) and makes the server refuse to start.
 - **Endpoint verification:** The local agent (`justfixit-agent`) independently verifies
   cryptographic package signatures against its pinned trust anchor before executing any fix.
 
 ### Using the `cloud-ce-catalog` CLI
 
 ```bash
-# 1. Generate a BYO Ed25519 keypair (keep catalog-private.pem offline, mode 0600)
-node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir ./tmp-keys
+# 1. Generate a BYO Ed25519 keypair (keep catalog-private.pem offline, mode 0600).
+#    Write it OUTSIDE the repository so `git add -A` can never stage the private key.
+KEYS="$HOME/.justfixit-dev/keys"
+mkdir -p "$KEYS" && chmod 700 "$KEYS"
+node packages/cloud-ce/dist/catalog-cli.js keygen --out-dir "$KEYS"
 
 # 2. Build & sign a catalog from the shipped sample fixes (or your own .jfx.json dir)
+#    --sequence defaults to 1 (increment on every release); --expires-in-days defaults to 30.
 node packages/cloud-ce/dist/catalog-cli.js build \
   --source packages/cloud-ce/examples/sample-fixes \
   --out ./out/catalog \
-  --private-key ./tmp-keys/catalog-private.pem
+  --private-key "$KEYS/catalog-private.pem" \
+  --sequence 1 \
+  --expires-in-days 30
 
 # 3. Verify signature + every package SHA-384 digest offline
 node packages/cloud-ce/dist/catalog-cli.js verify \
   --catalog ./out/catalog \
-  --public-key ./tmp-keys/catalog-public.hex
+  --public-key "$KEYS/catalog-public.hex"
 ```
 
 ### Programmatic API (from source)
@@ -200,17 +235,34 @@ console.log(`Built ${result.packageCount} package(s), sha384=${result.sha384}, v
 
 ### Local agent (`justfixit-agent`)
 
+**Release builds (production):** Configure paired `self_hosted_catalog_url` (`https://`, no embedded credentials) and `self_hosted_public_key` (64-hex Ed25519) in the root/admin-owned, non-user-writable system `catalog-policy.json`:
+
+- **Linux:** `/etc/justfixit/catalog-policy.json`
+- **macOS:** `/Library/Application Support/JustFixItPolicy/catalog-policy.json`
+- **Windows:** `%ProgramData%\JustFixItPolicy\catalog-policy.json`
+
+```json
+{
+  "self_hosted_catalog_url": "https://cloud-ce.example.com",
+  "self_hosted_public_key": "<64-hex-ed25519-public-key>"
+}
+```
+
+**Debug / test builds (local development):** You may pass the paired environment variables directly (loopback `http://127.0.0.1` / `http://localhost` is allowed in debug/test builds):
+
 ```bash
+JUSTFIXIT_SELF_HOSTED_CATALOG_URL="http://127.0.0.1:8080" \
+JUSTFIXIT_SELF_HOSTED_PUBLIC_KEY="$(cat "$HOME/.justfixit-dev/keys/catalog-public.hex")" \
 JUSTFIXIT_API_URL="http://127.0.0.1:8080" \
 JUSTFIXIT_API_KEY="$CLOUD_CE_API_KEY" \
-JUSTFIXIT_CATALOG_URL="http://127.0.0.1:8080/catalog.json" \
-JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX="$(cat ./tmp-keys/catalog-public.hex)" \
 ./justfixit-agent --debug
 ```
 
-> **Note:** Loopback `http://127.0.0.1` catalog URLs are permitted in debug
-> builds of `justfixit-agent`; release builds require HTTPS (e.g., behind TLS or
-> Cloud Run).
+> **Fail-closed guarantees:**
+> - In release builds, unprivileged `JUSTFIXIT_SELF_HOSTED_*` environment variables cannot replace the compiled-in trust anchor; setting them without a matching administrator-owned `catalog-policy.json` pin fails closed loudly instead of silently falling back to the official JustFixIt catalog.
+> - Both `self_hosted_catalog_url` and `self_hosted_public_key` must be set together and valid; official rotation and Hybrid PQC v2 keys are never inherited into the self-hosted verifier, and anti-rollback watermarks are namespaced per catalog URL.
+> - Cloud CE serves `catalog.json` (with `sequence` and `expires_at`), `catalog.json.sig` (`justfixit-catalog-v2\n` + SHA-384), `/catalog.json.sig.v2` & `/catalog.json.sig.v2.json` (Hybrid PQC v2), `sha384:` package digests, `GET /api/v1/fix/:id`, and authenticated `POST /api/v1/outcomes` for the local agent's anonymized `OutcomeRecord` reports.
+> - Each `.jfx` package in your catalog must also be signed with that same key before `justfixit-agent` will cache or execute it.
 
 ### MCP server (`justfixit-mcp`)
 
@@ -279,13 +331,13 @@ results = client.search_sync("dns")
 | `CLOUD_CE_CONFIRMATION_SECRET` | **Required** (fails closed) | Secret (`>= 32` UTF-8 bytes, `>= 8` distinct characters) authenticating `HMAC-SHA384` single-use `/api/v1/fix/execute` confirmation tokens (backed by an in-memory approval registry; pending tokens do not survive restarts). |
 | `CLOUD_CE_API_KEY` | Required unless `CLOUD_CE_API_KEYS_JSON` or `CLOUD_CE_ALLOW_ANONYMOUS=true` | Bearer token (`>= 16` chars, `>= 8` distinct characters) required on all `/api/v1/*` endpoints (use a `jfx_`-prefixed key when connecting `justfixit-mcp`). |
 | `CLOUD_CE_API_KEYS_JSON` | Optional (unset) | JSON object mapping actor IDs to distinct Bearer API keys (e.g. `{"alice":"...","bob":"..."}`), each `>= 16` chars and `>= 8` distinct characters, binding confirmation tokens per actor. |
-| `CLOUD_CE_ALLOW_ANONYMOUS` | `false` | Explicitly set `true` only for isolated local development without Bearer auth. |
+| `CLOUD_CE_ALLOW_ANONYMOUS` | `false` | Explicitly set `true` only for isolated local development without Bearer auth. When it takes effect (no API key configured) the server prints a multi-line `WARNING: INSECURE DEVELOPMENT MODE` block on stderr at startup and `/health` reports `"anonymous_access": true`. |
 | `PORT` | `8080` | HTTP listen port (honored locally, in Docker, and on Cloud Run). |
 | `CLOUD_CE_HOST` (or `HOST`) | `127.0.0.1` | Listen host. Defaults to loopback `127.0.0.1`; set `0.0.0.0` in Docker and Cloud Run. |
-| `CLOUD_CE_CATALOG_DIR` | unset (empty catalog; `/data/catalog` in `docker-compose.yml`) | Directory containing `catalog.json`, `catalog.json.sig`, and `packages/<id>/<version>.jfx`. |
+| `CLOUD_CE_CATALOG_DIR` | unset (empty catalog; `/data/catalog` in `docker-compose.yml`) | Directory containing `catalog.json`, `catalog.json.sig`, and `packages/<id>/<version>.jfx`. If set, the directory must exist and be readable or the server refuses to start (an existing directory without `catalog.json` still starts empty when no trusted key is configured). |
 | `CLOUD_CE_CATALOG_PUBLIC_KEY_HEX` | unset (required when `catalog.json` is present unless `CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true`) | 64-hex Ed25519 public key used to verify `catalog.json.sig` under `justfixit-catalog-v2\n` at startup. |
 | `CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON` | unset | Optional JSON `HybridCatalogPublicKeyV2` bundle to verify `catalog.json.sig.v2.json`. |
-| `CLOUD_CE_ALLOW_UNSIGNED_CATALOG` | `false` | Local-dev opt-in (`true`) to allow loading an unsigned `catalog.json` ONLY when no trusted public key is configured (package `sha384` hashes are still checked). |
+| `CLOUD_CE_ALLOW_UNSIGNED_CATALOG` | `false` | Local-dev opt-in (`true`) to allow loading an unsigned `catalog.json` ONLY when no trusted public key is configured (package `sha384` hashes are still checked). When it takes effect the server prints a multi-line `WARNING: INSECURE DEVELOPMENT MODE` block on stderr at startup and `/health` reports `"catalog_verified": false`. |
 | `OLLAMA_BASE_URL` | unset (Ollama disabled) | Optional Ollama endpoint for fallback diagnosis (SSRF-checked; cloud metadata and link-local hosts blocked). |
 | `OLLAMA_MODEL` | `qwen3-coder:30b` | Local Ollama model name used when `OLLAMA_BASE_URL` is configured. |
 

@@ -17,12 +17,16 @@ Both `jfx` (`src/cli.ts`) and `justfix` (`src/justfix.ts`) enforce the same fail
 - **Explicit `--execute` gate:** real execution requires `--execute` (cannot be combined with `--dry-run`), full schema + step validation, cryptographic signature verification against `--trusted-key <hex|path>`, `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled `config/trust/jfx-production-public-key.hex` (zero fallback to `fixtures/dev-trusted-pubkey.hex`), and interactive TTY confirmation typing literal `"yes"` (non-interactive stdin fails closed; `--auto-approve` and default-yes `[Y/n]` are not supported). `Mode: REAL` is printed only after every gate passes.
 - **Cross-platform signing (`node:crypto`, zero `openssl` dependency):**
   ```bash
-  # Generate a local developer Ed25519 keypair (.pem + .hex) on macOS, Linux, or Windows
-  pnpm --filter @justfixit/jfx-lang cli keygen --out ./tmp-keys
+  # Generate a local developer Ed25519 keypair (.pem + .hex) on macOS, Linux, or Windows.
+  # Keys go OUTSIDE the repository: a relative --out would land in packages/jfx-lang/,
+  # one `git add -A` away from committing a private key (keygen warns when that happens).
+  KEYS="$HOME/.justfixit-dev/keys"
+  mkdir -p "$KEYS" && chmod 700 "$KEYS"
+  pnpm --filter @justfixit/jfx-lang cli keygen --out "$KEYS"
   # Sign a validated JFX package (recomputes canonical content_hash + signatures.platform)
-  pnpm --filter @justfixit/jfx-lang cli sign my-fix.jfx.json --private-key ./tmp-keys/jfx-dev-private.pem --out my-fix.signed.json
+  pnpm --filter @justfixit/jfx-lang cli sign my-fix.jfx.json --private-key "$KEYS/jfx-dev-private.pem" --out my-fix.signed.json
   # Verify against a .hex or SPKI .pem public key
-  pnpm --filter @justfixit/jfx-lang cli verify my-fix.signed.json --trusted-key ./tmp-keys/jfx-dev-public.hex
+  pnpm --filter @justfixit/jfx-lang cli verify my-fix.signed.json --trusted-key "$KEYS/jfx-dev-public.hex"
   ```
 - **Deterministic PowerShell / Bash -> JFX 1.0 conversion (`jfx convert`):**
   ```bash
@@ -315,7 +319,7 @@ A JFX 1.0 package is a JSON document conforming strictly to `src/schema/jfx-pack
 | `metadata.description` | Yes | Plain-English description |
 | `metadata.author` | Yes | Author name or email |
 | `metadata.platform` | Yes | Non-empty array of `windows`, `macos`, `linux` |
-| `metadata.category` | Yes | Category enum (`software-repair`, `system-update`, `network`, `disk`, `performance`, `driver`, `security`, `printer`, `browser`, `other`) |
+| `metadata.category` | Yes | Category enum (`software-repair`, `system-update`, `network`, `disk`, `storage`, `performance`, `driver`, `security`, `printer`, `printing`, `browser`, `audio`, `display`, `apps`, `application`, `system`, `software`, `hardware`, `gaming`, `privacy`, `power`, `peripherals`, `update`, `updates`, `maintenance`, `other`) |
 | `metadata.risk_level` | Yes | `low`, `medium`, `high`, or `critical` |
 | `metadata.estimated_time_minutes` | Yes | Non-negative number of minutes |
 | `metadata.requires_reboot` | Yes | Boolean: whether a reboot is required |

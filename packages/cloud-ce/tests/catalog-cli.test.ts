@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -105,6 +106,7 @@ describe("packages/cloud-ce sample fixtures and catalog-cli", () => {
     expect(buildOutput).toContain("sha384:");
     expect(buildOutput).not.toContain("sha256");
     expect(buildOutput).toContain("signed: true");
+    expect(buildOutput).toContain("packages_signed: 1");
 
     // 3. verify passes with public key file AND raw hex
     const pubHex = readFileSync(pubPath, "utf8").trim();
@@ -202,23 +204,197 @@ describe("packages/cloud-ce sample fixtures and catalog-cli", () => {
     ).toBe(1);
   });
 
-  it("recognizes symlinked CLI invocation via isMainModule and executes dist/catalog-cli.js through a symlink", () => {
+  it("returns false in isMainModule when argv[1] is undefined", () => {
+    const cliSrc = resolve(cloudCeRoot, "src/catalog-cli.ts");
+    expect(isMainModule(undefined, pathToFileURL(cliSrc).href)).toBe(false);
+  });
+
+  it("recognizes symlinked CLI invocation via isMainModule and executes dist/catalog-cli.js through a symlink", (ctx) => {
     const linkDir = makeTempDir("jfx-cli-symlink-");
     const cliSrc = resolve(cloudCeRoot, "src/catalog-cli.ts");
     const srcLink = join(linkDir, "cloud-ce-catalog-src-link");
-    symlinkSync(cliSrc, srcLink);
+    try {
+      symlinkSync(cliSrc, srcLink);
+    } catch (err) {
+      if (
+        process.env.JFX_REQUIRE_SYMLINK_TESTS === "1" ||
+        process.platform !== "win32" ||
+        (err as NodeJS.ErrnoException)?.code !== "EPERM"
+      ) {
+        throw err;
+      }
+      ctx.skip("Unprivileged Windows runner lacks SeCreateSymbolicLinkPrivilege for file symlinks");
+      return;
+    }
     expect(isMainModule(srcLink, pathToFileURL(cliSrc).href)).toBe(true);
-    expect(isMainModule(undefined, pathToFileURL(cliSrc).href)).toBe(false);
 
     // If dist/catalog-cli.js is built, verify real symlinked execution via node
     const cliDist = resolve(cloudCeRoot, "dist/catalog-cli.js");
     if (existsSync(cliDist)) {
       const distLink = join(linkDir, "cloud-ce-catalog");
-      symlinkSync(cliDist, distLink);
+      try {
+        symlinkSync(cliDist, distLink);
+      } catch (err) {
+        if (
+          process.env.JFX_REQUIRE_SYMLINK_TESTS === "1" ||
+          process.platform !== "win32" ||
+          (err as NodeJS.ErrnoException)?.code !== "EPERM"
+        ) {
+          throw err;
+        }
+        ctx.skip("Unprivileged Windows runner lacks SeCreateSymbolicLinkPrivilege for file symlinks");
+        return;
+      }
       const helpOut = execFileSync(process.execPath, [distLink, "--help"], {
         encoding: "utf8",
       });
       expect(helpOut).toContain("cloud-ce-catalog keygen");
     }
+  });
+
+  it("warns when keygen writes the private key inside a git repository and stays silent outside", () => {
+    const repo = makeTempDir("jfx-cli-inrepo-");
+    mkdirSync(join(repo, ".git"));
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const io = {
+      stdout: (line: string) => stdout.push(line),
+      stderr: (line: string) => stderr.push(line),
+    };
+    expect(runCatalogCli(["keygen", "--out-dir", join(repo, "tmp-keys")], io)).toBe(0);
+    expect(stderr).toHaveLength(1);
+    expect(stderr[0]).toMatch(
+      /^warning: .*catalog-private\.pem is inside the git repository .*move it outside the repository/,
+    );
+    expect(stderr[0]).not.toContain("BEGIN PRIVATE KEY");
+
+    const outsideErr: string[] = [];
+    expect(
+      runCatalogCli(["keygen", "--out-dir", join(makeTempDir("jfx-cli-outrepo-"), "keys")], {
+        stdout: () => {},
+        stderr: (line: string) => outsideErr.push(line),
+      }),
+    ).toBe(0);
+    expect(outsideErr).toEqual([]);
+  });
+
+  it("emits monotonic sequence and RFC 3339 expires_at via defaults and --sequence / --expires-in-days flags", () => {
+    const keyDir = makeTempDir("jfx-cli-seq-keys-");
+    const defaultOut = makeTempDir("jfx-cli-seq-default-");
+    const customOut = makeTempDir("jfx-cli-seq-custom-");
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const io = {
+      stdout: (line: string) => stdout.push(line),
+      stderr: (line: string) => stderr.push(line),
+    };
+
+    expect(runCatalogCli(["keygen", "--out-dir", keyDir], io)).toBe(0);
+    const privPath = join(keyDir, "catalog-private.pem");
+
+    // 1. Default sequence=1 and expires_at=+30d
+    stdout.length = 0;
+    expect(
+      runCatalogCli(
+        ["build", "--source", sampleFixesDir, "--out", defaultOut, "--private-key", privPath],
+        io,
+      ),
+    ).toBe(0);
+    const defaultCat = JSON.parse(
+      readFileSync(join(defaultOut, "catalog.json"), "utf8"),
+    ) as { sequence: number; updated_at: string; expires_at: string };
+    expect(defaultCat.sequence).toBe(1);
+    const defaultDeltaDays =
+      (Date.parse(defaultCat.expires_at) - Date.parse(defaultCat.updated_at)) /
+      (24 * 60 * 60 * 1000);
+    expect(defaultDeltaDays).toBeCloseTo(30, 3);
+    expect(stdout.join("\n")).toContain("sequence: 1");
+
+    // 2. Explicit --sequence 42 --expires-in-days 90
+    stdout.length = 0;
+    expect(
+      runCatalogCli(
+        [
+          "build",
+          "--source",
+          sampleFixesDir,
+          "--out",
+          customOut,
+          "--private-key",
+          privPath,
+          "--sequence",
+          "42",
+          "--expires-in-days",
+          "90",
+        ],
+        io,
+      ),
+    ).toBe(0);
+    const customCat = JSON.parse(
+      readFileSync(join(customOut, "catalog.json"), "utf8"),
+    ) as { sequence: number; updated_at: string; expires_at: string };
+    expect(customCat.sequence).toBe(42);
+    const customDeltaDays =
+      (Date.parse(customCat.expires_at) - Date.parse(customCat.updated_at)) /
+      (24 * 60 * 60 * 1000);
+    expect(customDeltaDays).toBeCloseTo(90, 3);
+    expect(stdout.join("\n")).toContain("sequence: 42");
+
+    // 3. Invalid --sequence / --expires-in-days fail closed
+    for (const badArgs of [
+      ["build", "--source", sampleFixesDir, "--out", customOut, "--sequence", "0"],
+      ["build", "--source", sampleFixesDir, "--out", customOut, "--sequence", "-1"],
+      ["build", "--source", sampleFixesDir, "--out", customOut, "--sequence", "1.5"],
+      ["build", "--source", sampleFixesDir, "--out", customOut, "--expires-in-days", "0"],
+      ["build", "--source", sampleFixesDir, "--out", customOut, "--expires-in-days", "99999"],
+    ]) {
+      expect(runCatalogCli(badArgs, io)).toBe(1);
+    }
+  });
+
+  it("supports --no-sign-packages opt-out on build and fails verify closed on unsigned packages", () => {
+    const keyDir = makeTempDir("jfx-cli-nosign-keys-");
+    const outDir = makeTempDir("jfx-cli-nosign-out-");
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const io = {
+      stdout: (line: string) => stdout.push(line),
+      stderr: (line: string) => stderr.push(line),
+    };
+
+    expect(runCatalogCli(["keygen", "--out-dir", keyDir], io)).toBe(0);
+    const privPath = join(keyDir, "catalog-private.pem");
+    const pubPath = join(keyDir, "catalog-public.hex");
+
+    stdout.length = 0;
+    stderr.length = 0;
+    expect(
+      runCatalogCli(
+        [
+          "build",
+          "--source",
+          sampleFixesDir,
+          "--out",
+          outDir,
+          "--private-key",
+          privPath,
+          "--no-sign-packages",
+        ],
+        io,
+      ),
+    ).toBe(0);
+    const buildOutput = stdout.join("\n");
+    expect(buildOutput).toContain("signed: true");
+    expect(buildOutput).toContain("packages_signed: 0");
+    expect(
+      readFileSync(
+        join(outDir, "packages", "com.example.dns.flush", "1.0.0.jfx"),
+      ),
+    ).toEqual(readFileSync(sampleFixPath));
+
+    expect(
+      runCatalogCli(["verify", "--catalog", outDir, "--public-key", pubPath], io),
+    ).toBe(1);
+    expect(stderr.at(-1)).toMatch(/failed Ed25519 signature verification/);
   });
 });

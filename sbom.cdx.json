@@ -2,9 +2,9 @@
  "bomFormat": "CycloneDX",
  "specVersion": "1.5",
  "version": 1,
- "serialNumber": "urn:uuid:f6ef5a06-6bae-4b62-a8dc-5b3606ab03b3",
+ "serialNumber": "urn:uuid:53d6205b-e93f-4cc0-a0a7-1036896560bb",
  "metadata": {
-  "timestamp": "2026-12-11T06:31:48Z",
+  "timestamp": "2026-12-22T16:29:21Z",
   "tools": {
    "components": [
     {
@@ -26,7 +26,7 @@
    "properties": [
     {
      "name": "justfixit:source_commit",
-     "value": "efbfcc1f52767c3a8f8ad74bf060735932c5b7c3"
+     "value": "4f81d496e42ffdfd599c4188fa562d8638f10a2a"
     }
    ]
   }
@@ -2193,9 +2193,9 @@
   {
    "type": "library",
    "name": "lru-cache",
-   "version": "11.2.6",
-   "purl": "pkg:npm/lru-cache@11.2.6",
-   "bom-ref": "pkg:npm/lru-cache@11.2.6",
+   "version": "11.5.4",
+   "purl": "pkg:npm/lru-cache@11.5.4",
+   "bom-ref": "pkg:npm/lru-cache@11.5.4",
    "scope": "required",
    "licenses": [
     {

@@ -3,11 +3,22 @@
  * `packages/cloud-ce/docker-compose.yml`, and BYO-GCP deployment assets
  * (`packages/cloud-ce/infra/gcp-ce/{deploy-gcp-ce.sh,main.tf,variables.tf}`).
  */
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildSignedCatalog, generateSigningKeypair } from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cloudCeRoot = resolve(here, "..");
@@ -126,6 +137,116 @@ describe("BYO-GCP deploy-gcp-ce.sh & Terraform contract", () => {
   const script = readFileSync(deployScriptPath, "utf8");
   const mainTf = readFileSync(mainTfPath, "utf8");
   const variablesTf = readFileSync(variablesTfPath, "utf8");
+  const tempRoots: string[] = [];
+
+  afterEach(() => {
+    while (tempRoots.length > 0) {
+      rmSync(tempRoots.pop() as string, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * Copy the deploy script into a throwaway repository layout so its catalog checks
+   * run against a catalog built for the test, never against the working tree.
+   */
+  function makeDeployLayout(withCatalog: boolean): { script: string; publicKeyHex: string; root: string } {
+    const root = mkdtempSync(join(tmpdir(), "cloud-ce-deploy-"));
+    tempRoots.push(root);
+    const infraDir = join(root, "packages/cloud-ce/infra/gcp-ce");
+    const catalogDir = join(root, "packages/cloud-ce/catalog");
+    mkdirSync(infraDir, { recursive: true });
+    mkdirSync(catalogDir, { recursive: true });
+    writeFileSync(join(catalogDir, ".gitkeep"), "");
+    const copied = join(infraDir, "deploy-gcp-ce.sh");
+    copyFileSync(deployScriptPath, copied);
+    const kp = generateSigningKeypair();
+    if (withCatalog) {
+      buildSignedCatalog(resolve(cloudCeRoot, "examples/sample-fixes"), catalogDir, kp.privateKeyPem);
+    }
+    return { script: copied, publicKeyHex: kp.publicKeyHex, root };
+  }
+
+  function runDeploy(layoutScript: string, env: Record<string, string>, args: string[] = []): string {
+    return execFileSync("bash", [layoutScript, ...args], {
+      env: { PATH: process.env.PATH, GCP_PROJECT: "my-byo-project-123", DRY_RUN: "1", ...env },
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  }
+
+  function deployError(layoutScript: string, env: Record<string, string>): string {
+    try {
+      runDeploy(layoutScript, env);
+    } catch (err) {
+      return String((err as { stderr?: string }).stderr ?? "");
+    }
+    throw new Error("deploy-gcp-ce.sh unexpectedly succeeded");
+  }
+
+  it("fails fast before any build when no signed catalog is baked or the catalog key is unset", () => {
+    if (process.platform === "win32") return;
+
+    const empty = makeDeployLayout(false);
+    expect(deployError(empty.script, { CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: empty.publicKeyHex })).toMatch(
+      /No signed catalog to deploy: packages\/cloud-ce\/catalog\/catalog\.json is missing\. Build a signed catalog/,
+    );
+
+    const unsigned = makeDeployLayout(true);
+    rmSync(join(unsigned.root, "packages/cloud-ce/catalog/catalog.json.sig"));
+    expect(deployError(unsigned.script, { CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: unsigned.publicKeyHex })).toMatch(
+      /catalog\.json\.sig is missing/,
+    );
+
+    const signed = makeDeployLayout(true);
+    expect(deployError(signed.script, {})).toMatch(/CLOUD_CE_CATALOG_PUBLIC_KEY_HEX is required/);
+
+    const out = runDeploy(signed.script, { CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: signed.publicKeyHex });
+    expect(out).toContain("CLOUD_CE_CATALOG_DIR=/data/catalog");
+    expect(out).toContain(`CLOUD_CE_CATALOG_PUBLIC_KEY_HEX=${signed.publicKeyHex}`);
+    expect(out).toContain("packages/cloud-ce/catalog -> /data/catalog (present (not verified locally");
+    // The real script must also stop on the working tree's placeholder-only catalog directory.
+    if (!existsSync(resolve(cloudCeRoot, "catalog/catalog.json"))) {
+      expect(deployError(deployScriptPath, { CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: signed.publicKeyHex })).toMatch(
+        /No signed catalog to deploy/,
+      );
+    }
+  });
+
+  it.runIf(existsSync(resolve(cloudCeRoot, "dist/catalog-cli.js")) && process.platform !== "win32")(
+    "verifies the catalog against the given key before deploying when the CLI is built",
+    () => {
+      const layout = makeDeployLayout(true);
+      symlinkSync(resolve(cloudCeRoot, "dist"), join(layout.root, "packages/cloud-ce/dist"));
+      expect(
+        runDeploy(layout.script, { CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: layout.publicKeyHex }),
+      ).toContain("(verified locally)");
+      expect(
+        deployError(layout.script, {
+          CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: generateSigningKeypair().publicKeyHex,
+        }),
+      ).toMatch(/does not verify under CLOUD_CE_CATALOG_PUBLIC_KEY_HEX/);
+    },
+  );
+
+  it("bakes packages/cloud-ce/catalog into the image and points the server at it", () => {
+    const dockerfile = readFileSync(dockerfilePath, "utf8");
+    expect(dockerfile).toMatch(
+      /COPY --from=builder --chown=node:node \/app\/packages\/cloud-ce\/catalog \/data\/catalog/,
+    );
+    expect(dockerfile).toMatch(/ENV CLOUD_CE_CATALOG_DIR=\/data\/catalog/);
+    expect(readFileSync(composePath, "utf8")).toMatch(/CLOUD_CE_CATALOG_DIR:\s*"\/data\/catalog"/);
+    expect(script).toContain("CLOUD_CE_CATALOG_DIR=/data/catalog");
+    expect(mainTf).toMatch(/name\s*=\s*"CLOUD_CE_CATALOG_DIR"\s*\n\s*value\s*=\s*"\/data\/catalog"/);
+    expect(mainTf).toMatch(
+      /env \{\s*\n\s*name\s*=\s*"CLOUD_CE_CATALOG_PUBLIC_KEY_HEX"\s*\n\s*value\s*=\s*var\.catalog_public_key_hex/,
+    );
+    const keyVariable = /variable\s+"catalog_public_key_hex"\s*\{[\s\S]*?\n\}/.exec(variablesTf)?.[0] ?? "";
+    expect(keyVariable).not.toMatch(/default\s*=/);
+    expect(keyVariable).not.toContain('== ""');
+    expect(readFileSync(resolve(cloudCeRoot, "infra/gcp-ce/outputs.tf"), "utf8")).toMatch(
+      /server does not read it/,
+    );
+  });
 
   it("configures CLOUD_CE_CONFIRMATION_SECRET from Secret Manager, CLOUD_CE_HOST=0.0.0.0, optional catalog key, and defaults to --no-allow-unauthenticated in deploy-gcp-ce.sh", () => {
     expect(script).toContain("CLOUD_CE_HOST=0.0.0.0");
@@ -139,14 +260,18 @@ describe("BYO-GCP deploy-gcp-ce.sh & Terraform contract", () => {
     expect(script).not.toMatch(/gcloud run deploy[\s\S]*\n\s*--allow-unauthenticated\s*$/);
   });
 
-  it("validates deploy-gcp-ce.sh DRY_RUN behavior for default authenticated mode, opt-in public mode, optional catalog key, and fail-closed inputs", () => {
+  it("validates deploy-gcp-ce.sh DRY_RUN behavior for default authenticated mode, opt-in public mode, required catalog key, and fail-closed inputs", () => {
     if (process.platform === "win32") return;
+    const layout = makeDeployLayout(true);
+    const deployScriptPath = layout.script;
+    const samplePubHex = layout.publicKeyHex;
 
     // Default DRY_RUN: --no-allow-unauthenticated, CLOUD_CE_HOST=0.0.0.0, both secrets wired
     const defaultOut = execFileSync("bash", [deployScriptPath], {
       env: {
         PATH: process.env.PATH,
         GCP_PROJECT: "my-byo-project-123",
+        CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: samplePubHex,
         DRY_RUN: "1",
       },
       encoding: "utf8",
@@ -158,8 +283,7 @@ describe("BYO-GCP deploy-gcp-ce.sh & Terraform contract", () => {
     expect(defaultOut).toContain("CLOUD_CE_HOST=0.0.0.0");
     expect(defaultOut).toContain("--no-allow-unauthenticated");
 
-    // Opt-in public access + optional 64-hex catalog public key
-    const samplePubHex = "ab".repeat(32);
+    // Opt-in public access + 64-hex catalog public key
     const optInOut = execFileSync(
       "bash",
       [deployScriptPath, "--allow-unauthenticated"],
@@ -196,6 +320,7 @@ describe("BYO-GCP deploy-gcp-ce.sh & Terraform contract", () => {
         env: {
           PATH: process.env.PATH,
           GCP_PROJECT: "my-byo-project-123",
+          CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: samplePubHex,
           DRY_RUN: "1",
         },
         encoding: "utf8",
@@ -218,6 +343,7 @@ describe("BYO-GCP deploy-gcp-ce.sh & Terraform contract", () => {
           PATH: process.env.PATH,
           GCP_PROJECT: "my-byo-project-123",
           GCP_REGION: "us-central1; rm -rf /",
+          CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: samplePubHex,
           DRY_RUN: "1",
         },
         encoding: "utf8",

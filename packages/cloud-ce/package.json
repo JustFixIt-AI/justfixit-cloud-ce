@@ -1,6 +1,6 @@
 {
   "name": "@justfixit/cloud-ce",
-  "version": "0.1.0",
+  "version": "0.2.0-preview",
   "description": "Self-hostable Apache-2.0 Community Edition management server, catalog signer, and BYO-GCP starter for JustFixIt.AI",
   "license": "Apache-2.0",
   "type": "module",

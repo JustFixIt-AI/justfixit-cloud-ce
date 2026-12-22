@@ -11,6 +11,7 @@ import {
   CANONICAL_MACOS_SOCKETFILTERFW,
   buildModifyConfigArgs,
   expandSystemToolArgs,
+  isBlockedSystemdTargetUnit,
   isCriticalProcess,
   isCriticalService,
   macosSystemToolRequiresAdmin,
@@ -19,12 +20,17 @@ import {
   validateDnsServer,
   validateHostnameOrIp,
   validateIdentifier,
+  validatePackageOperand,
+  validatePackageVersionOperand,
   validatePathArg,
   validatePort,
+  validateProcessName,
   validateReadonlyPathArg,
   validateSeconds,
+  validateServiceOperand,
   validateSystemTool,
   validateSystemToolArgs,
+  validateUnixOctalMode,
   type PlatformCommand,
 } from "./validate.js";
 
@@ -41,7 +47,13 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
   switch (op.type) {
     // ── Services ──
     case "RESTART_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked RESTART_SERVICE on forbidden unit/target: "${name}"`);
+      }
+      if (isCriticalService(name)) {
+        throw new Error(`Blocked RESTART_SERVICE on critical service: "${name}"`);
+      }
       return {
         executable: "launchctl",
         args: ["kickstart", "-k", `system/${name}`],
@@ -49,18 +61,27 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
       };
     }
     case "START_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked START_SERVICE on forbidden unit/target: "${name}"`);
+      }
       return { executable: "launchctl", args: ["start", name], elevated: true };
     }
     case "STOP_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked STOP_SERVICE on forbidden unit/target: "${name}"`);
+      }
       if (isCriticalService(name)) {
         throw new Error(`Blocked STOP_SERVICE on critical service: "${name}"`);
       }
       return { executable: "launchctl", args: ["stop", name], elevated: true };
     }
     case "ENABLE_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked ENABLE_SERVICE on forbidden unit/target: "${name}"`);
+      }
       return {
         executable: "launchctl",
         args: ["enable", `system/${name}`],
@@ -68,7 +89,10 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
       };
     }
     case "DISABLE_SERVICE": {
-      const name = validateIdentifier(op.args[0], "service name");
+      const name = validateServiceOperand(op.args[0]);
+      if (isBlockedSystemdTargetUnit(name)) {
+        throw new Error(`Blocked DISABLE_SERVICE on forbidden unit/target: "${name}"`);
+      }
       if (isCriticalService(name)) {
         throw new Error(`Blocked DISABLE_SERVICE on critical service: "${name}"`);
       }
@@ -81,26 +105,27 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
 
     // ── Process ──
     case "KILL_PROCESS": {
-      const name = validateIdentifier(op.args[0], "process name");
+      const name = validateProcessName(op.args[0]);
       if (isCriticalProcess(name)) {
         throw new Error(`Blocked KILL_PROCESS on critical process: "${name}"`);
       }
       return { executable: "killall", args: ["--", name] };
     }
     case "STOP_PROCESS": {
-      const name = validateIdentifier(op.args[0], "process name");
+      const name = validateProcessName(op.args[0]);
       if (isCriticalProcess(name)) {
         throw new Error(`Blocked STOP_PROCESS on critical process: "${name}"`);
       }
-      return { executable: "pkill", args: ["-TERM", "-x", "--", name] };
+      // `pkill -x` treats the operand as an anchored ERE; escape literal `.`.
+      return { executable: "pkill", args: ["-TERM", "-x", "--", name.replaceAll(".", "\\.")] };
     }
     case "WAIT_FOR_PROCESS": {
-      const name = validateIdentifier(op.args[0], "process name");
+      const name = validateProcessName(op.args[0]);
       if (op.args[1] !== undefined) {
         validateSeconds(op.args[1]);
       }
       // Zero-shell probe: runner polls pgrep rather than invoking `bash -c`.
-      return { executable: "pgrep", args: ["-x", "--", name] };
+      return { executable: "pgrep", args: ["-x", "--", name.replaceAll(".", "\\.")] };
     }
 
     // ── Files ──
@@ -125,7 +150,8 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     case "SET_PERMISSIONS":
     case "SET_PERMISSION": {
       const path = validatePathArg(op.args[0]);
-      const mode = validateIdentifier(op.args[1], "permission mode");
+      validateUnixOctalMode(op.args[1]);
+      const mode = op.args[1].trim();
       return { executable: "chmod", args: [mode, "--", path] };
     }
     case "BACKUP_FILE": {
@@ -170,19 +196,25 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
 
     // ── Software ──
     case "INSTALL_PACKAGE": {
-      const name = validateIdentifier(op.args[0], "package name");
+      const name = validatePackageOperand(op.args[0]);
+      if (op.args[1] !== undefined) {
+        validatePackageVersionOperand(op.args[1]);
+      }
       return { executable: "brew", args: ["install", "--", name] };
     }
     case "UNINSTALL_PACKAGE": {
-      const name = validateIdentifier(op.args[0], "package name");
+      const name = validatePackageOperand(op.args[0]);
       return { executable: "brew", args: ["uninstall", "--", name] };
     }
     case "UPDATE_PACKAGE": {
-      const name = validateIdentifier(op.args[0], "package name");
+      const name = validatePackageOperand(op.args[0]);
+      if (op.args[1] !== undefined) {
+        validatePackageVersionOperand(op.args[1]);
+      }
       return { executable: "brew", args: ["upgrade", "--", name] };
     }
     case "REPAIR_PACKAGE": {
-      const name = validateIdentifier(op.args[0], "package name");
+      const name = validatePackageOperand(op.args[0]);
       return { executable: "brew", args: ["reinstall", "--", name] };
     }
 
@@ -231,7 +263,7 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     }
     case "CHECK_DISK": {
       const rawPath =
-        op.args.length >= 2 && ["free", "used", "total", "usage"].includes(op.args[0].toLowerCase())
+        op.args.length >= 2 && ["space", "free", "used", "total", "usage"].includes(op.args[0].toLowerCase())
           ? op.args[1]
           : op.args[0] ?? "/";
       const path = validateReadonlyPathArg(rawPath);
@@ -239,7 +271,7 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     }
     case "CHECK_NETWORK": {
       const rawTarget =
-        op.args.length >= 2 && ["connectivity", "ping", "reachability"].includes(op.args[0].toLowerCase())
+        op.args.length >= 2 && ["connectivity", "ping", "reachability", "reachable"].includes(op.args[0].toLowerCase())
           ? op.args[1]
           : op.args[0] ?? "8.8.8.8";
       const host = validateHostnameOrIp(rawTarget, "network target");
@@ -247,7 +279,7 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
     }
     case "CHECK_DNS": {
       const rawDomain =
-        op.args.length >= 2 && ["resolve", "lookup"].includes(op.args[0].toLowerCase())
+        op.args.length >= 2 && ["resolves", "resolve", "lookup"].includes(op.args[0].toLowerCase())
           ? op.args[1]
           : op.args[0] ?? "example.com";
       const domain = validateHostnameOrIp(rawDomain, "DNS domain");
@@ -259,7 +291,11 @@ export function translateToMacos(op: JFXOperation): PlatformCommand {
       return { executable: "nc", args: ["-z", "localhost", port] };
     }
     case "CHECK_PERMISSION": {
-      const path = validateReadonlyPathArg(op.args[0]);
+      const rawPath =
+        op.args.length >= 2 && ["readable", "writable", "executable"].includes(op.args[0].toLowerCase())
+          ? op.args[1]
+          : op.args[0];
+      const path = validateReadonlyPathArg(rawPath);
       return { executable: "justfixit-native", args: ["check-permission", path] };
     }
     case "READ_FILE_CONTENT": {

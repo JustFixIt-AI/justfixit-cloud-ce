@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Deterministic PowerShell / Bash to JFX 1.0 Converter (`convertScriptToJfx`, `convertScriptToJfxDraft`, `jfx convert`):** Added a pure TypeScript, zero-extra-dependency script converter (`src/converter-core.ts`, `src/converter.ts`, browser subpath `@justfixit/jfx-lang/converter-browser`) and `jfx convert <script.ps1|script.sh>` CLI subcommand (`--platform`, `--lang`, `--id`, `--name`, `--out`, `--strict`). Deterministically maps safe PowerShell and Bash remediation commands into valid JFX 1.0 operations, synthesizes reverse `rollback.steps` (plus pre-flight `BACKUP_FILE` for `DELETE_FILE`), `verification.success_criteria`, and RFC 8785 `signatures.content_hash`, verifies every output against `validatePackage()` and `dryRunPackage()`, and rejects symlinks, oversized (>256 KiB) scripts, pipes, subshells, control-flow blocks, arbitrary shell/process execution, wildcards, recursive deletes, and denied paths/hives fail-closed.
+
+---
+
+## [0.2.0-preview] - 2026-12-09
+
 ### Security
 
 - **`justfix` CLI Fail-Closed Parity:** Flipped `packages/jfx-lang/src/justfix.ts` to dry-run by default (`--execute` required for real execution; conflicting `--dry-run --execute` rejected), removed `--auto-approve` and default-yes `[Y/n]` prompting (now requires explicit `"yes"` on a TTY and fails closed non-interactively), and removed the `fixtures/dev-trusted-pubkey.hex` trust fallback completely (uses `--trusted-key <hex|path>`, `JUSTFIXIT_TRUSTED_PUBLIC_KEY_HEX`, or bundled `config/trust/jfx-production-public-key.hex`).
@@ -16,7 +24,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Deterministic PowerShell / Bash to JFX 1.0 Converter (`convertScriptToJfx`, `convertScriptToJfxDraft`, `jfx convert`):** Added a pure TypeScript, zero-extra-dependency script converter (`src/converter-core.ts`, `src/converter.ts`, browser subpath `@justfixit/jfx-lang/converter-browser`) and `jfx convert <script.ps1|script.sh>` CLI subcommand (`--platform`, `--lang`, `--id`, `--name`, `--out`, `--strict`). Deterministically maps safe PowerShell and Bash remediation commands into valid JFX 1.0 operations, synthesizes reverse `rollback.steps` (plus pre-flight `BACKUP_FILE` for `DELETE_FILE`), `verification.success_criteria`, and RFC 8785 `signatures.content_hash`, verifies every output against `validatePackage()` and `dryRunPackage()`, and rejects symlinks, oversized (>256 KiB) scripts, pipes, subshells, control-flow blocks, arbitrary shell/process execution, wildcards, recursive deletes, and denied paths/hives fail-closed.
 - **Cross-Platform Pure `node:crypto` Signing Subcommands:** Added `jfx keygen --out <dir>`, `jfx sign <pkg.json> --private-key <path> [--out <path>]`, and `jfx verify <pkg.json> --trusted-key <hex|path>` (supporting `.hex` and PEM keys) with zero `openssl` dependency across macOS, Linux, and Windows.
 
 ### Fixed

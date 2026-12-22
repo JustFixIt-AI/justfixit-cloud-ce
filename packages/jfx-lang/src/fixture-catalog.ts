@@ -13,6 +13,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { JfxPackage } from "@justfixit/shared-types";
+import { assertSafeJcsJsonText } from "./jcs-guard.js";
 
 export interface FixtureSummary {
   package_id: string;
@@ -130,6 +131,7 @@ export function loadFixtureCatalogWithReport(
 
     let parsed: unknown;
     try {
+      assertSafeJcsJsonText(raw);
       parsed = JSON.parse(raw);
     } catch (err: unknown) {
       const failure: FixtureFailure = { file, reason: "parse", error: errorMessage(err) };
@@ -222,6 +224,7 @@ export function loadFixtureById(
 
     let pkg: JfxPackage;
     try {
+      assertSafeJcsJsonText(raw);
       const parsed: unknown = JSON.parse(raw);
       if (
         parsed === null ||

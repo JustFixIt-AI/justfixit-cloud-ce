@@ -186,7 +186,7 @@ only to build or test it.
 | lodash.once | 4.1.1 | MIT | dev |
 | long | 5.3.2 | Apache-2.0 | runtime |
 | lru-cache | 10.4.3 | ISC | runtime |
-| lru-cache | 11.2.6 | BlueOak-1.0.0 | runtime |
+| lru-cache | 11.5.4 | BlueOak-1.0.0 | runtime |
 | lru-cache | 6.0.0 | ISC | dev |
 | lru-memoizer | 2.3.0 | MIT | dev |
 | magic-string | 0.30.21 | MIT | dev |

@@ -21,12 +21,15 @@ export {
 } from "./server.js";
 export {
   ARTIFACT_SIG_DOMAINS,
+  DEFAULT_CATALOG_EXPIRES_IN_DAYS,
   HYBRID_CATALOG_V2_ALG,
   HYBRID_CATALOG_V2_DIGEST,
   HYBRID_CATALOG_V2_VERSION,
+  MAX_CATALOG_EXPIRES_IN_DAYS,
   buildDomainSeparatedArtifactDigest,
   buildSignedCatalog,
   computeArtifactSha384,
+  describeJfxValidationFailure,
   generateHybridSigningKeypairV2,
   generateSigningKeypair,
   isSafeCatalogSegment,
@@ -178,6 +181,46 @@ export function buildCloudCeOptionsFromEnv(
 }
 
 /**
+ * Startup warning lines for every development-only mode that is in effect.
+ * Printed to stderr by the entrypoint so an insecure mode is never silent.
+ */
+export function describeInsecureModes(options: CloudCeOptions): string[] {
+  const bar = "*".repeat(72);
+  const block = (title: string, body: string[]): string[] =>
+    [bar, `WARNING: INSECURE DEVELOPMENT MODE - ${title}`, ...body, bar].map(
+      (line) => `[cloud-ce] ${line}`,
+    );
+  const lines: string[] = [];
+  const hasTrustedKey =
+    Boolean(options.catalogPublicKeyHex?.trim()) || Boolean(options.catalogHybridPublicKey);
+  if (options.allowUnsignedCatalog === true && !hasTrustedKey) {
+    lines.push(
+      ...block("UNSIGNED CATALOG", [
+        "CLOUD_CE_ALLOW_UNSIGNED_CATALOG=true and no trusted catalog key is configured.",
+        "The catalog signature is NOT verified. Anyone who can write to the catalog",
+        "directory controls which fixes this server recommends.",
+        "Local development only. For any shared or reachable deployment set",
+        "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX and remove CLOUD_CE_ALLOW_UNSIGNED_CATALOG.",
+      ]),
+    );
+  }
+  const hasApiKey =
+    Boolean(options.apiKey?.trim()) || Object.keys(options.apiKeys ?? {}).length > 0;
+  if (options.allowAnonymous === true && !hasApiKey) {
+    lines.push(
+      ...block("ANONYMOUS API ACCESS", [
+        "CLOUD_CE_ALLOW_ANONYMOUS=true and no API key is configured.",
+        "Every /api/v1/* request is accepted WITHOUT authentication, including",
+        "fix approval. Anyone who can reach this port can use the API.",
+        "Local development only. For any shared or reachable deployment set",
+        "CLOUD_CE_API_KEY (or CLOUD_CE_API_KEYS_JSON) and remove CLOUD_CE_ALLOW_ANONYMOUS.",
+      ]),
+    );
+  }
+  return lines;
+}
+
+/**
  * Return true when `argv1` resolves to the same canonical file as `metaUrl`,
  * handling symlinks (e.g. `node_modules/.bin/*`) and Windows case-insensitivity.
  */
@@ -203,7 +246,11 @@ export function isMainModule(
 if (typeof process !== "undefined" && isMainModule(process.argv[1], import.meta.url)) {
   const port = Number(process.env.PORT || "8080");
   const host = resolveBindHost(process.env);
-  const server = createCloudCeServer(buildCloudCeOptionsFromEnv(process.env));
+  const options = buildCloudCeOptionsFromEnv(process.env);
+  const server = createCloudCeServer(options);
+  for (const line of describeInsecureModes(options)) {
+    console.error(line);
+  }
   server.listen(port, host, () => {
     console.log(`[cloud-ce] listening on ${host}:${port}`);
   });

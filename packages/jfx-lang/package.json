@@ -1,6 +1,6 @@
 {
   "name": "@justfixit/jfx-lang",
-  "version": "0.1.0",
+  "version": "0.2.0-preview",
   "license": "Apache-2.0",
   "private": false,
   "type": "module",
@@ -11,9 +11,17 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
+    },
     "./converter-browser": {
       "types": "./dist/converter-core.d.ts",
       "import": "./dist/converter-core.js"
+    },
+    "./jcs-guard": {
+      "types": "./dist/jcs-guard.d.ts",
+      "import": "./dist/jcs-guard.js"
     }
   },
   "bin": {

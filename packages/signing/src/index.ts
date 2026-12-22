@@ -78,8 +78,24 @@ export {
 } from "./vendor-formats.js";
 
 export {
+  REVOCATIONS_SCHEMA_VERSION,
+  MAX_REVOCATIONS_FILE_BYTES,
   checkRevocation,
+  parseRevocationManifest,
+  loadRevocationManifestFromFile,
+  loadDefaultRevocationManifest,
+  verifyRevocationsV1,
+  verifyRevocationsV2,
+  mergeRevocationManifests,
+  mergeKillSwitchRevokedPackages,
+  checkPackageAgainstRevocationManifest,
   type RevocationStatus,
+  type RevocationList,
+  type RevocationEntry,
+  type RevocationManifest,
+  type RevokedPackageManifestEntry,
+  type KillSwitchRevokedPackage,
+  type PackageRevocationMatch,
 } from "./revocation.js";
 
 export {
@@ -88,6 +104,7 @@ export {
   HYBRID_V2_SIG_VERSION,
   HYBRID_V2_DOMAINS,
   SECURITY_POLICY_SIG_DOMAIN_V1,
+  REVOCATIONS_SIG_DOMAIN_V1,
   MAX_SECURITY_POLICY_BYTES,
   ML_DSA_87_RAW_PUBLIC_KEY_BYTES,
   ML_DSA_87_SIGNATURE_BYTES,
@@ -118,3 +135,14 @@ export {
   type HybridV2DomainPrefix,
   type HybridVerifyResultV2,
 } from "./hybrid-v2.js";
+
+export {
+  KMS_CRYPTO_KEY_VERSION_RE,
+  assertValidKmsKeyVersionPath,
+  validateHybridV2KmsKeySpec,
+  assertDistinctVendorPlatformKmsSpecs,
+  createGoogleCloudKmsClient,
+  signHybridV2WithKms,
+  type KmsAsymmetricSignClient,
+  type HybridV2KmsKeySpec,
+} from "./hybrid-v2-kms.js";

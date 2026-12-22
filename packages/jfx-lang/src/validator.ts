@@ -15,9 +15,15 @@ import {
   parseOperation,
   validateConditionExpression,
   validateOperation,
+  type JFXOperation,
   type ValidateOperationOptions,
 } from "./parser.js";
-import { isCryptsvcService } from "./platform/validate.js";
+import {
+  expandSystemToolArgs,
+  isTransientStopExemptService,
+  normalizeServiceNameForPolicy,
+} from "./platform/validate.js";
+import { SECURITY_POLICY_V1 } from "./config/security-policy.js";
 
 // ─── Constants ───────────────────────────────────────────────────
 
@@ -204,11 +210,100 @@ function validateSchema(
 // ─── Semantic validation helpers ─────────────────────────────────
 
 /**
- * Returns `true` if `opName` is a destructive operation requiring restorative
- * rollback coverage under VAL-02 (`file`, `registry`, `software`, `system`,
- * `STOP_SERVICE`, `DISABLE_SERVICE`, `SET_DNS_SERVER`).
+ * Returns `true` if a `RUN_SYSTEM_TOOL` invocation is a strictly idempotent
+ * read-only scan or self-healing repair command that does not require a
+ * separate restorative rollback step under VAL-02 (1:1 parity with Rust
+ * `operations::is_idempotent_system_tool`):
+ *   - `sfc /scannow`, `sfc /verifyonly`
+ *   - `dism /Online /Cleanup-Image /CheckHealth|/ScanHealth|/RestoreHealth`
+ *   - `chkdsk [drive:] /scan [read-only display flags]` (never `/f`, `/r`, `/x`, `/spotfix`)
+ *   - `ipconfig /flushdns`
+ *
+ * All other `RUN_SYSTEM_TOOL` invocations fail closed as destructive.
  */
-export function isDestructiveOperation(opName: string): boolean {
+export function isIdempotentSystemTool(tool: string, args: readonly string[]): boolean {
+  const canonical = tool.trim().toLowerCase().replace(/\.exe$/, "");
+  const expanded = expandSystemToolArgs(args).map((a) => a.toLowerCase());
+
+  switch (canonical) {
+    case "sfc":
+      return expanded.length === 1 && (expanded[0] === "/scannow" || expanded[0] === "/verifyonly");
+    case "dism":
+      return (
+        expanded.length === 3 &&
+        expanded[0] === "/online" &&
+        expanded[1] === "/cleanup-image" &&
+        (expanded[2] === "/checkhealth" ||
+          expanded[2] === "/scanhealth" ||
+          expanded[2] === "/restorehealth")
+      );
+    case "chkdsk": {
+      const hasScan = expanded.includes("/scan");
+      const hasMutating = expanded.some(
+        (a) => a === "/f" || a === "/r" || a === "/x" || a === "/spotfix",
+      );
+      const allSafe = expanded.every(
+        (a) =>
+          a === "/scan" ||
+          a === "/v" ||
+          a === "/i" ||
+          a === "/c" ||
+          a === "/b" ||
+          a === "/perf" ||
+          /^[a-z]:$/.test(a),
+      );
+      return hasScan && !hasMutating && allSafe;
+    }
+    case "ipconfig":
+      return expanded.length === 1 && expanded[0] === "/flushdns";
+    default:
+      return false;
+  }
+}
+
+/**
+ * Returns `true` if `opOrName` is a destructive operation requiring restorative
+ * rollback coverage under VAL-02 (`file`, `registry`, `software`, `system`,
+ * `STOP_SERVICE`, `DISABLE_SERVICE`, `SET_DNS_SERVER`), excluding strictly
+ * idempotent scan/repair `RUN_SYSTEM_TOOL` invocations.
+ */
+export function isDestructiveOperation(
+  opOrName: string | JFXOperation,
+  args?: readonly string[],
+): boolean {
+  let opName: string;
+  let opArgs: readonly string[];
+
+  if (typeof opOrName === "object" && opOrName !== null) {
+    opName = opOrName.type;
+    opArgs = opOrName.args;
+  } else if (args !== undefined) {
+    opName = opOrName;
+    opArgs = args;
+  } else if (/\s/.test(opOrName.trim())) {
+    try {
+      const parsed = parseOperation(opOrName);
+      opName = parsed.type;
+      opArgs = parsed.args;
+    } catch {
+      opName = opOrName.trim();
+      opArgs = [];
+    }
+  } else {
+    opName = opOrName.trim();
+    opArgs = [];
+  }
+
+  if (opName === "RUN_SYSTEM_TOOL") {
+    if (opArgs.length < 1) {
+      return true;
+    }
+    try {
+      return !isIdempotentSystemTool(opArgs[0], opArgs.slice(1));
+    } catch {
+      return true;
+    }
+  }
   if (DESTRUCTIVE_OP_NAMES.has(opName)) {
     return true;
   }
@@ -262,20 +357,26 @@ function collectStepOpStrings(steps: unknown): string[] {
 }
 
 /**
- * Determines whether a package satisfies the strict paired `cryptsvc` policy:
+ * Determines whether a package satisfies the strict paired transient-stop policy:
  *   1. Execution (`pre_flight` -> `steps` -> `post_flight`) tracks `IF`/`END_IF`
- *      nesting depth; EVERY `STOP_SERVICE cryptsvc` at any depth MUST be
- *      followed later in execution by an **unconditional** (`depth === 0`)
- *      `START_SERVICE cryptsvc` or `RESTART_SERVICE cryptsvc`.
+ *      nesting depth; EVERY `STOP_SERVICE <svc>` at any depth MUST be followed
+ *      later in execution by an **unconditional** (`depth === 0`) `START_SERVICE <svc>`.
  *   2. `rollback.steps` MUST contain at least one **unconditional** (`depth === 0`)
- *      `START_SERVICE cryptsvc` or `RESTART_SERVICE cryptsvc` and MUST NOT
- *      contain any `STOP_SERVICE` or `DISABLE_SERVICE` targeting `cryptsvc`.
+ *      `START_SERVICE <svc>` and MUST NOT contain any `STOP_SERVICE`, `RESTART_SERVICE`,
+ *      or `DISABLE_SERVICE` targeting `<svc>`.
  */
-export function isPairedCryptsvcStopAllowed(
+function isServicePairedTransientStopAllowed(
   executionOps: readonly string[],
   rollbackOps: readonly string[],
+  targetNormService: string,
 ): boolean {
-  // Check ordered execution: every STOP_SERVICE cryptsvc must precede an unconditional START/RESTART.
+  const matchesTarget = (raw: string | undefined): boolean =>
+    typeof raw === "string" &&
+    normalizeServiceNameForPolicy(raw) === targetNormService &&
+    isTransientStopExemptService(raw);
+
+  // Check execution: track IF nesting depth so STOP before unconditional START
+  // (`execDepth === 0`) guarantees the service is left running at end of execution.
   let execDepth = 0;
   let hasStop = false;
   let pendingStop = false;
@@ -294,15 +395,10 @@ export function isPairedCryptsvcStopAllowed(
       execDepth = Math.max(0, execDepth - 1);
       continue;
     }
-    if (parsed.type === "STOP_SERVICE" && parsed.args[0] && isCryptsvcService(parsed.args[0])) {
+    if (parsed.type === "STOP_SERVICE" && matchesTarget(parsed.args[0])) {
       hasStop = true;
       pendingStop = true;
-    } else if (
-      execDepth === 0 &&
-      (parsed.type === "START_SERVICE" || parsed.type === "RESTART_SERVICE") &&
-      parsed.args[0] &&
-      isCryptsvcService(parsed.args[0])
-    ) {
+    } else if (execDepth === 0 && parsed.type === "START_SERVICE" && matchesTarget(parsed.args[0])) {
       pendingStop = false;
     }
   }
@@ -310,7 +406,7 @@ export function isPairedCryptsvcStopAllowed(
     return false;
   }
 
-  // Check rollback: must include an unconditional START/RESTART cryptsvc and never stop/disable it.
+  // Check rollback: must include an unconditional START_SERVICE and never stop/disable/restart it.
   let rbDepth = 0;
   let hasUnconditionalRollbackRestore = false;
   for (const line of rollbackOps) {
@@ -329,33 +425,54 @@ export function isPairedCryptsvcStopAllowed(
       continue;
     }
     if (
-      (parsed.type === "STOP_SERVICE" || parsed.type === "DISABLE_SERVICE") &&
-      parsed.args[0] &&
-      isCryptsvcService(parsed.args[0])
+      (parsed.type === "STOP_SERVICE" ||
+        parsed.type === "DISABLE_SERVICE" ||
+        parsed.type === "RESTART_SERVICE") &&
+      matchesTarget(parsed.args[0])
     ) {
       return false;
     }
-    if (
-      rbDepth === 0 &&
-      (parsed.type === "START_SERVICE" || parsed.type === "RESTART_SERVICE") &&
-      parsed.args[0] &&
-      isCryptsvcService(parsed.args[0])
-    ) {
+    if (rbDepth === 0 && parsed.type === "START_SERVICE" && matchesTarget(parsed.args[0])) {
       hasUnconditionalRollbackRestore = true;
     }
   }
   return hasUnconditionalRollbackRestore;
 }
 
-/** Convenience wrapper computing {@link isPairedCryptsvcStopAllowed} for a `JfxPackage`. */
-export function isPackagePairedCryptsvcStopAllowed(pkg: JfxPackage): boolean {
+export function isPairedCryptsvcStopAllowed(
+  executionOps: readonly string[],
+  rollbackOps: readonly string[],
+): boolean {
+  return isServicePairedTransientStopAllowed(executionOps, rollbackOps, "cryptsvc");
+}
+
+export function getAllowedPairedTransientStopServices(
+  executionOps: readonly string[],
+  rollbackOps: readonly string[],
+): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  for (const svc of SECURITY_POLICY_V1.services.transientStopExemptServices) {
+    if (isServicePairedTransientStopAllowed(executionOps, rollbackOps, svc)) {
+      allowed.add(svc);
+    }
+  }
+  return allowed;
+}
+
+/** Convenience wrapper computing {@link getAllowedPairedTransientStopServices} for a `JfxPackage`. */
+export function getPackageAllowedPairedTransientStopServices(pkg: JfxPackage): ReadonlySet<string> {
   const executionOpStrings = [
     ...collectStepOpStrings(pkg.execution?.pre_flight),
     ...collectStepOpStrings(pkg.execution?.steps),
     ...collectStepOpStrings(pkg.execution?.post_flight),
   ];
   const rollbackOpStrings = collectStepOpStrings(pkg.rollback?.steps);
-  return isPairedCryptsvcStopAllowed(executionOpStrings, rollbackOpStrings);
+  return getAllowedPairedTransientStopServices(executionOpStrings, rollbackOpStrings);
+}
+
+/** Convenience wrapper computing {@link isPairedCryptsvcStopAllowed} for a `JfxPackage`. */
+export function isPackagePairedCryptsvcStopAllowed(pkg: JfxPackage): boolean {
+  return getPackageAllowedPairedTransientStopServices(pkg).has("cryptsvc");
 }
 
 function validateConditionList(
@@ -434,7 +551,7 @@ function validateRollbackCoverage(
   for (const line of executionOps) {
     try {
       const parsed = parseOperation(line);
-      if (isDestructiveOperation(parsed.type)) {
+      if (isDestructiveOperation(parsed)) {
         hasDestructive = true;
         break;
       }
@@ -547,13 +664,13 @@ function validateSignatures(
 // ─── Provenance validation (additive contract) ──────────────────
 //
 // Provenance is OPTIONAL — absence is never an error. When present, the
-// generated_by enum (`"pipeline" | "human"`), forbidden internal host fields,
+// generated_by enum (`"pipeline" | "human" | "converted"`), forbidden internal host fields,
 // and generated_at ISO-date are checked semantically.
 //
 // Provenance is part of the canonical signed payload (computeContentHash strips
 // only `signatures`), so tampering breaks signature verification.
 
-const VALID_GENERATED_BY = new Set<string>(["pipeline", "human"]);
+const VALID_GENERATED_BY = new Set<string>(["pipeline", "human", "converted"]);
 
 export function validateProvenance(
   provenance: unknown,
@@ -616,7 +733,13 @@ function validateSteps(
   steps.forEach((step, i) => {
     const stepPath = `${sectionPath}[${i}]`;
     if (!step || typeof step !== "object" || Array.isArray(step)) {
-      if (!errors.some((e) => e.path === stepPath)) {
+      if (typeof step === "string") {
+        errors.push({
+          path: stepPath,
+          message:
+            'Legacy string step is not supported; use an object with "step", "op" and "on_fail"',
+        });
+      } else if (!errors.some((e) => e.path === stepPath)) {
         errors.push({
           path: stepPath,
           message: "Step must be an object",
@@ -628,13 +751,16 @@ function validateSteps(
     const opValue = record["op"];
     const opPath = `${stepPath}.op`;
     if (typeof opValue !== "string") {
-      if (!errors.some((e) => e.path === opPath)) {
+      if ("action" in record) {
         errors.push({
           path: opPath,
           message:
-            "action" in record
-              ? 'Step is missing required string property "op" (legacy "action" field is not supported)'
-              : 'Step must define a non-empty string "op" property',
+            'Step is missing required string property "op" (legacy "action" field is not supported)',
+        });
+      } else if (!errors.some((e) => e.path === opPath)) {
+        errors.push({
+          path: opPath,
+          message: 'Step must define a non-empty string "op" property',
         });
       }
       return;
@@ -657,6 +783,40 @@ function validateSteps(
       });
     }
   });
+}
+
+/**
+ * Reject an empty `rollback.steps` array whenever `execution`
+ * (`pre_flight`, `steps`, or `post_flight`) contains a destructive operation,
+ * reporting explicitly at `$.rollback.steps` to match Rust validator feedback.
+ * Read-only and non-destructive packages with empty `rollback.steps` remain
+ * accepted in TypeScript so existing signed non-destructive golden vectors
+ * continue to validate.
+ */
+function validateRollbackPresence(
+  pkg: Record<string, unknown>,
+  executionOps: readonly string[],
+  errors: PackageValidationError[],
+): void {
+  const rollback = pkg["rollback"] as Record<string, unknown> | undefined;
+  const rollbackSteps = rollback?.["steps"];
+  if (!Array.isArray(rollbackSteps) || rollbackSteps.length > 0) {
+    return;
+  }
+  const hasDestructive = executionOps.some((line) => {
+    try {
+      return isDestructiveOperation(parseOperation(line));
+    } catch {
+      return false;
+    }
+  });
+  if (hasDestructive) {
+    errors.push({
+      path: "$.rollback.steps",
+      message:
+        "rollback steps must not be empty when the package contains a destructive operation (file, registry, software, system, STOP_SERVICE, DISABLE_SERVICE, or SET_DNS_SERVER)",
+    });
+  }
 }
 
 // ─── Public API ─────────────────────────────────────────────────
@@ -716,21 +876,24 @@ export function validatePackage(pkg: unknown): PackageValidationResult {
   ];
   const rollbackOpStrings = collectStepOpStrings(jfx.rollback?.steps);
 
-  // `STOP_SERVICE cryptsvc` is allowed only when every stop precedes an
-  // unconditional START/RESTART in execution AND rollback unconditionally
-  // restores cryptsvc without stopping/disabling it.
-  const allowPairedCryptsvcStop = isPairedCryptsvcStopAllowed(
+  // `STOP_SERVICE` on transient-stop-exempt critical services (`cryptsvc`, `wuauserv`)
+  // is allowed only when every stop precedes an unconditional `START_SERVICE` in execution
+  // AND rollback unconditionally restores the service without stopping/disabling/restarting it.
+  const allowedTransientStopServices = getAllowedPairedTransientStopServices(
     executionOpStrings,
     rollbackOpStrings,
   );
+  const allowPairedCryptsvcStop = allowedTransientStopServices.has("cryptsvc");
 
   const execOptions: ValidateOperationOptions = {
     platforms: targetPlatforms,
     allowPairedCryptsvcStop,
+    allowedTransientStopServices,
   };
   const strictOptions: ValidateOperationOptions = {
     platforms: targetPlatforms,
     allowPairedCryptsvcStop: false,
+    allowedTransientStopServices: new Set(),
   };
 
   if (jfx.prerequisites) {
@@ -756,6 +919,7 @@ export function validatePackage(pkg: unknown): PackageValidationResult {
   if (jfx.rollback?.steps) {
     validateSteps(jfx.rollback.steps, "$.rollback.steps", strictOptions, errors);
   }
+  validateRollbackPresence(pkg as Record<string, unknown>, executionOpStrings, errors);
   if (jfx.verification?.success_criteria) {
     validateConditionList(
       jfx.verification.success_criteria,

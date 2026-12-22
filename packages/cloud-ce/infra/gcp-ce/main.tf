@@ -10,6 +10,13 @@
 # - Cloud Run IAM authentication is REQUIRED by default (allow_unauthenticated = false).
 #   Set allow_unauthenticated = true ONLY if you explicitly opt into public ingress
 #   (Cloud CE still enforces CLOUD_CE_API_KEY Bearer auth on all /api/v1/* routes).
+#
+# Catalog:
+# - The server loads its catalog only from the container image: build your signed
+#   catalog into packages/cloud-ce/catalog/ BEFORE building var.container_image (the
+#   Dockerfile copies it to /data/catalog). var.catalog_public_key_hex is required, so
+#   an image without a matching signed catalog refuses to start instead of serving nothing.
+# - The bucket below is storage for your catalog files only. The server does not read it.
 terraform {
   required_version = ">= 1.6.0"
   required_providers {
@@ -128,12 +135,13 @@ resource "google_cloud_run_v2_service" "cloud_ce" {
           }
         }
       }
-      dynamic "env" {
-        for_each = var.catalog_public_key_hex != "" ? [1] : []
-        content {
-          name  = "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX"
-          value = var.catalog_public_key_hex
-        }
+      env {
+        name  = "CLOUD_CE_CATALOG_DIR"
+        value = "/data/catalog"
+      }
+      env {
+        name  = "CLOUD_CE_CATALOG_PUBLIC_KEY_HEX"
+        value = var.catalog_public_key_hex
       }
       dynamic "env" {
         for_each = var.ollama_base_url != "" ? [1] : []

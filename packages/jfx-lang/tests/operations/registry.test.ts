@@ -17,8 +17,10 @@ describe("Registry operations", () => {
   });
 
   it("parses DELETE_REGISTRY", () => {
-    const op = parseOperation("DELETE_REGISTRY HKLM\\Software\\Test");
+    const op = parseOperation("DELETE_REGISTRY HKLM\\Software\\JustFixIt\\Test");
     expect(op.type).toBe("DELETE_REGISTRY");
     expect(validateOperation(op).valid).toBe(true);
+    const shallow = parseOperation("DELETE_REGISTRY HKLM\\Software\\Test");
+    expect(validateOperation(shallow).valid).toBe(false);
   });
 });

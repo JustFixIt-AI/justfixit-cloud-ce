@@ -39,7 +39,10 @@ const SECURITY_POLICY_GOLDEN_VECTOR_PATH = resolve(
 );
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
-type OriginalFiveDomains = Exclude<HybridV2DomainName, "securityPolicy">;
+type OriginalFiveDomains = Exclude<
+  HybridV2DomainName,
+  "securityPolicy" | "revocations"
+>;
 
 interface GoldenFixture {
   public_key: HybridPublicKeyV2;
@@ -94,9 +97,10 @@ describe("ADR-019 Phase 2: Hybrid v2 (ML-DSA-87 + ECDSA P-384 / SHA-384)", () =>
     "remoteConfig",
     "manifest",
   ];
-  const ALL_SIX_DOMAINS: HybridV2DomainName[] = [
+  const ALL_SEVEN_DOMAINS: HybridV2DomainName[] = [
     ...ORIGINAL_FIVE_DOMAINS,
     "securityPolicy",
+    "revocations",
   ];
 
   it("verifies deterministic golden vectors across all 5 domains", () => {
@@ -136,7 +140,7 @@ describe("ADR-019 Phase 2: Hybrid v2 (ML-DSA-87 + ECDSA P-384 / SHA-384)", () =>
     for (const sourceDomain of ORIGINAL_FIVE_DOMAINS) {
       const vec = fixture.vectors[sourceDomain];
       const payload = Buffer.from(vec.payload_b64, "base64");
-      for (const targetDomain of ALL_SIX_DOMAINS) {
+      for (const targetDomain of ALL_SEVEN_DOMAINS) {
         if (targetDomain === sourceDomain) continue;
         const res = verifyHybridV2(targetDomain, payload, vec.envelope, [
           fixture.public_key,
@@ -172,7 +176,7 @@ describe("ADR-019 Phase 2: Hybrid v2 (ML-DSA-87 + ECDSA P-384 / SHA-384)", () =>
     expect(r2.error).toContain("ECDSA P-384");
   });
 
-  it("generates keys, derives public keys, parses key JSON, signs, and verifies across all 5 domains", () => {
+  it("generates keys, derives public keys, parses key JSON, signs, and verifies across all 7 domains", () => {
     const kp = generateHybridKeyPairV2("unit-test-v2-2026");
     expect(Buffer.from(kp.publicKey.p384_spki_b64, "base64").length).toBe(
       P384_SPKI_DER_BYTES,
@@ -185,7 +189,7 @@ describe("ADR-019 Phase 2: Hybrid v2 (ML-DSA-87 + ECDSA P-384 / SHA-384)", () =>
     expect(parsedPriv).toEqual(kp.privateKey);
 
     const payload = Buffer.from('{"hello":"post-quantum"}', "utf8");
-    for (const domain of ALL_SIX_DOMAINS) {
+    for (const domain of ALL_SEVEN_DOMAINS) {
       const env = signHybridV2(domain, payload, kp.privateKey);
       expect(env.sig_version).toBe(2);
       expect(env.hybrid_alg).toBe(HYBRID_V2_ALG);

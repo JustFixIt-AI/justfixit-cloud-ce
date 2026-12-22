@@ -240,6 +240,19 @@ describe("validateExecutorCommand", () => {
     expect(validateExecutorCommand("custom-evil-bin", [])).not.toBeNull();
     expect(validateExecutorCommand("justfixit-native", ["delete-file", "/tmp/a"])).not.toBeNull();
   });
+
+  it("allows escaped literal-dot pkill/pgrep process patterns while blocking unescaped pkill dots, regexes, and critical processes", () => {
+    expect(validateExecutorCommand("pkill", ["-TERM", "-x", "--", "com\\.vendor\\.helper"])).toBeNull();
+    expect(validateExecutorCommand("pgrep", ["-x", "--", "com\\.vendor\\.helper"])).toBeNull();
+    expect(validateExecutorCommand("pgrep", ["-x", "--", "com.vendor.helper"])).toBeNull();
+
+    // Unescaped dots on pkill and bogus backslash escapes or regex metacharacters fail closed
+    expect(validateExecutorCommand("pkill", ["-TERM", "-x", "--", "com.vendor.helper"])).toContain("Blocked:");
+    expect(validateExecutorCommand("pkill", ["-TERM", "-x", "--", "foo\\d"])).toContain("Blocked:");
+    expect(validateExecutorCommand("pgrep", ["-x", "--", "foo\\d"])).toContain("Blocked:");
+    expect(validateExecutorCommand("pgrep", ["-x", "--", "com.*"])).toContain("Blocked:");
+    expect(validateExecutorCommand("pkill", ["-TERM", "-x", "--", "sshd"])).toContain("Blocked:");
+  });
 });
 
 describe("createRealExecutor (fail-closed pre-elevation security & execFile wiring)", () => {

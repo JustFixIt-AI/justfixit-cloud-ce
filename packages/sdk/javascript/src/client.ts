@@ -36,6 +36,14 @@ import { createGetFixMethod, createExecuteFixMethod } from "./fix.js";
 import { createSearchMethod } from "./search.js";
 import { createReportOutcomeMethod } from "./outcome.js";
 
+/** Per-request overrides supported by {@link JustFixItClient}'s internal HTTP helper. */
+export interface RequestOptions {
+  /** Override client-level `max_retries` (e.g. `0` for non-idempotent execution). */
+  maxRetries?: number;
+  /** Additional HTTP headers merged onto the request (e.g. `Idempotency-Key`). */
+  headers?: Record<string, string>;
+}
+
 /** Hosted cloud endpoint used ONLY when `allowHostedDefault: true` is explicitly set. */
 export const HOSTED_DEFAULT_BASE_URL = "https://api.justfixit.ai";
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -198,12 +206,17 @@ export class JustFixItClient {
     method: string,
     path: string,
     body?: unknown,
+    options?: RequestOptions,
   ): Promise<unknown> {
     const url = `${this.baseUrl}${path}`;
+    const effectiveMaxRetries =
+      options?.maxRetries !== undefined
+        ? Math.max(0, options.maxRetries)
+        : this.maxRetries;
 
     let lastError: Error | undefined;
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
       if (attempt > 0) {
         const delay =
           INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt - 1) +
@@ -227,8 +240,9 @@ export class JustFixItClient {
         let response: Response;
         try {
           const headers: Record<string, string> = {
+            ...(options?.headers ?? {}),
             Authorization: `Bearer ${this.apiKey}`,
-            "User-Agent": "@justfixit/sdk/0.1.0",
+            "User-Agent": "@justfixit/sdk/0.2.0-preview",
           };
           if (body !== undefined) {
             headers["Content-Type"] = "application/json";

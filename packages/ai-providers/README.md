@@ -138,9 +138,11 @@ const router = new AiRouter(registry, new CostTracker());
 const response = await router.complete({
   messages: [{ role: "user", content: "Diagnose this error log..." }],
   required_capabilities: ["chat", "reasoning"],
-  routing: { strategy: "quality_first" },
+  routing: { strategy: "quality_first" }, // overrides default_strategy ("cost_optimized")
 });
 ```
+
+By default, `AiRouter`'s `default_strategy` is `"cost_optimized"` (configurable via `JUSTFIXIT_AI_DEFAULT_STRATEGY` or `AiRouterOptions.default_strategy`); the snippet above explicitly requests `"quality_first"` per-request.
 
 ## Key Features
 
@@ -165,14 +167,21 @@ synchronous store errors are logged without retrying storage or causing another
 provider call. This is best-effort accounting, not a durable delivery guarantee.
 Evicting old in-process history does not remove submitted token-store records.
 
-Budget admission still uses each `CostTracker` instance's in-memory history;
-attaching a persistent store does not restore budget totals after restart or
-coordinate them across replicas. Interrupted/cancelled streams and streams
-without reported usage remain outside this completed-stream recording path.
-Durable shared admission, reservations and incomplete-work accounting remain
-open work under OSS-COST-04 (maintainers' tracker)
-and related spending issues. Configure and enforce independent provider/operator
-spending controls before exposing paid inference.
+By default (when no durable budget store is attached), budget admission uses each
+`CostTracker` instance's in-memory history and in-flight cost reservations
+(`reserveCost()` / `releaseCost()`). Attaching a `TokenStore` alone does not
+restore budget totals after restart or coordinate them across replicas.
+
+To coordinate global daily and monthly AI spend caps across restarts and
+replicas, attach a `DurableBudgetRollupStore` via
+`costTracker.setDurableBudgetStore(store)` (implementing
+`getDailySpentUsd`/`incrementDailySpentUsd` and optional
+`getMonthlySpentUsd`/`incrementMonthlySpentUsd`, refreshed with a 15-second
+singleflight cache via `syncDurableDailySpend()` / `syncDurableSpend()` and
+failing closed when an active daily or monthly budget cap cannot sync).
+Interrupted/cancelled streams and streams without reported usage remain outside
+the completed-stream recording path; configure and enforce independent
+provider/operator spending controls before exposing paid inference.
 
 ## Dependencies
 

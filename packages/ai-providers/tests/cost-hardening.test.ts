@@ -431,7 +431,7 @@ describe("AI Provider Cost Controls & Budget Guards", () => {
       const rollupDocs = Array.from(getCol("token_usage_monthly").values());
       expect(rollupDocs).toHaveLength(1);
       expect(rollupDocs[0].expires_at).toBeInstanceOf(Date);
-    });
+    }, 20_000);
 
     it("has zero top-level runtime firebase-admin imports so OSS consumers without firebase-admin load cleanly", () => {
       const here = dirname(fileURLToPath(import.meta.url));

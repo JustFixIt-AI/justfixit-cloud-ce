@@ -18,20 +18,31 @@ import {
   isSensitiveStatPath,
 } from "./config/denied-paths.js";
 import {
+  isValidVarRef,
+  parseConditionPredicate,
+} from "./predicate.js";
+import {
   expandSystemToolArgs,
   isBlockedSystemdTargetUnit,
   isCriticalProcess,
   isCriticalService,
   isCryptsvcService,
   isDeniedOrSensitivePath,
+  isTransientStopExemptService,
   isUnconditionallyCriticalService,
+  normalizeServiceNameForPolicy,
   validateMutatingWindowsRegistryPath,
+  validatePackageOperand,
+  validatePackageVersionOperand,
   validatePathArg,
   validatePathAscii,
   validatePathLength,
+  validateProcessName,
   validateReadonlyPathArg,
+  validateServiceOperand,
   validateSystemTool,
   validateSystemToolArgs,
+  validateUnixOctalMode,
   validateWindowsRegistryPath,
 } from "./platform/validate.js";
 
@@ -64,6 +75,12 @@ export const VALID_ON_FAIL = [
   "SKIP",
 ] as const;
 
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
 // ─── Types ───────────────────────────────────────────────────────
 
 export type OnFail = (typeof VALID_ON_FAIL)[number];
@@ -93,10 +110,16 @@ export interface ValidateOperationOptions {
   platforms?: readonly Platform[];
   /**
    * Allows `STOP_SERVICE cryptsvc` ONLY when the enclosing package validator
-   * confirmed a matching `START_SERVICE` / `RESTART_SERVICE cryptsvc` in both
-   * execution and rollback. Defaults to `false` (fail-closed).
+   * confirmed a matching `START_SERVICE cryptsvc` in both execution and rollback.
+   * Defaults to `false` (fail-closed).
    */
   allowPairedCryptsvcStop?: boolean;
+  /**
+   * Transient-stop-exempt critical services (e.g. `cryptsvc`, `wuauserv`)
+   * confirmed to have unconditional `START_SERVICE` pairing in both execution
+   * and rollback of the enclosing package.
+   */
+  allowedTransientStopServices?: ReadonlySet<string>;
 }
 
 // ─── Validation helpers ──────────────────────────────────────────
@@ -164,92 +187,6 @@ function validateStatPathOperand(
   }
 }
 
-/** Returns true if `s` is a valid `$var_name` identifier reference. */
-function isValidVarRef(s: string): boolean {
-  return /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(s);
-}
-
-/**
- * Validates a single scalar RHS literal in a condition comparison (`==`, `!=`,
- * or an individual element of `in [...]`).
- *
- * Accepts either:
- *   - One matched single- or double-quoted literal (`'running'`, `"Windows 11"`)
- *     with no interior unescaped quote of the same kind and no trailing tokens, OR
- *   - One unquoted scalar token containing no whitespace (`true`, `running`, `0`).
- *
- * Blocks chained trailing commands such as `running THEN DELETE_FILE '/etc/passwd'`.
- */
-function isSafeScalarConditionRhs(rhs: string): boolean {
-  if (rhs.length === 0) {
-    return false;
-  }
-  for (let i = 0; i < rhs.length; i++) {
-    const code = rhs.charCodeAt(i);
-    if (code < 0x20 || code >= 0x7f) {
-      return false;
-    }
-    const ch = rhs[i];
-    if (";|&$`<>()".includes(ch)) {
-      return false;
-    }
-  }
-  if (
-    (rhs.startsWith("'") && rhs.endsWith("'") && rhs.length >= 2) ||
-    (rhs.startsWith('"') && rhs.endsWith('"') && rhs.length >= 2)
-  ) {
-    const quote = rhs[0];
-    const inner = rhs.slice(1, -1);
-    return !inner.includes(quote);
-  }
-  return !/\s/.test(rhs) && !rhs.includes("'") && !rhs.includes('"');
-}
-
-/** Validates an `in [...]` list RHS by checking every comma-separated scalar item. */
-function isSafeInListConditionRhs(rhs: string): boolean {
-  if (!rhs.startsWith("[") || !rhs.endsWith("]")) {
-    return false;
-  }
-  const inner = rhs.slice(1, -1).trim();
-  if (inner.length === 0) {
-    return false;
-  }
-  const items = inner.split(",");
-  return items.every((item) => isSafeScalarConditionRhs(item.trim()));
-}
-
-/**
- * Strips an optional safe trailing comparison predicate (`== val`, `!= val`,
- * `in [...]`) from a condition/verify expression and returns the LHS operation.
- */
-function splitConditionPredicate(
-  expr: string,
-): { ok: true; lhs: string } | { ok: false; reason: string } {
-  for (const sep of [" == ", " != "]) {
-    const idx = expr.indexOf(sep);
-    if (idx !== -1) {
-      const lhs = expr.slice(0, idx).trim();
-      const rhs = expr.slice(idx + sep.length).trim();
-      if (!isSafeScalarConditionRhs(rhs)) {
-        return { ok: false, reason: "unsafe, chained, or empty comparison right-hand side" };
-      }
-      return { ok: true, lhs };
-    }
-  }
-  for (const sep of [" in ", " IN "]) {
-    const idx = expr.indexOf(sep);
-    if (idx !== -1) {
-      const lhs = expr.slice(0, idx).trim();
-      const rhs = expr.slice(idx + sep.length).trim();
-      if (!isSafeInListConditionRhs(rhs)) {
-        return { ok: false, reason: "unsafe or malformed `in [...]` list" };
-      }
-      return { ok: true, lhs };
-    }
-  }
-  return { ok: true, lhs: expr };
-}
-
 /**
  * Reconstructs a condition expression from a parsed `IF` / `VERIFY` operation,
  * preferring `rawArgs` when captured by `parseOperation`.
@@ -268,9 +205,9 @@ function reconstructConditionExpr(op: JFXOperation): string {
  * Validates a read-only condition or verification expression (`IF`, `VERIFY`,
  * `prerequisites`, `diagnostics.detection_rules`, `verification.success_criteria`).
  *
- * Permits `$var` existence checks, `$var == val` / `$var != val` comparisons,
- * or a valid read-only diagnostic operation (`category === "diagnostic"`),
- * optionally followed by a safe `==`, `!=`, or `in [...]` predicate.
+ * Permits `$var` existence checks, `$var` comparisons (`==`, `!=`, `in`, `not in`,
+ * `>`, `>=`, `<`, `<=`), or a valid read-only diagnostic operation
+ * (`category === "diagnostic"`), optionally followed by a safe comparison predicate.
  * Mutating or privileged inner operations are rejected fail-closed.
  */
 export function validateConditionExpression(
@@ -285,7 +222,7 @@ export function validateConditionExpression(
   if (trimmed.length === 0) {
     return { valid: false, errors: ["Empty condition/verify expression"] };
   }
-  if (Buffer.byteLength(trimmed, "utf8") > MAX_OPERATION_LENGTH) {
+  if (utf8ByteLength(trimmed) > MAX_OPERATION_LENGTH) {
     return {
       valid: false,
       errors: [
@@ -294,38 +231,22 @@ export function validateConditionExpression(
     };
   }
 
-  if (isValidVarRef(trimmed)) {
-    return { valid: true, errors };
-  }
-
-  for (const sep of ["==", "!="]) {
-    const idx = trimmed.indexOf(sep);
-    if (idx !== -1) {
-      const lhs = trimmed.slice(0, idx).trim();
-      const rhs = trimmed.slice(idx + sep.length).trim();
-      if (isValidVarRef(lhs)) {
-        if (isSafeScalarConditionRhs(rhs)) {
-          return { valid: true, errors };
-        }
-        return {
-          valid: false,
-          errors: ["Invalid condition/verify expression: unsafe, chained, or empty comparison right-hand side"],
-        };
-      }
-    }
-  }
-
-  const split = splitConditionPredicate(trimmed);
-  if (!split.ok) {
+  const parsedPredicate = parseConditionPredicate(trimmed);
+  if (!parsedPredicate.ok) {
     return {
       valid: false,
-      errors: [`Invalid condition/verify expression: ${split.reason}`],
+      errors: [`Invalid condition/verify expression: ${parsedPredicate.reason}`],
     };
+  }
+
+  const { lhs } = parsedPredicate.predicate;
+  if (isValidVarRef(lhs)) {
+    return { valid: true, errors };
   }
 
   let innerOp: JFXOperation;
   try {
-    innerOp = parseOperation(split.lhs);
+    innerOp = parseOperation(lhs);
   } catch (e: unknown) {
     return {
       valid: false,
@@ -417,7 +338,7 @@ export function parseOperation(
   if (typeof line !== "string") {
     throw new Error("Operation must be a non-empty string");
   }
-  if (Buffer.byteLength(line, "utf8") > MAX_OPERATION_LENGTH) {
+  if (utf8ByteLength(line) > MAX_OPERATION_LENGTH) {
     throw new Error(
       `Operation string exceeds maximum length of ${MAX_OPERATION_LENGTH} bytes`,
     );
@@ -496,7 +417,7 @@ export function validateOperation(
   // 1b. Enforce MAX_OPERATION_LENGTH on rawArgs / reconstructed length
   if (
     typeof op.rawArgs === "string" &&
-    Buffer.byteLength(op.rawArgs, "utf8") > MAX_OPERATION_LENGTH
+    utf8ByteLength(op.rawArgs) > MAX_OPERATION_LENGTH
   ) {
     errors.push(
       `${op.type}: operation arguments exceed maximum length of ${MAX_OPERATION_LENGTH} bytes`,
@@ -629,7 +550,27 @@ export function validateOperation(
     }
   }
 
-  // 3b. Safety: Systemd `.target` units & security-critical service denylist
+  // 3b. Safety: Systemd targets/slices/shutdown units, operand safety & security-critical service denylist
+  if (
+    op.type === "START_SERVICE" ||
+    op.type === "RESTART_SERVICE" ||
+    op.type === "ENABLE_SERVICE" ||
+    op.type === "STOP_SERVICE" ||
+    op.type === "DISABLE_SERVICE" ||
+    op.type === "CHECK_SERVICE"
+  ) {
+    const rawSvc =
+      op.type === "CHECK_SERVICE" && op.args.length >= 2 && op.args[0]?.toLowerCase() === "status"
+        ? op.args[1]
+        : op.args[0];
+    if (rawSvc !== undefined) {
+      try {
+        validateServiceOperand(rawSvc);
+      } catch (e: unknown) {
+        errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  }
   if (
     (op.type === "START_SERVICE" ||
       op.type === "RESTART_SERVICE" ||
@@ -639,30 +580,71 @@ export function validateOperation(
     op.args[0] &&
     isBlockedSystemdTargetUnit(op.args[0])
   ) {
-    errors.push(`${op.type}: "${op.args[0]}" is a protected systemd .target unit`);
+    errors.push(`${op.type}: "${op.args[0]}" is a protected systemd target/unit`);
   }
   if (op.type === "STOP_SERVICE" && op.args[0]) {
     const svc = op.args[0];
+    const normSvc = normalizeServiceNameForPolicy(svc);
+    const isPairedAllowed =
+      (options.allowPairedCryptsvcStop === true && isCryptsvcService(svc)) ||
+      (options.allowedTransientStopServices?.has(normSvc) === true &&
+        isTransientStopExemptService(svc));
     if (isUnconditionallyCriticalService(svc)) {
       errors.push(`STOP_SERVICE: "${svc}" is a protected critical service`);
-    } else if (isCryptsvcService(svc) && !options.allowPairedCryptsvcStop) {
+    } else if (isTransientStopExemptService(svc) && !isPairedAllowed) {
       errors.push(
-        `STOP_SERVICE: "${svc}" is a protected critical service (permitted only when paired with START_SERVICE/RESTART_SERVICE in both execution and rollback)`,
+        `STOP_SERVICE: "${svc}" is a protected critical service (permitted only when paired with START_SERVICE in both execution and rollback)`,
       );
     }
   }
-  if (op.type === "DISABLE_SERVICE" && op.args[0]) {
+  if ((op.type === "RESTART_SERVICE" || op.type === "DISABLE_SERVICE") && op.args[0]) {
     const svc = op.args[0];
     if (isCriticalService(svc)) {
-      errors.push(`DISABLE_SERVICE: "${svc}" is a protected critical service`);
+      errors.push(`${op.type}: "${svc}" is a protected critical service`);
     }
   }
 
-  // 3c. Safety: Security-critical process denylist (`KILL_PROCESS` & `STOP_PROCESS`)
-  if ((op.type === "KILL_PROCESS" || op.type === "STOP_PROCESS") && op.args[0]) {
-    const proc = op.args[0];
-    if (isCriticalProcess(proc)) {
-      errors.push(`${op.type}: "${proc}" is a protected critical process`);
+  // 3c. Safety: Process operand safety & security-critical process denylist
+  if (
+    op.type === "KILL_PROCESS" ||
+    op.type === "STOP_PROCESS" ||
+    op.type === "CHECK_PROCESS" ||
+    op.type === "WAIT_FOR_PROCESS"
+  ) {
+    const procArg =
+      op.type === "CHECK_PROCESS" && op.args.length >= 2 ? op.args[1] : op.args[0];
+    if (procArg !== undefined) {
+      try {
+        validateProcessName(procArg);
+      } catch (e: unknown) {
+        errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if ((op.type === "KILL_PROCESS" || op.type === "STOP_PROCESS") && isCriticalProcess(procArg)) {
+        errors.push(`${op.type}: "${procArg}" is a protected critical process`);
+      }
+    }
+  }
+
+  // 3d. Safety: Package manager operand validation (`INSTALL/UNINSTALL/UPDATE/REPAIR_PACKAGE`)
+  if (
+    op.type === "INSTALL_PACKAGE" ||
+    op.type === "UNINSTALL_PACKAGE" ||
+    op.type === "UPDATE_PACKAGE" ||
+    op.type === "REPAIR_PACKAGE"
+  ) {
+    if (op.args[0] !== undefined) {
+      try {
+        validatePackageOperand(op.args[0]);
+      } catch (e: unknown) {
+        errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (op.args[1] !== undefined) {
+      try {
+        validatePackageVersionOperand(op.args[1]);
+      } catch (e: unknown) {
+        errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
   }
 
@@ -684,13 +666,15 @@ export function validateOperation(
     if (op.args.length >= 2) {
       validateFilePathOperand(op.type, op.args[1], errors);
     }
-  } else if (
-    op.type === "CREATE_DIRECTORY" ||
-    op.type === "SET_PERMISSIONS" ||
-    op.type === "SET_PERMISSION" ||
-    op.type === "MODIFY_CONFIG"
-  ) {
+  } else if (op.type === "CREATE_DIRECTORY" || op.type === "MODIFY_CONFIG") {
     validateFilePathOperand(op.type, op.args[0], errors);
+  } else if (op.type === "SET_PERMISSIONS" || op.type === "SET_PERMISSION") {
+    validateFilePathOperand(op.type, op.args[0], errors);
+    try {
+      validateUnixOctalMode(op.args[1]);
+    } catch (e: unknown) {
+      errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   // 5b. Safety: READ_FILE_CONTENT gets full sensitive path + ASCII/length/traversal check
@@ -699,7 +683,12 @@ export function validateOperation(
       try {
         validateReadonlyPathArg(arg);
       } catch (e: unknown) {
-        errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
+        const msg = e instanceof Error ? e.message : String(e);
+        errors.push(
+          msg.toLowerCase().includes("security policy")
+            ? `${op.type}: ${msg}`
+            : `${op.type}: path "${arg}" is blocked by security policy (${msg})`,
+        );
         continue;
       }
       if (arg.split(/[/\\]/).some((seg) => seg === "..")) {
@@ -731,10 +720,13 @@ export function validateOperation(
     validateStatPathOperand(op.type, pathArg, errors);
   }
 
-  // 5c. Safety: Windows registry operations (hive, ASCII/length, sensitive/persistence keys, DELETE depth >= 3)
+  // 5c. Safety: Windows registry operations (hive, ASCII/length, sensitive/persistence keys, DELETE depth >= 3/4)
   if (op.type === "SET_REGISTRY") {
     try {
-      validateMutatingWindowsRegistryPath(op.args[0], { valueName: op.args[1] });
+      validateMutatingWindowsRegistryPath(op.args[0], {
+        valueName: op.args[1],
+        writeValue: op.args[2],
+      });
     } catch (e: unknown) {
       errors.push(`${op.type}: ${e instanceof Error ? e.message : String(e)}`);
     }

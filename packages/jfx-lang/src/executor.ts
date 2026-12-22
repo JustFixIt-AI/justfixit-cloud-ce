@@ -14,6 +14,7 @@ import {
   CANONICAL_MACOS_SOCKETFILTERFW,
   SYSTEM_TOOLS_WITH_ARGV_POLICY,
   hasControlChar,
+  isCriticalProcess,
   isDeniedOrSensitivePath,
   validateAdapterName,
   validateConfigKey,
@@ -21,6 +22,7 @@ import {
   validateHostnameOrIp,
   validateIdentifier,
   validatePort,
+  validateProcessName,
   validateReadonlyPathArg,
   validateSeconds,
   validateSystemToolArgs,
@@ -95,6 +97,33 @@ function passes(check: () => unknown): boolean {
 /** Service, process, or package identifier accepted by the translators. */
 const isId = (val: string | undefined): boolean =>
   passes(() => validateIdentifier(val, "identifier"));
+
+/**
+ * Escaped `pkill`/`pgrep` `-x` literal-dot pattern validator:
+ * - Rejects any backslash not immediately followed by `.`.
+ * - When `requireEscapedDots` is true (`pkill`), rejects unescaped `.` so translators cannot
+ *   pass regex wildcard dots.
+ * - Unescapes `\.` -> `.` and enforces `validateProcessName`, plus `!isCriticalProcess` when specified.
+ */
+function isEscapedProcessPattern(
+  val: string | undefined,
+  opts: { requireEscapedDots: boolean; blockCritical: boolean },
+): boolean {
+  if (typeof val !== "string" || val.length === 0) return false;
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i];
+    if (ch === "\\") {
+      if (val[i + 1] !== ".") return false;
+      i += 1;
+    } else if (opts.requireEscapedDots && ch === ".") {
+      return false;
+    }
+  }
+  const unescaped = val.replaceAll("\\.", ".");
+  if (!passes(() => validateProcessName(unescaped))) return false;
+  if (opts.blockCritical && isCriticalProcess(unescaped)) return false;
+  return true;
+}
 
 /** Network adapter / service name accepted by the translators. */
 const isAdapter = (val: string | undefined): boolean => passes(() => validateAdapterName(val));
@@ -186,8 +215,17 @@ const EXECUTOR_ARGV_POLICIES: Readonly<Record<string, (a: readonly string[]) => 
       (a[2] === "start=auto" || a[2] === "start=disabled")),
   // Processes.
   killall: (a) => a.length === 2 && a[0] === "--" && isId(a[1]),
-  pkill: (a) => a.length === 4 && a[0] === "-TERM" && a[1] === "-x" && a[2] === "--" && isId(a[3]),
-  pgrep: (a) => a.length === 3 && a[0] === "-x" && a[1] === "--" && isId(a[2]),
+  pkill: (a) =>
+    a.length === 4 &&
+    a[0] === "-TERM" &&
+    a[1] === "-x" &&
+    a[2] === "--" &&
+    isEscapedProcessPattern(a[3], { requireEscapedDots: true, blockCritical: true }),
+  pgrep: (a) =>
+    a.length === 3 &&
+    a[0] === "-x" &&
+    a[1] === "--" &&
+    isEscapedProcessPattern(a[2], { requireEscapedDots: false, blockCritical: false }),
   "taskkill.exe": (a) =>
     (a.length === 3 && a[0] === "/F" && a[1] === "/IM" && isId(a[2])) ||
     (a.length === 2 && a[0] === "/IM" && isId(a[1])),

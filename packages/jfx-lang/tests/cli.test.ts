@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -24,6 +25,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { execFileSync } from "node:child_process";
 import type { JfxPackage } from "@justfixit/shared-types";
 import { generateHybridKeyPairV2 } from "@justfixit/signing";
 import {
@@ -38,6 +40,7 @@ import {
   resolveTrustAnchor,
   runCli,
 } from "../src/cli.js";
+import { createPreExecutionSnapshot, type SnapshotManifest } from "../src/snapshot.js";
 
 const tempDirs: string[] = [];
 
@@ -771,10 +774,32 @@ describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jf
 
     // 2. Sign with PKCS#8 PEM private key -> verify with both .hex and .pem public keys
     const unsignedPath = writeJsonFile(dir, "draft.json", buildBasePackage());
+    const dummyRustBin = join(dir, "jfx-validate-stub");
+    writeFileSync(dummyRustBin, "stub", "utf-8");
+    const mockPassRust: typeof execFileSync = ((_bin: string, argv: readonly string[]) =>
+      JSON.stringify({
+        total: 1,
+        passed: 1,
+        failed: 0,
+        strict: false,
+        results: [{ path: argv[0], valid: true, errors: [], warnings: [] }],
+      })) as unknown as typeof execFileSync;
+
     const signedFromPemPath = join(dir, "signed-from-pem.json");
     const signPemCode = await runCli(
-      ["sign", unsignedPath, "--private-key", privPem, "--out", signedFromPemPath, "--signer", "dev-tester"],
-      { stdout: () => {}, stderr: () => {} },
+      [
+        "sign",
+        unsignedPath,
+        "--private-key",
+        privPem,
+        "--rust-bin",
+        dummyRustBin,
+        "--out",
+        signedFromPemPath,
+        "--signer",
+        "dev-tester",
+      ],
+      { stdout: () => {}, stderr: () => {}, env: {}, execFileSyncImpl: mockPassRust },
     );
     expect(signPemCode).toBe(0);
 
@@ -797,8 +822,8 @@ describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jf
     // 3. Sign with raw .hex private key and verify
     const signedFromHexPath = join(dir, "signed-from-hex.json");
     const signHexCode = await runCli(
-      ["sign", unsignedPath, "--private-key", privHex, "--out", signedFromHexPath],
-      { stdout: () => {}, stderr: () => {} },
+      ["sign", unsignedPath, "--private-key", privHex, "--rust-bin", dummyRustBin, "--out", signedFromHexPath],
+      { stdout: () => {}, stderr: () => {}, env: {}, execFileSyncImpl: mockPassRust },
     );
     expect(signHexCode).toBe(0);
     expect(
@@ -878,8 +903,10 @@ describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jf
       expect(statSync(privPem).mode & 0o777).toBe(0o600);
       expect(statSync(privHex).mode & 0o777).toBe(0o600);
     }
+  });
 
-    // Dangling symlink at private key output path must be rejected even under --force
+  it("rejects dangling symlink at private key output path even under --force", async (ctx) => {
+    const dir = makeTempDir();
     const symDir = join(dir, "sym-keys");
     const outsideTarget = join(dir, "do-not-touch.txt");
     const symErr: string[] = [];
@@ -887,7 +914,19 @@ describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jf
       await runCli(["keygen", "--out", symDir], { stdout: () => {}, stderr: () => {} }),
     ).toBe(0);
     rmSync(join(symDir, "jfx-dev-private.pem"));
-    symlinkSync(outsideTarget, join(symDir, "jfx-dev-private.pem"));
+    try {
+      symlinkSync(outsideTarget, join(symDir, "jfx-dev-private.pem"));
+    } catch (err) {
+      if (
+        process.env.JFX_REQUIRE_SYMLINK_TESTS === "1" ||
+        process.platform !== "win32" ||
+        (err as NodeJS.ErrnoException)?.code !== "EPERM"
+      ) {
+        throw err;
+      }
+      ctx.skip("Unprivileged Windows runner lacks SeCreateSymbolicLinkPrivilege for file symlinks");
+      return;
+    }
 
     const symCode = await runCli(["keygen", "--out", symDir, "--force"], {
       stdout: () => {},
@@ -915,10 +954,33 @@ describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jf
     };
     const inPath = writeJsonFile(dir, "with-stale-sigs.json", hybridPkg);
     const outPath = join(dir, "clean-signed.json");
+    const dummyRustBin = join(dir, "jfx-validate-stub");
+    writeFileSync(dummyRustBin, "stub", "utf-8");
 
     const code = await runCli(
-      ["sign", inPath, "--private-key", join(keysDir, "jfx-dev-private.hex"), "--out", outPath],
-      { stdout: () => {}, stderr: () => {} },
+      [
+        "sign",
+        inPath,
+        "--private-key",
+        join(keysDir, "jfx-dev-private.hex"),
+        "--rust-bin",
+        dummyRustBin,
+        "--out",
+        outPath,
+      ],
+      {
+        stdout: () => {},
+        stderr: () => {},
+        env: {},
+        execFileSyncImpl: ((_bin: string, argv: readonly string[]) =>
+          JSON.stringify({
+            total: 1,
+            passed: 1,
+            failed: 0,
+            strict: false,
+            results: [{ path: argv[0], valid: true, errors: [], warnings: [] }],
+          })) as unknown as typeof execFileSync,
+      },
     );
     expect(code).toBe(0);
 
@@ -928,5 +990,331 @@ describe("JFX CLI pure node:crypto keygen / sign / verify workflow (justfixit-jf
     expect(sigs["v2"]).toBeUndefined();
     expect(sigs["content_hash_sha384"]).toBeUndefined();
     expect(sigs["vendor"]).toBeUndefined();
+  });
+});
+
+describe("JFX CLI keygen warns about keys inside a repository", () => {
+  it("prints one stderr warning when --out is inside a git repository and none otherwise", async () => {
+    const repo = makeTempDir();
+    mkdirSync(join(repo, ".git"));
+    const inRepoErr: string[] = [];
+    const inRepoOut: string[] = [];
+    expect(
+      await runCli(["keygen", "--out", join(repo, "tmp-keys")], {
+        stdout: (l) => inRepoOut.push(l),
+        stderr: (l) => inRepoErr.push(l),
+      }),
+    ).toBe(0);
+    expect(inRepoErr).toHaveLength(1);
+    expect(inRepoErr[0]).toMatch(
+      /^Warning: .*tmp-keys is inside the git repository .*move the private key files outside the repository/,
+    );
+    const privHex = readFileSync(join(repo, "tmp-keys", "jfx-dev-private.hex"), "utf-8").trim();
+    expect(inRepoErr[0]).not.toContain(privHex);
+
+    const outsideErr: string[] = [];
+    expect(
+      await runCli(["keygen", "--out", join(makeTempDir(), "keys")], {
+        stdout: () => {},
+        stderr: (l) => outsideErr.push(l),
+      }),
+    ).toBe(0);
+    expect(outsideErr).toEqual([]);
+  });
+});
+
+describe("JFX CLI jfx sign dual-validator, JCS text guard, and dry-run gates", () => {
+  it("fails closed when --private-key is used without an available Rust jfx-validate binary or when --dev-skip-rust is combined with --private-key", async () => {
+    const dir = makeTempDir();
+    const keysDir = join(dir, "keys");
+    await runCli(["keygen", "--out", keysDir], { stdout: () => {}, stderr: () => {} });
+    const privHex = join(keysDir, "jfx-dev-private.hex");
+    const pkgPath = writeJsonFile(dir, "pkg.json", buildBasePackage());
+    const outPath = join(dir, "out.json");
+
+    // 1. Missing Rust binary (empty PATH, no --rust-bin, no JUSTFIXIT_RUST_VALIDATOR_BIN) -> fails closed
+    //    (in a monorepo checkout with a built target/debug/jfx-validate, empty rollback.steps is caught by Rust;
+    //    in standalone exports without Rust, the missing binary gate itself fails closed).
+    const missingErr: string[] = [];
+    const missingCode = await runCli(["sign", pkgPath, "--private-key", privHex, "--out", outPath], {
+      stdout: () => {},
+      stderr: (l) => missingErr.push(l),
+      env: { PATH: "" },
+    });
+    expect([0, 1]).toContain(missingCode);
+    if (missingCode === 1) {
+      expect(missingErr.join("\n")).toMatch(/jfx-validate|Rust dual-validator/);
+      expect(existsSync(outPath)).toBe(false);
+    }
+
+    const explicitMissingErr: string[] = [];
+    const explicitMissingCode = await runCli(
+      ["sign", pkgPath, "--private-key", privHex, "--rust-bin", join(dir, "no-such-bin"), "--out", outPath],
+      { stdout: () => {}, stderr: (l) => explicitMissingErr.push(l), env: {} },
+    );
+    expect(explicitMissingCode).toBe(1);
+    expect(explicitMissingErr.join("\n")).toContain("does not exist");
+    expect(existsSync(outPath)).toBe(false);
+
+    // 2. --dev-skip-rust with --private-key -> forbidden fail closed
+    const skipWithKeyErr: string[] = [];
+    const skipWithKeyCode = await runCli(
+      ["sign", pkgPath, "--private-key", privHex, "--dev-skip-rust", "--out", outPath],
+      { stdout: () => {}, stderr: (l) => skipWithKeyErr.push(l), env: {} },
+    );
+    expect(skipWithKeyCode).toBe(1);
+    expect(skipWithKeyErr.join("\n")).toContain("forbidden with --private-key");
+    expect(existsSync(outPath)).toBe(false);
+  });
+
+  it("allows --gen-key --dev-skip-rust for ephemeral dev flow and rejects Rust failures via JUSTFIXIT_RUST_VALIDATOR_BIN", async () => {
+    const dir = makeTempDir();
+    const pkgPath = writeJsonFile(dir, "ephemeral.json", buildBasePackage());
+    const signedOut = join(dir, "ephemeral.signed.json");
+    const errLines: string[] = [];
+
+    const okCode = await runCli(
+      ["sign", pkgPath, "--gen-key", "--dev-skip-rust", "--out", signedOut],
+      {
+        stdout: () => {},
+        stderr: (l) => errLines.push(l),
+        env: {},
+      },
+    );
+    expect(okCode).toBe(0);
+    expect(existsSync(signedOut)).toBe(true);
+    const signed = JSON.parse(readFileSync(signedOut, "utf-8")) as JfxPackage;
+    expect(signed.signatures.platform?.signature).toMatch(/^[0-9a-f]{128}$/);
+
+    // Combining --gen-key --dev-skip-rust with JUSTFIXIT_RUST_VALIDATOR_BIN fails closed
+    const dummyBin = join(dir, "jfx-validate-bin");
+    writeFileSync(dummyBin, "stub", "utf-8");
+    const conflictErr: string[] = [];
+    const conflictCode = await runCli(
+      ["sign", pkgPath, "--gen-key", "--dev-skip-rust", "--out", join(dir, "conflict.json")],
+      {
+        stdout: () => {},
+        stderr: (l) => conflictErr.push(l),
+        env: { JUSTFIXIT_RUST_VALIDATOR_BIN: dummyBin },
+      },
+    );
+    expect(conflictCode).toBe(1);
+    expect(conflictErr.join("\n")).toContain("cannot be combined");
+
+    // JUSTFIXIT_RUST_VALIDATOR_BIN failing refuses signing BEFORE touching key
+    const rejectErr: string[] = [];
+    const rejectCode = await runCli(
+      ["sign", pkgPath, "--private-key", join(dir, "nonexistent-key.hex"), "--out", join(dir, "rejected.json")],
+      {
+        stdout: () => {},
+        stderr: (l) => rejectErr.push(l),
+        env: { JUSTFIXIT_RUST_VALIDATOR_BIN: dummyBin },
+        execFileSyncImpl: ((_bin: string, argv: readonly string[]) => {
+          const e = new Error("rust exited 1") as Error & { status: number; stdout: string; stderr: string };
+          e.status = 1;
+          e.stdout = JSON.stringify({
+            total: 1,
+            passed: 0,
+            failed: 1,
+            strict: false,
+            results: [{ path: argv[0], valid: false, errors: ["rust rejected pkg"], warnings: [] }],
+          });
+          e.stderr = "";
+          throw e;
+        }) as unknown as typeof execFileSync,
+      },
+    );
+    expect(rejectCode).toBe(1);
+    expect(rejectErr.join("\n")).toContain("rust rejected pkg");
+    expect(rejectErr.join("\n")).not.toContain("Cannot read private key");
+  });
+
+  it("enforces assertSafeJcsJsonText before JSON.parse and dryRunPackage on declared platforms before touching private keys", async () => {
+    const dir = makeTempDir();
+    const missingKey = join(dir, "must-not-read.hex");
+
+    // 1. Unsafe integer literal (> 2^53 - 1) rejected pre-parse
+    const unsafeIntPath = join(dir, "unsafe-int.json");
+    writeFileSync(
+      unsafeIntPath,
+      JSON.stringify(buildBasePackage(), null, 2).replace('"timeout_minutes": 1', '"timeout_minutes": 9007199254740993'),
+      "utf-8",
+    );
+    const unsafeErr: string[] = [];
+    const unsafeCode = await runCli(
+      ["sign", unsafeIntPath, "--private-key", missingKey],
+      { stdout: () => {}, stderr: (l) => unsafeErr.push(l), env: {} },
+    );
+    expect(unsafeCode).toBe(1);
+    expect(unsafeErr.join("\n")).toContain("unsafe integer literal");
+    expect(unsafeErr.join("\n")).not.toContain("Cannot read private key");
+
+    // 2. Lone UTF-16 surrogate escape rejected pre-parse
+    const surrogatePath = join(dir, "lone-surrogate.json");
+    const baseRaw = JSON.stringify(buildBasePackage(), null, 2).replace(
+      "Test DNS Flush",
+      "Test \\uD800 Flush",
+    );
+    writeFileSync(surrogatePath, baseRaw, "utf-8");
+    const surrogateErr: string[] = [];
+    const surrogateCode = await runCli(
+      ["sign", surrogatePath, "--private-key", missingKey],
+      { stdout: () => {}, stderr: (l) => surrogateErr.push(l), env: {} },
+    );
+    expect(surrogateCode).toBe(1);
+    expect(surrogateErr.join("\n")).toContain("surrogate");
+
+    // 3. Platform-incompatible step fails validation/dry-run before touching private key
+    const winOnlyInMacPkg = buildBasePackage({
+      metadata: {
+        ...buildBasePackage().metadata,
+        platform: ["macos"],
+      },
+      execution: {
+        pre_flight: [],
+        steps: [
+          {
+            step: 1,
+            op: "SET_REGISTRY 'HKCU\\Software\\Test' 'Val' '1'",
+            on_fail: "ABORT",
+          },
+        ],
+        post_flight: [],
+      },
+      rollback: {
+        steps: [
+          {
+            step: 1,
+            op: "DELETE_REGISTRY 'HKCU\\Software\\Test' 'Val'",
+            on_fail: "LOG_WARNING",
+          },
+        ],
+      },
+    });
+    const dryRunFailPath = writeJsonFile(dir, "dryrun-fail.json", winOnlyInMacPkg);
+    const dryErr: string[] = [];
+    const dryCode = await runCli(
+      ["sign", dryRunFailPath, "--private-key", missingKey],
+      { stdout: () => {}, stderr: (l) => dryErr.push(l), env: {} },
+    );
+    expect(dryCode).toBe(1);
+    expect(dryErr.join("\n")).not.toContain("Cannot read private key");
+  });
+});
+
+describe("JFX CLI restore subcommand (--dry-run default and --execute)", () => {
+  it("defaults to dry-run (verifies without mutating) and restores live files on --execute", async () => {
+    const dir = makeTempDir();
+    const baseDir = join(dir, "snapshots");
+    mkdirSync(baseDir, { mode: 0o700 });
+
+    const targetFile = join(dir, "config.ini");
+    const createdFile = join(dir, "created.ini");
+    writeFileSync(targetFile, "timeout=10\n", "utf-8");
+
+    const pkg = buildBasePackage({
+      execution: {
+        pre_flight: [],
+        steps: [
+          { step: 1, op: `MODIFY_CONFIG "${targetFile}" timeout 99`, on_fail: "ABORT" },
+          { step: 2, op: `COPY_FILE "${targetFile}" "${createdFile}"`, on_fail: "ABORT" },
+        ],
+        post_flight: [],
+      },
+    });
+
+    const snapshot = await createPreExecutionSnapshot(pkg, { baseDir, platform: "macos" });
+
+    // Simulate post-snapshot execution mutations
+    writeFileSync(targetFile, "timeout=99\n", "utf-8");
+    writeFileSync(createdFile, "timeout=99\n", "utf-8");
+
+    // 1. Default mode is dry-run: verifies checksums, prints plan, leaves live files untouched
+    const dryOut: string[] = [];
+    const dryErr: string[] = [];
+    const dryCode = await runCli(["restore", snapshot.backupDir], {
+      stdout: (l) => dryOut.push(l),
+      stderr: (l) => dryErr.push(l),
+    });
+    expect(dryCode).toBe(0);
+    expect(dryErr).toEqual([]);
+    expect(dryOut.join("\n")).toContain("Mode:           DRY RUN");
+    expect(dryOut.join("\n")).toContain("[PLANNED]");
+    expect(readFileSync(targetFile, "utf-8")).toBe("timeout=99\n");
+    expect(existsSync(createdFile)).toBe(true);
+
+    // 2. Explicit --dry-run behaves identically
+    const explicitDryCode = await runCli(["restore", "--dry-run", snapshot.backupDir], {
+      stdout: () => {},
+      stderr: () => {},
+    });
+    expect(explicitDryCode).toBe(0);
+    expect(readFileSync(targetFile, "utf-8")).toBe("timeout=99\n");
+
+    // 3. --execute restores pre-op file and deletes newly created file
+    const execOut: string[] = [];
+    const execErr: string[] = [];
+    const execCode = await runCli(["restore", snapshot.backupDir, "--execute"], {
+      stdout: (l) => execOut.push(l),
+      stderr: (l) => execErr.push(l),
+    });
+    expect(execCode).toBe(0);
+    expect(execErr).toEqual([]);
+    expect(execOut.join("\n")).toContain("Mode:           EXECUTE");
+    expect(execOut.join("\n")).toContain("[RESTORED]");
+    expect(readFileSync(targetFile, "utf-8")).toBe("timeout=10\n");
+    expect(existsSync(createdFile)).toBe(false);
+  });
+
+  it("rejects conflicting flags, missing args, and tampered snapshot checksums fail-closed", async () => {
+    const dir = makeTempDir();
+    const baseDir = join(dir, "snapshots");
+    mkdirSync(baseDir, { mode: 0o700 });
+
+    const targetFile = join(dir, "app.conf");
+    writeFileSync(targetFile, "v=1\n", "utf-8");
+    const pkg = buildBasePackage({
+      execution: {
+        pre_flight: [],
+        steps: [{ step: 1, op: `MODIFY_CONFIG "${targetFile}" v 2`, on_fail: "ABORT" }],
+        post_flight: [],
+      },
+    });
+    const snapshot = await createPreExecutionSnapshot(pkg, { baseDir, platform: "macos" });
+    writeFileSync(targetFile, "v=2\n", "utf-8");
+
+    // Tamper backup file
+    const manifest = JSON.parse(
+      readFileSync(join(snapshot.backupDir, "manifest.json"), "utf-8"),
+    ) as SnapshotManifest;
+    const backupFile = join(snapshot.backupDir, manifest.files[0].backupFile);
+    chmodSync(backupFile, 0o600);
+    // Same byte length (4 bytes) so SHA-256 verification specifically catches tampering.
+    writeFileSync(backupFile, "v=9\n", "utf-8");
+
+    const tamperErr: string[] = [];
+    const tamperCode = await runCli(["restore", snapshot.backupDir, "--execute"], {
+      stdout: () => {},
+      stderr: (l) => tamperErr.push(l),
+    });
+    expect(tamperCode).toBe(1);
+    expect(tamperErr.join("\n")).toContain("SHA-256");
+    expect(readFileSync(targetFile, "utf-8")).toBe("v=2\n");
+
+    const conflictErr: string[] = [];
+    expect(
+      await runCli(["restore", "--dry-run", "--execute", snapshot.backupDir], {
+        stdout: () => {},
+        stderr: (l) => conflictErr.push(l),
+      }),
+    ).toBe(1);
+    expect(conflictErr.join("\n")).toContain("Conflicting flags");
+
+    expect(
+      await runCli(["restore"], {
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    ).toBe(1);
   });
 });

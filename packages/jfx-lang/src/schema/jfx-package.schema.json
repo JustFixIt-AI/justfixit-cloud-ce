@@ -103,6 +103,7 @@
             "audio",
             "display",
             "apps",
+            "application",
             "system",
             "software",
             "hardware",
@@ -110,6 +111,7 @@
             "privacy",
             "power",
             "peripherals",
+            "update",
             "updates",
             "maintenance",
             "other"
@@ -131,6 +133,11 @@
         "tier": {
           "type": "string",
           "enum": ["vendor", "community", "experimental"]
+        },
+        "license": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]*$",
+          "description": "Optional SPDX license identifier (e.g. 'CC-BY-SA-4.0'). See docs/public/CATALOG_LICENSE_POLICY.md."
         }
       },
       "additionalProperties": false
@@ -180,7 +187,8 @@
           "pattern": "^sha384:[0-9a-f]{96}$"
         },
         "signature_format": { "type": "string", "enum": ["ed25519", "rsa-sha256"] },
-        "v2": { "$ref": "#/definitions/SignatureEnvelopeV2" }
+        "v2": { "$ref": "#/definitions/SignatureEnvelopeV2" },
+        "v2_vendor": { "$ref": "#/definitions/SignatureEnvelopeV2" }
       },
       "additionalProperties": false
     },
@@ -279,8 +287,8 @@
       "properties": {
         "generated_by": {
           "type": "string",
-          "enum": ["pipeline", "human"],
-          "description": "Origin of the package: pipeline-generated or human-authored."
+          "enum": ["pipeline", "human", "converted"],
+          "description": "Origin of the package: pipeline-generated, human-authored, or deterministically converted."
         },
         "model": {
           "type": "string",

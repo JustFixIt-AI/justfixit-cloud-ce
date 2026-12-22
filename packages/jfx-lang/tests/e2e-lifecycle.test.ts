@@ -25,33 +25,36 @@ describe("E2E Lifecycle — Happy Path", () => {
   it("executes printer-spooler fix successfully with mock executor", async () => {
     const pkg = loadFixture("com.generic.printer-spooler.fix.json");
 
-    // Track service state
+    // Track service state and observed sc.exe invocations honestly
     let spoolerRunning = true; // starts running
+    const scCalls: string[] = [];
     const events: StepEvent[] = [];
 
     const interpreter = createInterpreter({
       platform: "windows",
       defaultTimeoutSeconds: 2,
+      unsafeDisableSnapshot: true,
       executor: async (cmd) => {
-        // Mock: STOP_SERVICE sets spooler to stopped
+        // Mock: CHECK_SERVICE returns based on state (must precede sc.exe stop/start)
+        if (cmd.executable === "sc.exe" && cmd.args.includes("query")) {
+          scCalls.push(cmd.args.join(" "));
+          const state = spoolerRunning ? "RUNNING" : "STOPPED";
+          return { exitCode: 0, stdout: `STATE : 4 ${state}`, stderr: "" };
+        }
+
+        // Mock: STOP_SERVICE / START_SERVICE (and two-phase Windows RESTART_SERVICE: stop -> start)
         if (cmd.executable === "sc.exe" || cmd.executable === "net.exe") {
+          scCalls.push(cmd.args.join(" "));
           if (cmd.args.includes("stop")) {
             spoolerRunning = false;
-          }
-          if (cmd.args.includes("start")) {
+          } else if (cmd.args.includes("start")) {
             spoolerRunning = true;
           }
           return { exitCode: 0, stdout: "", stderr: "" };
         }
 
-        // Mock: CHECK_SERVICE returns based on state
-        if (cmd.executable === "sc.exe" && cmd.args.includes("query")) {
-          const state = spoolerRunning ? "RUNNING" : "STOPPED";
-          return { exitCode: 0, stdout: `STATE : ${state}`, stderr: "" };
-        }
-
-        // Mock: CHECK_PROCESS
-        if (cmd.executable === "tasklist") {
+        // Mock: CHECK_PROCESS (`tasklist.exe` on Windows)
+        if (cmd.executable === "tasklist.exe" || cmd.executable === "tasklist") {
           if (spoolerRunning) {
             return { exitCode: 0, stdout: "spoolsv.exe", stderr: "" };
           }
@@ -70,6 +73,14 @@ describe("E2E Lifecycle — Happy Path", () => {
     expect(result.rollback_performed).toBe(false);
     expect(result.steps_completed).toBeGreaterThan(0);
     expect(events.length).toBeGreaterThan(0);
+    // Verify Windows RESTART_SERVICE ran stop -> query (STOPPED) -> start before VERIFY queried Spooler
+    expect(scCalls.slice(0, 4)).toEqual([
+      "stop Spooler",
+      "query Spooler",
+      "start Spooler",
+      "query Spooler",
+    ]);
+    expect(spoolerRunning).toBe(true);
   }, 30000);
 });
 
@@ -83,6 +94,7 @@ describe("E2E Lifecycle — Failure + Rollback", () => {
     const interpreter = createInterpreter({
       platform: "windows",
       defaultTimeoutSeconds: 2,
+      unsafeDisableSnapshot: true,
       executor: async (cmd) => {
         // Mock: RESTART_SERVICE fails (sc.exe stop Spooler → translates RESTART_SERVICE)
         if (
@@ -120,9 +132,14 @@ describe("E2E Lifecycle — PII Validation", () => {
     const interpreter = createInterpreter({
       platform: "windows",
       defaultTimeoutSeconds: 2,
+      serviceStopPollIntervalMs: 0,
+      unsafeDisableSnapshot: true,
       executor: async (cmd) => {
         // Capture the command details as a "transmitted" payload
         capturedPayloads.push(JSON.stringify(cmd));
+        if (cmd.executable === "sc.exe" && cmd.args[0] === "query") {
+          return { exitCode: 0, stdout: "STATE : 1 STOPPED", stderr: "" };
+        }
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     });

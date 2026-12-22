@@ -712,23 +712,50 @@ describe("Security Hardening: HMAC-SHA384 Consent Tokens, Persistent FileSnapsho
     expect(ids).not.toContain(res1.snapshot_id);
     expect(ids).toContain(snap2.snapshot_id);
     expect(ids).toContain(snap3.snapshot_id);
+  });
 
-    // Symlinked file planted inside snapshot directory is refused fail-closed on read
+  it("refuses symlinked and broken-symlinked files planted inside FileSnapshotStore snapshot dir", async (ctx) => {
+    const snapDir = join(makeTempDir("iot-snap-store-"), "snapshots");
+    const store2 = new FileSnapshotStore({ directory: snapDir, maxSnapshots: 2 });
     const outsideDir = makeTempDir("iot-snap-outside-");
     const outsideFile = join(outsideDir, "evil.json");
     writeFileSync(outsideFile, JSON.stringify({ snapshot_id: "snap_evil" }), "utf8");
-    symlinkSync(outsideFile, join(snapDir, "snap_evil.json"));
+
+    try {
+      symlinkSync(outsideFile, join(snapDir, "snap_evil.json"));
+    } catch (err) {
+      if (
+        process.env.JFX_REQUIRE_SYMLINK_TESTS === "1" ||
+        process.platform !== "win32" ||
+        (err as NodeJS.ErrnoException)?.code !== "EPERM"
+      ) {
+        throw err;
+      }
+      ctx.skip("Unprivileged Windows runner lacks SeCreateSymbolicLinkPrivilege for file symlinks");
+      return;
+    }
     expect(store2.get("snap_evil")).toBeUndefined();
 
-    // Broken symlink planted inside snapshot directory throws clean IoTAgentError on save/delete (P2-1)
-    symlinkSync(join(outsideDir, "missing-target.json"), join(snapDir, "snap_broken.json"));
+    try {
+      symlinkSync(join(outsideDir, "missing-target.json"), join(snapDir, "snap_broken.json"));
+    } catch (err) {
+      if (
+        process.env.JFX_REQUIRE_SYMLINK_TESTS === "1" ||
+        process.platform !== "win32" ||
+        (err as NodeJS.ErrnoException)?.code !== "EPERM"
+      ) {
+        throw err;
+      }
+      ctx.skip("Unprivileged Windows runner lacks SeCreateSymbolicLinkPrivilege for file symlinks");
+      return;
+    }
     expect(store2.get("snap_broken")).toBeUndefined();
     expect(() =>
       store2.save({
         snapshot_id: "snap_broken",
         device_class: "router",
         target_id: "192.168.1.1",
-        captured_at: new Date(tick).toISOString(),
+        captured_at: new Date().toISOString(),
         state: {},
       }),
     ).toThrow(IoTAgentError);

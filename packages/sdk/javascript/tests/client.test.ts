@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   JustFixItClient,
@@ -202,6 +204,10 @@ describe("JustFixItClient", () => {
       expect(url).toBe("https://api.test.justfixit.ai/api/v1/diagnose");
       expect(opts.method).toBe("POST");
       expect(opts.headers["Authorization"]).toBe("Bearer jfx_test_key");
+      const pkg = JSON.parse(
+        readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+      ) as { version: string };
+      expect(opts.headers["User-Agent"]).toBe(`@justfixit/sdk/${pkg.version}`);
       expect(JSON.parse(opts.body)).toEqual({ system_state: sampleSystemState });
     });
   });
@@ -250,7 +256,7 @@ describe("JustFixItClient", () => {
   // ── executeFix ───────────────────────────────────────────────
 
   describe("executeFix", () => {
-    it("should POST /api/v1/fix/execute and return ExecutionResult", async () => {
+    it("should POST /api/v1/fix/execute with deterministic SHA-256 Idempotency-Key and return ExecutionResult", async () => {
       const execResult = {
         execution_id: "exec_12345678",
         approved: true,
@@ -269,6 +275,9 @@ describe("JustFixItClient", () => {
       const [url, opts] = mock.mock.calls[0];
       expect(url).toBe("https://api.test.justfixit.ai/api/v1/fix/execute");
       expect(opts.method).toBe("POST");
+      const expectedHash = createHash("sha256").update("tok-123").digest("hex");
+      expect(opts.headers["Idempotency-Key"]).toBe(expectedHash);
+      expect(opts.headers["Idempotency-Key"]).not.toContain("tok-123");
       const body = JSON.parse(opts.body);
       expect(body).toEqual({
         package_id: "pkg-001",
@@ -277,6 +286,58 @@ describe("JustFixItClient", () => {
         agent_id: "agent-1",
         confirmation_token: "tok-123",
       });
+    });
+
+    it("generates a UUIDv4 Idempotency-Key fallback when confirmation_token is omitted", async () => {
+      const mock = mockFetch({
+        status: 200,
+        body: { execution_id: "exec_1", approved: true, risk_score: 0.1 },
+      });
+      globalThis.fetch = mock;
+
+      const client = createClient();
+      await client.executeFix("pkg-001", "1.0.0", true);
+      const [, opts] = mock.mock.calls[0];
+      expect(opts.headers["Idempotency-Key"]).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+    });
+
+    it("NEVER retries POST /api/v1/fix/execute on 500, 429, or network failure even when client max_retries > 0", async () => {
+      // 1. Server 500 with client default max_retries (3)
+      const mock500 = mockFetch({ status: 500, body: "Internal error" });
+      globalThis.fetch = mock500;
+      const defaultClient = new JustFixItClient({
+        api_key: "jfx_test_key",
+        base_url: "https://api.test.justfixit.ai",
+      });
+      await expect(
+        defaultClient.executeFix("pkg-001", "1.0.0", true, {
+          confirmation_token: "tok-no-retry-500",
+        }),
+      ).rejects.toThrow(NetworkError);
+      expect(mock500).toHaveBeenCalledTimes(1);
+
+      // 2. Rate-limit 429 with explicit max_retries: 3
+      const mock429 = mockFetch({ status: 429, headers: { "Retry-After": "1" } });
+      globalThis.fetch = mock429;
+      const retryClient = createClient({ max_retries: 3 });
+      await expect(
+        retryClient.executeFix("pkg-001", "1.0.0", true, {
+          confirmation_token: "tok-no-retry-429",
+        }),
+      ).rejects.toThrow(RateLimitError);
+      expect(mock429).toHaveBeenCalledTimes(1);
+
+      // 3. Network drop with explicit max_retries: 3
+      const mockDrop = vi.fn().mockRejectedValue(new TypeError("socket hang up"));
+      globalThis.fetch = mockDrop;
+      await expect(
+        retryClient.executeFix("pkg-001", "1.0.0", true, {
+          confirmation_token: "tok-no-retry-net",
+        }),
+      ).rejects.toThrow(NetworkError);
+      expect(mockDrop).toHaveBeenCalledTimes(1);
     });
   });
 

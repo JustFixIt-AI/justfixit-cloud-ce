@@ -1,7 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   computePackageDigest,
-  signPackage,
   verifyPackage,
   extractSignerFromBundle,
   extractIssuerFromBundle,
@@ -181,17 +180,20 @@ describe("Sigstore", () => {
 
   describe("signPackage error handling", () => {
     it("returns error when sigstore SDK throws", async () => {
-      // signPackage uses dynamic import("sigstore"). If sigstore throws,
-      // it should return { success: false, error: "..." }
-      const result = await signPackage(SAMPLE_PACKAGE, {
-        identityToken: "fake-token",
-      });
-      // Since we're in test env and sigstore may or may not be available,
-      // it should either succeed or return a structured error — never throw
-      expect(result).toHaveProperty("success");
-      if (!result.success) {
-        expect(result.error).toBeDefined();
-        expect(typeof result.error).toBe("string");
+      vi.resetModules();
+      vi.doMock("sigstore", () => ({
+        sign: vi.fn().mockRejectedValue(new Error("Simulated Sigstore SDK failure")),
+      }));
+      try {
+        const { signPackage: mockedSignPackage } = await import("../src/sigstore.js");
+        const result = await mockedSignPackage(SAMPLE_PACKAGE, {
+          identityToken: "fake-token",
+        });
+        expect(result.success).toBe(false);
+        expect(result.error).toContain("Simulated Sigstore SDK failure");
+      } finally {
+        vi.doUnmock("sigstore");
+        vi.resetModules();
       }
     });
   });

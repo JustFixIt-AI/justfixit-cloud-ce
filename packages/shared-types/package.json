@@ -1,6 +1,6 @@
 {
   "name": "@justfixit/shared-types",
-  "version": "0.1.0",
+  "version": "0.2.0-preview",
   "license": "Apache-2.0",
   "private": false,
   "type": "module",
@@ -18,7 +18,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "clean": "rm -rf dist",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo",
     "lint": "eslint src/ --ignore-pattern 'src/generated/**' --max-warnings 0",
     "sync:types": "cd ../local-agent && cargo test -p justfixit-types --features ts-export export_bindings"
   },

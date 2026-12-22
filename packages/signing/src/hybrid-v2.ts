@@ -49,10 +49,14 @@ export const HYBRID_V2_SIG_VERSION = 2 as const;
 export const SECURITY_POLICY_SIG_DOMAIN_V1 =
   "justfixit-security-policy-v1\n" as const;
 
+/** Strict domain-separation prefix for v1 Ed25519 revocation manifest signatures. */
+export const REVOCATIONS_SIG_DOMAIN_V1 =
+  "justfixit-revocations-v1\n" as const;
+
 /** Maximum permitted UTF-8 byte length (256 KiB) for a signed `security_policy.toml` payload. */
 export const MAX_SECURITY_POLICY_BYTES = 256 * 1024;
 
-/** Strict domain-separation prefixes for all 6 v2 artifact classes (`ADR-019` §3.2). */
+/** Strict domain-separation prefixes for all 8 v2 classes (7 artifact classes + trust rotation, `ADR-019` §3.2). */
 export const HYBRID_V2_DOMAINS = {
   jfx: "justfixit-jfx-v2\n",
   catalog: "justfixit-catalog-v2\n",
@@ -60,6 +64,8 @@ export const HYBRID_V2_DOMAINS = {
   remoteConfig: "justfixit-remote-config-v2\n",
   manifest: "justfixit-manifest-v2\n",
   securityPolicy: "justfixit-security-policy-v2\n",
+  revocations: "justfixit-revocations-v2\n",
+  trustRotation: "justfixit-trust-rotation-v2\n",
 } as const;
 
 /** Logical domain name accepted by {@link signHybridV2} and {@link verifyHybridV2}. */

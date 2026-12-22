@@ -6,11 +6,17 @@
  */
 
 declare module "node:crypto" {
+  export interface Hash {
+    update(data: string | Uint8Array): Hash;
+    digest(): Uint8Array;
+    digest(encoding: "hex" | "base64" | "base64url"): string;
+  }
   export interface Hmac {
     update(data: string | Uint8Array): Hmac;
     digest(): Uint8Array;
     digest(encoding: "hex" | "base64" | "base64url"): string;
   }
+  export function createHash(algorithm: string): Hash;
   export function createHmac(
     algorithm: string,
     key: string | Uint8Array,

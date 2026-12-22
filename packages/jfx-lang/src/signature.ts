@@ -7,8 +7,11 @@ import type { JfxPackage } from "@justfixit/shared-types";
 import { computeContentHash } from "./signature-contract.js";
 
 export {
+  MAX_JCS_DEPTH,
+  REVOCATIONS_SIG_DOMAIN_V1,
   assertSafeJcsJsonText,
   assertSafeJcsValue,
+  prepareCanonicalPackageObject,
   computeCanonicalPackageBytes,
   computeContentHash,
   computeCanonicalContentHashSha384,
@@ -18,8 +21,17 @@ export {
   signPackageHybridV2,
   verifyPackageHybridV2,
   derivePublicKeyHex,
+  getDefaultRevocationManifest,
+  parseRevocationManifest,
+  mergeRevocationManifests,
+  checkPackageAgainstRevocationManifest,
+  verifyHybridV2,
+  verifyRevocationsV1,
+  verifyRevocationsV2,
   isHexSignature,
+  type RevocationManifest,
   type VerificationResult,
+  type VerifyPackageOptions,
   type HybridVerificationResultV2,
 } from "./signature-contract.js";
 

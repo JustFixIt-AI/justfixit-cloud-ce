@@ -39,7 +39,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -76,6 +76,21 @@ const MAX_OUTCOMES = 1000;
 const MAX_ID_LEN = 256;
 const MAX_SYMPTOMS = 20;
 const MAX_SYMPTOM_LEN = 500;
+const MAX_AGENT_OUTCOME_DURATION_MS = 3_600_000;
+const MAX_AGENT_VERSION_LEN = 32;
+const SHA256_LOWER_HEX_RE = /^[a-f0-9]{64}$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RFC3339_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const VALID_AGENT_OUTCOME_CODES = new Set([
+  "success",
+  "failure",
+  "rollback",
+  "timeout",
+  "skipped",
+]);
+const VALID_AGENT_OS_FAMILIES = new Set(["macos", "windows", "linux"]);
 const CONFIRMATION_TOKEN_VERSION = "v2";
 const CONFIRMATION_HMAC_ALG = "sha384";
 const CONFIRMATION_MAC_BYTES = 48; // 384 bits
@@ -136,10 +151,10 @@ export interface CloudCeOptions {
 interface StoredOutcome {
   execution_id: string;
   fix_id: string;
-  problem_id: string;
-  outcome: "success" | "failure" | "partial" | "rollback";
+  problem_id?: string;
+  outcome: "success" | "failure" | "partial" | "rollback" | "timeout" | "skipped";
   health_delta: number;
-  execution_time_seconds: number;
+  execution_time_seconds?: number;
   recorded_at: string;
 }
 
@@ -253,13 +268,19 @@ export function computePackageRiskScore(
   for (const bucket of stepBuckets) {
     if (!Array.isArray(bucket)) continue;
     for (const rawStep of bucket) {
-      if (typeof rawStep !== "object" || rawStep === null) continue;
-      const op = String((rawStep as Record<string, unknown>)["op"] ?? "")
-        .trim()
-        .toUpperCase();
-      if (!op) continue;
+      let rawOp = "";
+      if (typeof rawStep === "string") {
+        rawOp = rawStep.trim();
+      } else if (typeof rawStep === "object" && rawStep !== null) {
+        rawOp = String((rawStep as Record<string, unknown>)["op"] ?? "").trim();
+      }
+      if (!rawOp) continue;
+      // Extract only the leading opcode token (steps carry inline arguments such as
+      // `"DELETE_REGISTRY 'HKLM\\...'"` or `"SET_PERMISSIONS '/path' 0600"`).
+      const opName = rawOp.split(/\s+/)[0].toUpperCase();
+      if (!opName) continue;
       stepCount += 1;
-      const opDef = getOperation(op);
+      const opDef = getOperation(opName);
       if (opDef) {
         const floor = OP_RISK_FLOOR[opDef.riskLevel as PackageRiskLevel];
         if (typeof floor === "number" && floor > score) {
@@ -344,13 +365,16 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
       throw new Error("BODY_TOO_LARGE");
     }
     chunks.push(buf);
@@ -411,6 +435,7 @@ function loadCatalogRecords(
     catalogPublicKeyHex?: string;
     catalogHybridPublicKey?: HybridCatalogPublicKeyV2;
     allowUnsignedCatalog?: boolean;
+    now?: () => number;
   },
 ): { catalogRootReal: string | undefined; state: LoadedCatalogState } {
   const emptyState: LoadedCatalogState = {
@@ -450,10 +475,24 @@ function loadCatalogRecords(
         `CLOUD_CE_CATALOG_DIR does not exist while a trusted catalog public key is configured: ${catalogDir}`,
       );
     }
-    return { catalogRootReal: undefined, state: emptyState };
+    // A set-but-missing directory is a typo or a failed mount, never "no catalog".
+    throw new Error(
+      `Refusing to start: CLOUD_CE_CATALOG_DIR is set but does not exist: ${catalogDir}`,
+    );
   }
 
   const catalogRootReal = realpathSync(resolvedDir);
+  try {
+    if (!statSync(catalogRootReal).isDirectory()) {
+      throw new Error("not a directory");
+    }
+    readdirSync(catalogRootReal);
+  } catch (err) {
+    throw new Error(
+      `Refusing to start: CLOUD_CE_CATALOG_DIR is not a readable directory: ${catalogDir}`,
+      { cause: err },
+    );
+  }
   const catalogJsonPath = join(catalogRootReal, "catalog.json");
 
   // Allow an empty catalog directory (e.g. fresh Docker volume containing only .gitkeep)
@@ -473,6 +512,7 @@ function loadCatalogRecords(
     catalogPublicKeyHex: cleanEd25519Key || undefined,
     catalogHybridPublicKey: options.catalogHybridPublicKey,
     allowUnsignedCatalog: options.allowUnsignedCatalog,
+    now: options.now,
   });
 
   const packageSha384ByKey = new Map<string, string>();
@@ -666,6 +706,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       catalogPublicKeyHex: options.catalogPublicKeyHex,
       catalogHybridPublicKey: options.catalogHybridPublicKey,
       allowUnsignedCatalog: options.allowUnsignedCatalog,
+      now: options.now,
     },
   );
   const {
@@ -850,6 +891,98 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     return true;
   }
 
+  function buildHealthPayload() {
+    return {
+      status: "ok",
+      edition: "community",
+      catalog_packages: records.length,
+      catalog_verified: catalogVerified,
+      anonymous_access: actorKeyPairs.length === 0 && allowAnonymous,
+      llm_mode: ollamaBaseUrl ? "ollama" : "catalog-only",
+    };
+  }
+
+  // Bounded per-client sliding-window rate limiter for POST /api/v1/auth/verify
+  // so token verification cannot be abused as an unbounded brute-force oracle.
+  // Note: when deployed behind a reverse proxy, socket.remoteAddress reflects
+  // the proxy address; operators should rate-limit per end-client at the proxy.
+  const AUTH_VERIFY_WINDOW_MS = 60_000;
+  const AUTH_VERIFY_MAX_ATTEMPTS = 30;
+  const AUTH_VERIFY_MAX_BUCKETS = 10_000;
+  const AUTH_VERIFY_OVERFLOW_BUCKET = "__overflow__";
+  const authVerifyBuckets = new Map<string, number[]>();
+
+  function normalizeAuthVerifyBucketKey(remoteAddr: string): string {
+    const trimmed = remoteAddr.trim().toLowerCase();
+    if (!trimmed) return "unknown";
+    if (trimmed.startsWith("::ffff:")) {
+      return trimmed.slice("::ffff:".length);
+    }
+    if (!trimmed.includes(":")) {
+      return trimmed;
+    }
+    // Bucket IPv6 clients by their /64 prefix (first 4 hextets) so rotating
+    // interface IDs within a single /64 allocation cannot bypass rate limits.
+    const clean = trimmed.split("%")[0] ?? trimmed;
+    const parts = clean.split("::");
+    if (parts.length > 2) return clean;
+    const left = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+    const right = parts.length === 2 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
+    const missing = parts.length === 2 ? Math.max(0, 8 - left.length - right.length) : 0;
+    const expanded = [
+      ...left,
+      ...Array.from({ length: missing }, () => "0"),
+      ...right,
+    ];
+    if (expanded.length !== 8) return clean;
+    return `${expanded.slice(0, 4).map((h) => h.padStart(4, "0")).join(":")}::/64`;
+  }
+
+  function allowAuthVerifyAttempt(
+    remoteAddr: string,
+  ): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+    const now = nowFn();
+    const cutoff = now - AUTH_VERIFY_WINDOW_MS;
+    let bucketKey = normalizeAuthVerifyBucketKey(remoteAddr);
+
+    if (!authVerifyBuckets.has(bucketKey) && authVerifyBuckets.size >= AUTH_VERIFY_MAX_BUCKETS) {
+      // Sweep expired buckets before considering overflow so live buckets are never evicted.
+      for (const [k, timestamps] of authVerifyBuckets) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) {
+          authVerifyBuckets.delete(k);
+        }
+      }
+      if (authVerifyBuckets.size >= AUTH_VERIFY_MAX_BUCKETS) {
+        bucketKey = AUTH_VERIFY_OVERFLOW_BUCKET;
+      }
+    }
+
+    const existing = authVerifyBuckets.get(bucketKey);
+    const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+    if (recent.length >= AUTH_VERIFY_MAX_ATTEMPTS) {
+      authVerifyBuckets.set(bucketKey, recent);
+      const oldest = recent[0] ?? now;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((oldest + AUTH_VERIFY_WINDOW_MS - now) / 1000),
+      );
+      return { allowed: false, retryAfterSeconds };
+    }
+    recent.push(now);
+    authVerifyBuckets.set(bucketKey, recent);
+    return { allowed: true };
+  }
+
+  function matchConfiguredApiKey(presented: string): string | null {
+    let matchedActor: string | null = null;
+    for (const pair of actorKeyPairs) {
+      if (constantTimeEquals(presented, pair.key)) {
+        matchedActor = pair.actor;
+      }
+    }
+    return matchedActor;
+  }
+
   function authenticate(
     req: IncomingMessage,
     res: ServerResponse,
@@ -872,12 +1005,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       return { ok: false };
     }
     const presented = match[1].trim();
-    let matchedActor: string | null = null;
-    for (const pair of actorKeyPairs) {
-      if (constantTimeEquals(presented, pair.key)) {
-        matchedActor = pair.actor;
-      }
-    }
+    const matchedActor = matchConfiguredApiKey(presented);
     if (!matchedActor) {
       sendJson(res, 401, { error: "Unauthorized", code: "UNAUTHORIZED" });
       return { ok: false };
@@ -930,6 +1058,10 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       "Access-Control-Allow-Origin": "*",
       "X-Content-Type-Options": "nosniff",
     });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
     res.end(bytes);
   }
 
@@ -1035,13 +1167,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       const pathname = url.pathname;
 
       if (method === "GET" && pathname === "/health") {
-        sendJson(res, 200, {
-          status: "ok",
-          edition: "community",
-          catalog_packages: records.length,
-          catalog_verified: catalogVerified,
-          llm_mode: ollamaBaseUrl ? "ollama" : "catalog-only",
-        });
+        sendJson(res, 200, buildHealthPayload());
         return;
       }
 
@@ -1067,13 +1193,16 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       <li><code>GET /health</code></li>
       <li><code>GET /catalog.json</code></li>
       <li><code>GET /catalog.json.sig</code></li>
-      <li><code>GET /catalog.json.sig.v2.json</code></li>
+      <li><code>GET /catalog.json.sig.v2</code> / <code>GET /catalog.json.sig.v2.json</code></li>
       <li><code>GET /packages/:id/:version.jfx</code></li>
       <li><code>POST /api/v1/diagnose</code></li>
       <li><code>GET /api/v1/search?q=...</code></li>
       <li><code>GET /api/v1/fix/:problemId</code></li>
       <li><code>POST /api/v1/fix/execute</code></li>
       <li><code>POST /api/v1/outcome</code></li>
+      <li><code>GET /api/v1/health</code></li>
+      <li><code>POST /api/v1/auth/verify</code></li>
+      <li><code>POST /api/v1/outcomes</code></li>
     </ul>
   </main>
 </body>
@@ -1090,8 +1219,10 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         return;
       }
 
-      // Public static signed catalog serving (matches agent/desktop client contract)
-      if (method === "GET" && pathname === "/catalog.json" && catalogRootReal) {
+      // Public static signed catalog serving (matches agent/desktop client contract;
+      // supports HEAD for agent ETag update checks via CatalogSync::check_for_updates).
+      const isStaticRead = method === "GET" || method === "HEAD";
+      if (isStaticRead && pathname === "/catalog.json" && catalogRootReal) {
         serveStaticCatalogFile(
           req,
           res,
@@ -1105,7 +1236,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       }
 
       // Detached domain-separated Ed25519 signature for catalog.json
-      if (method === "GET" && pathname === "/catalog.json.sig" && catalogRootReal) {
+      if (isStaticRead && pathname === "/catalog.json.sig" && catalogRootReal) {
         if (!catalogSigSha384) {
           sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
           return;
@@ -1123,9 +1254,11 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       }
 
       // Optional detached Hybrid PQC v2 signature envelope for catalog.json
+      // (served at both `/catalog.json.sig.v2` and `/catalog.json.sig.v2.json`).
       if (
-        method === "GET" &&
-        pathname === "/catalog.json.sig.v2.json" &&
+        isStaticRead &&
+        (pathname === "/catalog.json.sig.v2" ||
+          pathname === "/catalog.json.sig.v2.json") &&
         catalogRootReal
       ) {
         if (!catalogSigV2Sha384) {
@@ -1144,7 +1277,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         return;
       }
 
-      if (method === "GET" && pathname.startsWith("/packages/") && catalogRootReal) {
+      if (isStaticRead && pathname.startsWith("/packages/") && catalogRootReal) {
         const rawLower = (req.url ?? "").toLowerCase();
         if (
           rawLower.includes("%2e") ||
@@ -1182,12 +1315,74 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         return;
       }
 
-      // All /api/v1/* routes require authentication (fail-closed)
+      // API key verification endpoint used by local-agent MCP clients on first
+      // tool invocation (token is supplied in the JSON body rather than a
+      // Bearer header, matching the local-agent MCP client contract).
+      if (method === "POST" && pathname === "/api/v1/auth/verify") {
+        const remoteAddr = req.socket?.remoteAddress ?? "unknown";
+        const limitResult = allowAuthVerifyAttempt(remoteAddr);
+        if (!limitResult.allowed) {
+          res.writeHead(429, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Retry-After": String(limitResult.retryAfterSeconds),
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end(
+            JSON.stringify({
+              error: "Too many authentication verification requests",
+              code: "AUTH_RATE_LIMITED",
+            }),
+          );
+          return;
+        }
+        // Auth verification payloads are small tokens; cap strictly at 8 KiB.
+        const body = await readJsonBody(req, 8 * 1024);
+        const rawToken = body["token"];
+        if (typeof rawToken !== "string" || !rawToken.trim()) {
+          sendJson(res, 400, {
+            error: "Missing or invalid token",
+            code: "AUTH_BAD_REQUEST",
+          });
+          return;
+        }
+        if (actorKeyPairs.length === 0) {
+          if (allowAnonymous) {
+            // Never claim an unknown token is valid even in anonymous mode.
+            sendJson(res, 200, { valid: false });
+            return;
+          }
+          sendJson(res, 503, {
+            error: "CLOUD_CE_API_KEY is not configured (fail-closed)",
+            code: "AUTH_NOT_CONFIGURED",
+          });
+          return;
+        }
+        const matchedActor = matchConfiguredApiKey(rawToken.trim());
+        if (!matchedActor) {
+          sendJson(res, 200, { valid: false });
+          return;
+        }
+        const uid = resolveActor ? resolveActor(req, matchedActor) : matchedActor;
+        sendJson(res, 200, {
+          valid: true,
+          uid,
+          role: "user",
+          tier: "community",
+        });
+        return;
+      }
+
+      // All other /api/v1/* routes require authentication (fail-closed)
       let authenticatedActor = "";
       if (pathname.startsWith("/api/v1/")) {
         const auth = authenticate(req, res);
         if (!auth.ok) return;
         authenticatedActor = auth.actor;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/health") {
+        sendJson(res, 200, buildHealthPayload());
+        return;
       }
 
       if (method === "GET" && pathname === "/api/v1/search") {
@@ -1395,26 +1590,38 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
 
       if (method === "POST" && pathname === "/api/v1/outcome") {
         const body = await readJsonBody(req);
-        const executionId = String(body["execution_id"] ?? "");
-        const fixId = String(body["fix_id"] ?? "");
-        const problemId = String(body["problem_id"] ?? "");
-        const outcome = String(body["outcome"] ?? "");
+        const rawExecutionId = body["execution_id"];
+        const rawFixId = body["fix_id"];
+        const rawProblemId = body["problem_id"];
+        const outcome = body["outcome"];
         const healthDelta = body["health_delta"];
         const execTime = body["execution_time_seconds"];
+
+        const executionId =
+          typeof rawExecutionId === "string" ? rawExecutionId.trim() : "";
+        const fixId = typeof rawFixId === "string" ? rawFixId.trim() : "";
+        const problemIdInvalid =
+          rawProblemId !== undefined &&
+          (typeof rawProblemId !== "string" ||
+            rawProblemId.trim().length === 0 ||
+            rawProblemId.trim().length > MAX_ID_LEN);
+        const execTimeInvalid =
+          execTime !== undefined &&
+          (typeof execTime !== "number" ||
+            !Number.isFinite(execTime) ||
+            execTime < 0);
 
         if (
           !executionId ||
           !fixId ||
-          !problemId ||
           executionId.length > MAX_ID_LEN ||
           fixId.length > MAX_ID_LEN ||
-          problemId.length > MAX_ID_LEN ||
+          problemIdInvalid ||
+          typeof outcome !== "string" ||
           !["success", "failure", "partial", "rollback"].includes(outcome) ||
           typeof healthDelta !== "number" ||
           !Number.isFinite(healthDelta) ||
-          typeof execTime !== "number" ||
-          !Number.isFinite(execTime) ||
-          execTime < 0
+          execTimeInvalid
         ) {
           sendJson(res, 400, {
             error: "Invalid outcome payload",
@@ -1424,22 +1631,110 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         }
 
         if (outcomes.length >= MAX_OUTCOMES) outcomes.shift();
-        outcomes.push({
+        const stored: StoredOutcome = {
           execution_id: executionId,
           fix_id: fixId,
-          problem_id: problemId,
           outcome: outcome as StoredOutcome["outcome"],
           health_delta: healthDelta,
-          execution_time_seconds: execTime,
           recorded_at: new Date(nowFn()).toISOString(),
-        });
+        };
+        if (typeof rawProblemId === "string") {
+          stored.problem_id = rawProblemId.trim();
+        }
+        if (typeof execTime === "number") {
+          stored.execution_time_seconds = execTime;
+        }
+        outcomes.push(stored);
         sendJson(res, 200, { acknowledged: true });
         return;
       }
 
+      // Local-agent anonymized OutcomeRecord endpoint (`POST /api/v1/outcomes`)
+      if (method === "POST" && pathname === "/api/v1/outcomes") {
+        const body = await readJsonBody(req);
+        const problemSignatureHash = body["problem_signature_hash"];
+        const fixPackageHash = body["fix_package_hash"];
+        const outcomeCode = body["outcome_code"];
+        const durationMs = body["duration_ms"];
+        const healthDeltaScore = body["health_delta_score"];
+        const agentVersion = body["agent_version"];
+        const osFamily = body["os_family"];
+        const timestamp = body["timestamp"];
+        const installationId = body["installation_id"];
+
+        const cleanAgentVersion =
+          typeof agentVersion === "string" ? agentVersion.trim() : "";
+        const cleanTimestamp =
+          typeof timestamp === "string" ? timestamp.trim() : "";
+        const cleanInstallId =
+          typeof installationId === "string" ? installationId.trim() : "";
+
+        if (
+          typeof problemSignatureHash !== "string" ||
+          !SHA256_LOWER_HEX_RE.test(problemSignatureHash) ||
+          typeof fixPackageHash !== "string" ||
+          !SHA256_LOWER_HEX_RE.test(fixPackageHash) ||
+          typeof outcomeCode !== "string" ||
+          !VALID_AGENT_OUTCOME_CODES.has(outcomeCode) ||
+          typeof durationMs !== "number" ||
+          !Number.isSafeInteger(durationMs) ||
+          durationMs < 0 ||
+          durationMs > MAX_AGENT_OUTCOME_DURATION_MS ||
+          typeof healthDeltaScore !== "number" ||
+          !Number.isFinite(healthDeltaScore) ||
+          healthDeltaScore < -100 ||
+          healthDeltaScore > 100 ||
+          !cleanAgentVersion ||
+          cleanAgentVersion.length > MAX_AGENT_VERSION_LEN ||
+          [...cleanAgentVersion].some((ch) => {
+            const code = ch.charCodeAt(0);
+            return code <= 0x1f || code === 0x7f;
+          }) ||
+          typeof osFamily !== "string" ||
+          !VALID_AGENT_OS_FAMILIES.has(osFamily) ||
+          !RFC3339_DATETIME_RE.test(cleanTimestamp) ||
+          !Number.isFinite(Date.parse(cleanTimestamp)) ||
+          !UUID_RE.test(cleanInstallId)
+        ) {
+          sendJson(res, 400, {
+            error: "Invalid outcome record payload",
+            code: "OUTCOMES_BAD_REQUEST",
+          });
+          return;
+        }
+
+        const mappedOutcome = outcomeCode as StoredOutcome["outcome"];
+
+        if (outcomes.length >= MAX_OUTCOMES) outcomes.shift();
+        outcomes.push({
+          execution_id: cleanInstallId,
+          fix_id: fixPackageHash,
+          problem_id: problemSignatureHash,
+          outcome: mappedOutcome,
+          health_delta: healthDeltaScore,
+          execution_time_seconds: durationMs / 1000,
+          recorded_at: new Date(nowFn()).toISOString(),
+        });
+        sendJson(res, 200, { recorded: true });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/v1/outcomes/summary") {
-        const counts = { success: 0, failure: 0, partial: 0, rollback: 0 };
-        for (const o of outcomes) counts[o.outcome]++;
+        const counts: {
+          success: number;
+          failure: number;
+          partial: number;
+          rollback: number;
+          timeout?: number;
+          skipped?: number;
+        } = { success: 0, failure: 0, partial: 0, rollback: 0 };
+        for (const o of outcomes) {
+          if (o.outcome === "timeout" || o.outcome === "skipped") {
+            counts[o.outcome] = (counts[o.outcome] ?? 0) + 1;
+          } else {
+            counts[o.outcome]++;
+          }
+        }
         sendJson(res, 200, { total: outcomes.length, counts });
         return;
       }
@@ -1447,7 +1742,15 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
     } catch (err) {
       if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
-        sendJson(res, 413, { error: "Request body too large", code: "TOO_LARGE" });
+        res.writeHead(413, {
+          "Content-Type": "application/json; charset=utf-8",
+          Connection: "close",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(
+          JSON.stringify({ error: "Request body too large", code: "TOO_LARGE" }),
+        );
+        req.resume();
         return;
       }
       if (

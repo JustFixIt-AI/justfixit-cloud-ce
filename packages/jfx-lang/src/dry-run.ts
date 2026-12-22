@@ -8,7 +8,10 @@
 
 import type { JfxPackage, JfxStep } from "@justfixit/shared-types";
 import { parseOperation, validateOperation, type JFXOperation } from "./parser.js";
-import { isPackagePairedCryptsvcStopAllowed } from "./validator.js";
+import {
+  getPackageAllowedPairedTransientStopServices,
+  validatePackage,
+} from "./validator.js";
 import { getOperation, type RiskLevel } from "./operations/index.js";
 import { translateToWindows } from "./platform/windows.js";
 import { translateToMacos } from "./platform/macos.js";
@@ -146,13 +149,17 @@ function describeOperation(op: JFXOperation, platform: DryRunPlatform): string {
 function translateOp(
   op: JFXOperation,
   platform: DryRunPlatform,
-  allowPairedCryptsvcStop = false,
+  allowedTransientStopServices: ReadonlySet<string> = new Set(),
 ): { executable: string; args: string[] } {
+  const allowPairedCryptsvcStop = allowedTransientStopServices.has("cryptsvc");
   try {
     let cmd;
     switch (platform) {
       case "windows":
-        cmd = translateToWindows(op, { allowPairedCryptsvcStop });
+        cmd = translateToWindows(op, {
+          allowPairedCryptsvcStop,
+          allowedTransientStopServices,
+        });
         break;
       case "macos":
         cmd = translateToMacos(op);
@@ -182,8 +189,22 @@ export function dryRunPackage(
   let totalRisk = 0;
   let totalTime = 0;
 
+  // Never plan a package that fails validation: legacy or malformed steps
+  // (no string `op`) would otherwise crash the planner.
+  const packageValidation = validatePackage(pkg);
+  if (!packageValidation.valid) {
+    return {
+      valid: false,
+      validation_errors: packageValidation.errors.map((e) => `[${e.path}] ${e.message}`),
+      plan: [],
+      risk_score: 0,
+      estimated_time_seconds: 0,
+    };
+  }
+
   const allSteps: JfxStep[] = pkg.execution.steps;
-  const allowPairedCryptsvcStop = isPackagePairedCryptsvcStopAllowed(pkg);
+  const allowedTransientStopServices = getPackageAllowedPairedTransientStopServices(pkg);
+  const allowPairedCryptsvcStop = allowedTransientStopServices.has("cryptsvc");
 
   for (const step of allSteps) {
     const actionRaw = step.op.trim();
@@ -203,6 +224,7 @@ export function dryRunPackage(
     const validation = validateOperation(op, {
       platforms: [platform],
       allowPairedCryptsvcStop,
+      allowedTransientStopServices,
     });
     if (!validation.valid) {
       for (const err of validation.errors) {
@@ -215,7 +237,7 @@ export function dryRunPackage(
     const riskLevel: RiskLevel = opDef?.riskLevel ?? "medium";
 
     // Translate to platform command
-    const platformCmd = translateOp(op, platform, allowPairedCryptsvcStop);
+    const platformCmd = translateOp(op, platform, allowedTransientStopServices);
 
     // Generate human description
     const description = describeOperation(op, platform);

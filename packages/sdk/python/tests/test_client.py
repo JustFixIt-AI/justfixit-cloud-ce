@@ -1,5 +1,8 @@
 """Tests for the justfixit SDK client."""
 
+import hashlib
+import re
+
 import httpx
 import pytest
 import respx
@@ -235,7 +238,7 @@ class TestGetFix:
 class TestExecuteFix:
     @pytest.mark.asyncio
     @respx.mock
-    async def test_execute_fix_returns_result(self):
+    async def test_execute_fix_returns_result_with_sha256_idempotency_key(self):
         route = respx.post(f"{BASE_URL}/api/v1/fix/execute").mock(
             return_value=httpx.Response(200, json=SAMPLE_EXECUTION_RESULT)
         )
@@ -255,12 +258,70 @@ class TestExecuteFix:
         assert result.approved is True
         import json
 
-        body = json.loads(route.calls[0].request.content)
+        req = route.calls[0].request
+        expected_key = hashlib.sha256(b"tok-123").hexdigest()
+        assert req.headers["Idempotency-Key"] == expected_key
+        assert "tok-123" not in req.headers["Idempotency-Key"]
+
+        body = json.loads(req.content)
         assert body["package_id"] == "pkg-001"
         assert body["version"] == "1.0.0"
         assert body["user_confirmed"] is True
         assert body["agent_id"] == "agent-1"
         assert body["confirmation_token"] == "tok-123"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_execute_fix_uuid_idempotency_key_fallback(self):
+        route = respx.post(f"{BASE_URL}/api/v1/fix/execute").mock(
+            return_value=httpx.Response(200, json=SAMPLE_EXECUTION_RESULT)
+        )
+        client = JustFixItClient(
+            api_key="jfx_test_key",
+            base_url=BASE_URL,
+            max_retries=3,
+        )
+        await client.execute_fix("pkg-001", "1.0.0", user_confirmed=True)
+        key = route.calls[0].request.headers["Idempotency-Key"]
+        assert re.match(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            key,
+            re.IGNORECASE,
+        )
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_execute_fix_never_retries_on_500_or_429_even_with_max_retries(self):
+        route_500 = respx.post(f"{BASE_URL}/api/v1/fix/execute").mock(
+            return_value=httpx.Response(500, text="Internal Server Error")
+        )
+        client = JustFixItClient(
+            api_key="jfx_test_key",
+            base_url=BASE_URL,
+            max_retries=3,
+        )
+        with pytest.raises(NetworkError):
+            await client.execute_fix(
+                "pkg-001",
+                "1.0.0",
+                user_confirmed=True,
+                confirmation_token="tok-no-retry-500",
+            )
+        assert route_500.call_count == 1
+
+        # Reset the shared route call counter before re-mocking the same URL.
+        respx.reset()
+        route_429 = respx.post(f"{BASE_URL}/api/v1/fix/execute").mock(
+            return_value=httpx.Response(429, headers={"Retry-After": "1"})
+        )
+        with pytest.raises(RateLimitError):
+            await client.execute_fix(
+                "pkg-001",
+                "1.0.0",
+                user_confirmed=True,
+                confirmation_token="tok-no-retry-429",
+            )
+        assert route_429.call_count == 1
 
 
 # ─── Search ─────────────────────────────────────────────────────

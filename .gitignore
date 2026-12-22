@@ -5,3 +5,9 @@ coverage/
 .env
 .env.*
 !.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+tmp-keys/
+/out/

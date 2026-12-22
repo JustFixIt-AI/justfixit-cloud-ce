@@ -26,6 +26,12 @@ import type {
   RiskLevel,
 } from "@justfixit/shared-types";
 import { getOperation, type Platform } from "./operations/index.js";
+import { isSensitiveStatPath } from "./config/denied-paths.js";
+import {
+  isBlockedMutatingRegistryKey,
+  isDeniedOrSensitivePath,
+  isIpLiteral,
+} from "./platform/validate.js";
 
 // ─── Configuration Constants ─────────────────────────────────────
 
@@ -62,13 +68,6 @@ const CONFIG_KEY_RE = /^[A-Za-z0-9_.-]+$/;
 
 /** Shell metacharacters forbidden in config/registry values. */
 const CONFIG_VALUE_BAD_CHARS = /[\0\r\n;|&`$()<>'"\\{}!*?^%]/;
-
-/** Valid IPv4 dotted-quad check (no `node:net` dependency for browser safety). */
-const IPV4_RE =
-  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-
-/** Valid single RFC 4291 IPv6 hextet (1-4 hex digits). */
-const IPV6_HEXTET_RE = /^[0-9a-fA-F]{1,4}$/;
 
 /** Maximum identifier length matching `platform/validate.ts`. */
 const MAX_IDENTIFIER_LEN = 128;
@@ -297,8 +296,9 @@ export interface ConvertScriptOptions {
   /** Optional catalog tier (`"vendor" | "community" | "experimental"`). */
   tier?: "vendor" | "community" | "experimental";
   /**
-   * When `true`, any unsupported or unsafe line causes `valid: false` and
-   * suppresses package emission (`package: null`).
+   * When `true` (the default), any unsupported or unsafe line causes `valid: false`
+   * and suppresses package emission (`package: null`). Set `false` explicitly to
+   * opt into best-effort partial conversion annotated as unverified.
    */
   strict?: boolean;
 }
@@ -325,9 +325,15 @@ export interface MappedScriptStep {
   op: string;
   /** Optional synthesized pre-flight op (e.g. `BACKUP_FILE` before `DELETE_FILE`). */
   preFlightOp?: string;
+  /** Optional ordered pre-flight ops (e.g. conditional `BACKUP_FILE` or `READ_REGISTRY` capture). */
+  preFlightOps?: Array<{
+    op: string;
+    on_fail?: JfxStep["on_fail"];
+    timeout_seconds?: number;
+  }>;
   /** Optional synthesized rollback op (e.g. `START_SERVICE` for `STOP_SERVICE`). */
   rollbackOp?: string;
-  /** Optional additional rollback ops (e.g. operator hint paired with a restorative op). */
+  /** Optional additional rollback ops (e.g. `IF ... END_IF` restore/cleanup blocks). */
   extraRollbackOps?: string[];
   /** Optional synthesized verification check (e.g. `CHECK_SERVICE status '<svc>'`). */
   verificationCriterion?: string;
@@ -469,61 +475,6 @@ function isSafeConfigValue(val: string | undefined): val is string {
   );
 }
 
-/**
- * Strict RFC 4291 IPv4/IPv6 literal validator (browser-safe parity with Node `net.isIP()`).
- * Rejects multiple `::`, leading/trailing single `:`, invalid hextets, and wrong group counts.
- */
-function isIpLiteral(val: string | undefined): val is string {
-  if (typeof val !== "string" || val.length === 0 || val.length > 45) {
-    return false;
-  }
-  if (IPV4_RE.test(val)) return true;
-  if (!val.includes(":") || val.includes(":::")) {
-    return false;
-  }
-  if (
-    (val.startsWith(":") && !val.startsWith("::")) ||
-    (val.endsWith(":") && !val.endsWith("::"))
-  ) {
-    return false;
-  }
-
-  const doubleColonParts = val.split("::");
-  if (doubleColonParts.length > 2) {
-    return false;
-  }
-
-  const parseSide = (side: string, allowIpv4Tail: boolean): number | null => {
-    if (side === "") return 0;
-    const tokens = side.split(":");
-    let count = 0;
-    for (let i = 0; i < tokens.length; i += 1) {
-      const tok = tokens[i];
-      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes(".")) {
-        if (!IPV4_RE.test(tok)) return null;
-        count += 2;
-      } else {
-        if (!IPV6_HEXTET_RE.test(tok)) return null;
-        count += 1;
-      }
-    }
-    return count;
-  };
-
-  if (doubleColonParts.length === 1) {
-    const total = parseSide(doubleColonParts[0], true);
-    return total === 8;
-  }
-
-  const leftCount = parseSide(doubleColonParts[0], false);
-  const rightCount = parseSide(doubleColonParts[1], true);
-  if (leftCount === null || rightCount === null) {
-    return false;
-  }
-  // `::` must compress at least one 16-bit group (so left + right < 8).
-  return leftCount + rightCount < 8;
-}
-
 function hasDynamicShellVar(val: string): boolean {
   return val.includes("$") || /%[A-Za-z0-9_]+%/.test(val);
 }
@@ -646,10 +597,10 @@ function validateSafeTargetFilePath(
   if (segments.some((s) => s === "..")) {
     return { ok: false, reason: `path traversal ('..') is forbidden ("${trimmed}")` };
   }
-  if (!allowReadOnlyRoot && isDeniedOrSensitiveFsPath(trimmed)) {
+  if (!allowReadOnlyRoot && (isDeniedOrSensitiveFsPath(trimmed) || isDeniedOrSensitivePath(trimmed))) {
     return { ok: false, reason: `path "${trimmed}" targets a protected root or sensitive location` };
   }
-  if (allowReadOnlyRoot && isSensitiveFsPath(trimmed)) {
+  if (allowReadOnlyRoot && (isSensitiveFsPath(trimmed) || isSensitiveStatPath(trimmed))) {
     return { ok: false, reason: `path "${trimmed}" targets a sensitive location` };
   }
   return { ok: true, path: trimmed };
@@ -1086,6 +1037,11 @@ type LineMapOutcome =
       steps: Array<{
         op: string;
         preFlightOp?: string;
+        preFlightOps?: Array<{
+          op: string;
+          on_fail?: JfxStep["on_fail"];
+          timeout_seconds?: number;
+        }>;
         rollbackOp?: string;
         extraRollbackOps?: string[];
         verificationCriterion?: string;
@@ -1097,6 +1053,44 @@ type LineMapOutcome =
       reason: string;
       suggestion?: string;
     };
+
+/**
+ * Shared fail-safe `COPY_FILE` step builder for both Bash `cp` and PowerShell `Copy-Item`:
+ *   - Pre-flight: backs up `dstPath` only if it already exists (`IF CHECK_FILE exists ...`).
+ *   - Rollback: restores `dstPath` from `dstPath.bak` when a backup was captured, or
+ *     deletes the newly created `dstPath` when no backup existed.
+ */
+function buildSafeCopyFileStep(srcPath: string, dstPath: string) {
+  return {
+    op: `COPY_FILE '${srcPath}' '${dstPath}'`,
+    preFlightOps: [
+      {
+        op: `IF CHECK_FILE exists '${dstPath}'`,
+        on_fail: "CONTINUE" as const,
+        timeout_seconds: 30,
+      },
+      {
+        op: `BACKUP_FILE '${dstPath}'`,
+        on_fail: "ABORT" as const,
+        timeout_seconds: 30,
+      },
+      {
+        op: "END_IF",
+        on_fail: "CONTINUE" as const,
+        timeout_seconds: 15,
+      },
+    ],
+    rollbackOp: `IF CHECK_FILE exists '${dstPath}.bak'`,
+    extraRollbackOps: [
+      `RESTORE_FILE '${dstPath}'`,
+      "END_IF",
+      `IF CHECK_FILE exists '${dstPath}.bak' == false`,
+      `DELETE_FILE '${dstPath}'`,
+      "END_IF",
+    ],
+    verificationCriterion: `CHECK_FILE exists '${dstPath}'`,
+  };
+}
 
 // ─── PowerShell Command Mapper ───────────────────────────────────
 
@@ -1298,6 +1292,7 @@ function mapPowerShellTokens(
   tokens: readonly string[],
   platform: Platform,
   readRegCounter: { value: number },
+  prevRegCounter: { value: number },
 ): LineMapOutcome {
   if (tokens.length === 0) {
     return { kind: "unsupported", reason: "empty command" };
@@ -1508,6 +1503,13 @@ function mapPowerShellTokens(
         reason: `Set-ItemProperty -Name "${valName ?? ""}" is missing or invalid`,
       };
     }
+    if (isBlockedMutatingRegistryKey(regCheck.path, valName)) {
+      return {
+        kind: "unsupported",
+        reason: `Set-ItemProperty denied on persistence or security-critical Windows registry key "${regCheck.path}\\${valName}"`,
+        suggestion: "Security-critical registry keys (UAC EnableLUA, Run/RunOnce, Winlogon, Defender, LSA, SAM, SECURITY) cannot be mutated in JFX packages.",
+      };
+    }
     if (!isSafeConfigValue(valData)) {
       return {
         kind: "unsupported",
@@ -1516,14 +1518,25 @@ function mapPowerShellTokens(
     }
 
     const explicitType = parsed.parsed.params.get("type");
+    prevRegCounter.value += 1;
+    const prevRegVar = `prev_reg_${prevRegCounter.value}`;
+    const combinedRegPath = `${regCheck.path}\\${valName}`;
     return {
       kind: "mapped",
       steps: [
         {
           op: `SET_REGISTRY '${regCheck.path}' '${valName}' '${valData}'`,
-          rollbackOp: `SET_REGISTRY '${regCheck.path}' '${valName}' '0'`,
+          preFlightOps: [
+            {
+              op: `READ_REGISTRY '${combinedRegPath}' → $${prevRegVar}`,
+              on_fail: "CONTINUE",
+              timeout_seconds: 30,
+            },
+          ],
+          rollbackOp: `IF $${prevRegVar}`,
           extraRollbackOps: [
-            `LOG 'Rollback hint: restore previous registry value ${regCheck.path}\\${valName} from pre-flight snapshot'`,
+            `SET_REGISTRY '${regCheck.path}' '${valName}' '$${prevRegVar}'`,
+            "END_IF",
           ],
           verificationCriterion: `CHECK_REGISTRY exists '${regCheck.path}'`,
         },
@@ -1606,6 +1619,12 @@ function mapPowerShellTokens(
         reason: `Remove-ItemProperty requires a valid static -Name value (got "${valName ?? ""}")`,
       };
     }
+    if (isBlockedMutatingRegistryKey(regCheck.path, valName)) {
+      return {
+        kind: "unsupported",
+        reason: `Remove-ItemProperty denied on persistence or security-critical Windows registry key "${regCheck.path}\\${valName}"`,
+      };
+    }
 
     const combined = `${regCheck.path}\\${valName}`;
     return {
@@ -1663,6 +1682,43 @@ function mapPowerShellTokens(
           rollbackOp: `RESTORE_FILE '${pathCheck.path}'`,
         },
       ],
+    };
+  }
+
+  if (cmd === "copy-item" || cmd === "copy" || cmd === "cpi" || cmd === "cp") {
+    const parsed = parsePsCmdletArgs(
+      args,
+      new Set(["path", "literalpath", "destination", "erroraction"]),
+      new Set(["force", "passthru", "recurse"]),
+    );
+    if (!parsed.ok) return { kind: "unsupported", reason: parsed.reason };
+    if (parsed.parsed.switches.has("recurse")) {
+      return {
+        kind: "unsupported",
+        reason: "recursive copy (`Copy-Item -Recurse`) is forbidden in JFX 1.0 auto-conversion",
+        suggestion: "Specify individual file paths with `COPY_FILE '<source>' '<destination>'`.",
+      };
+    }
+    const resolved = resolvePsSlots(
+      parsed.parsed,
+      [["path", "literalpath"], ["destination"]],
+      cmdRaw,
+    );
+    if (!resolved.ok) {
+      return {
+        kind: "unsupported",
+        reason: resolved.reason,
+        suggestion: "Specify explicit `<source>` and `<destination>` file paths.",
+      };
+    }
+    const [rawSrc, rawDst] = resolved.values;
+    const src = validateSafeTargetFilePath(rawSrc, false);
+    if (!src.ok) return { kind: "unsupported", reason: `${cmdRaw} source blocked: ${src.reason}` };
+    const dst = validateSafeTargetFilePath(rawDst, false);
+    if (!dst.ok) return { kind: "unsupported", reason: `${cmdRaw} destination blocked: ${dst.reason}` };
+    return {
+      kind: "mapped",
+      steps: [buildSafeCopyFileStep(src.path, dst.path)],
     };
   }
 
@@ -2502,12 +2558,7 @@ function mapBashTokens(tokens: readonly string[], platform: Platform): LineMapOu
     if (cmd === "cp") {
       return {
         kind: "mapped",
-        steps: [
-          {
-            op: `COPY_FILE '${src.path}' '${dst.path}'`,
-            verificationCriterion: `CHECK_FILE exists '${dst.path}'`,
-          },
-        ],
+        steps: [buildSafeCopyFileStep(src.path, dst.path)],
       };
     }
     return {
@@ -2752,6 +2803,7 @@ export function convertScriptToJfxDraft(
   }
 
   const readRegCounter = { value: 0 };
+  const prevRegCounter = { value: 0 };
   let inPsBlockComment = false;
   let psBlockCommentStartLine = 0;
 
@@ -2799,7 +2851,7 @@ export function convertScriptToJfxDraft(
 
     const outcome =
       language === "powershell"
-        ? mapPowerShellTokens(tokenized.tokens, platform, readRegCounter)
+        ? mapPowerShellTokens(tokenized.tokens, platform, readRegCounter, prevRegCounter)
         : mapBashTokens(tokenized.tokens, platform);
 
     if (outcome.kind === "unsupported") {
@@ -2822,6 +2874,7 @@ export function convertScriptToJfxDraft(
         raw: effectiveLine,
         op: step.op,
         preFlightOp: step.preFlightOp,
+        preFlightOps: step.preFlightOps,
         rollbackOp: step.rollbackOp,
         extraRollbackOps: step.extraRollbackOps,
         verificationCriterion: step.verificationCriterion,
@@ -2855,7 +2908,9 @@ export function convertScriptToJfxDraft(
     };
   }
 
-  if (options.strict && unsupportedLines.length > 0) {
+  const strict = options.strict ?? true;
+
+  if (strict && unsupportedLines.length > 0) {
     diagnostics.push(
       `Strict mode rejected conversion: ${unsupportedLines.length} unsupported or unsafe line(s) found. Remove or rewrite them into constrained JFX 1.0 operations:`,
     );
@@ -2876,10 +2931,16 @@ export function convertScriptToJfxDraft(
     };
   }
 
-  if (unsupportedLines.length > 0) {
-    warnings.push(
-      `${unsupportedLines.length} unsupported or unsafe line(s) were excluded and NOT emitted as shell. Review unsupportedLines before submitting.`,
-    );
+  if (!strict) {
+    if (unsupportedLines.length > 0) {
+      warnings.push(
+        `Unverified non-strict conversion: ${unsupportedLines.length} unsupported or unsafe line(s) were excluded and NOT emitted as shell. Review unsupportedLines before submitting.`,
+      );
+    } else {
+      warnings.push(
+        "Unverified non-strict conversion mode enabled (strict: false): verify all converted operations before publishing.",
+      );
+    }
   }
 
   // ── Synthesize pre-flight, execution, rollback, and verification ──
@@ -2892,13 +2953,26 @@ export function convertScriptToJfxDraft(
   if (hasMutating) {
     preFlightSteps.push({
       step: 1,
-      op: "LOG 'Pre-flight note: runtime captures system snapshot (CREATE_SNAPSHOT) before mutating steps'",
+      op: "LOG 'Pre-flight note: runtime captures pre-execution target file backup manifest before mutating steps (service/registry state relies on explicit pre-flight/rollback steps)'",
       on_fail: "CONTINUE",
       timeout_seconds: 15,
     });
   }
   for (const s of mappedSteps) {
-    if (s.preFlightOp && !seenPreFlight.has(s.preFlightOp)) {
+    if (s.preFlightOps && s.preFlightOps.length > 0) {
+      const blockKey = s.preFlightOps.map((p) => `${p.op}\0${p.on_fail ?? "ABORT"}`).join("\n");
+      if (!seenPreFlight.has(blockKey)) {
+        seenPreFlight.add(blockKey);
+        for (const pf of s.preFlightOps) {
+          preFlightSteps.push({
+            step: preFlightSteps.length + 1,
+            op: pf.op,
+            on_fail: pf.on_fail ?? "ABORT",
+            timeout_seconds: pf.timeout_seconds ?? 30,
+          });
+        }
+      }
+    } else if (s.preFlightOp && !seenPreFlight.has(s.preFlightOp)) {
       seenPreFlight.add(s.preFlightOp);
       preFlightSteps.push({
         step: preFlightSteps.length + 1,
@@ -2916,20 +2990,26 @@ export function convertScriptToJfxDraft(
     timeout_seconds: s.op.startsWith("RUN_SYSTEM_TOOL") ? 300 : 60,
   }));
 
-  // Reverse-order rollback synthesis for deterministic undo (O(1) Set dedup)
+  // Reverse-order rollback synthesis for deterministic undo (atomic block dedup preserves IF/END_IF balance)
   const rollbackOps: string[] = [];
-  const seenRollbackOps = new Set<string>();
+  const seenRollbackBlocks = new Set<string>();
   for (let i = mappedSteps.length - 1; i >= 0; i -= 1) {
-    const rb = mappedSteps[i].rollbackOp;
-    if (rb && !seenRollbackOps.has(rb)) {
-      seenRollbackOps.add(rb);
-      rollbackOps.push(rb);
+    const stepBlock: string[] = [];
+    if (mappedSteps[i].rollbackOp) {
+      stepBlock.push(mappedSteps[i].rollbackOp!);
     }
     for (const extra of mappedSteps[i].extraRollbackOps ?? []) {
-      if (extra && !seenRollbackOps.has(extra)) {
-        seenRollbackOps.add(extra);
-        rollbackOps.push(extra);
+      if (extra) {
+        stepBlock.push(extra);
       }
+    }
+    if (stepBlock.length === 0) {
+      continue;
+    }
+    const blockKey = stepBlock.join("\n");
+    if (!seenRollbackBlocks.has(blockKey)) {
+      seenRollbackBlocks.add(blockKey);
+      rollbackOps.push(...stepBlock);
     }
   }
   const rollbackSteps: JfxStep[] = rollbackOps.map((op, idx) => ({
@@ -2956,9 +3036,12 @@ export function convertScriptToJfxDraft(
 
   const category = options.category ?? inferCategory(ops);
   const riskLevel = computeAggregateRisk(ops);
-  const description =
+  const baseDescription =
     options.description?.trim() ||
     `Deterministically converted from ${language === "powershell" ? "PowerShell" : "Bash"} script to constrained JFX 1.0 operations.`;
+  const description = !strict
+    ? `${baseDescription} [UNVERIFIED / NON-STRICT CONVERSION${unsupportedLines.length > 0 ? `: ${unsupportedLines.length} unsupported line(s) excluded` : ""}]`
+    : baseDescription;
 
   const pkg: JfxPackage = {
     jfx_version: "1.0",
@@ -2996,7 +3079,7 @@ export function convertScriptToJfxDraft(
       timeout_minutes: 5,
     },
     provenance: {
-      generated_by: "human",
+      generated_by: "converted",
     },
   };
 

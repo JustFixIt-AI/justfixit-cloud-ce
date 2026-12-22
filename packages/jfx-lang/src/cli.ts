@@ -33,11 +33,12 @@
  *   jfx [--dry-run] <fixture.json>
  *   jfx --execute [--trusted-key <hex|path>] [--no-sudo] [--verbose] <fixture.json>
  *   jfx keygen --out <dir> [--force]
- *   jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]
+ *   jfx sign <pkg.json> (--private-key <path> | --gen-key [--dev-skip-rust]) [--rust-bin <path>] [--out <path>] [--signer <name>]
  *   jfx verify <pkg.json> [--trusted-key <hex|path>]
  *   jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <reverse.dns.id>] [--name <title>] [--out <pkg.json>] [--strict]
  */
 
+import { execFileSync } from "node:child_process";
 import {
   createPrivateKey,
   createPublicKey,
@@ -50,6 +51,7 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -58,6 +60,7 @@ import {
   writeFileSync,
   existsSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -69,6 +72,8 @@ import { dryRunPackage } from "./dry-run.js";
 import type { DryRunPlatform } from "./dry-run.js";
 import { createRealExecutor } from "./executor.js";
 import {
+  assertSafeJcsJsonText,
+  assertSafeJcsValue,
   computeContentHash,
   derivePublicKeyHex,
   signContentHash,
@@ -82,14 +87,20 @@ import {
 } from "./converter.js";
 import {
   createPreExecutionSnapshot,
+  restorePreExecutionSnapshot,
   type PreExecutionSnapshot,
+  type RestoreSnapshotOptions,
+  type RestoreSnapshotResult,
   type SnapshotProvider,
+  type SnapshotStateRestorer,
 } from "./snapshot.js";
 
 // ── Constants & Types ────────────────────────────────────────────
 
 const HEX64_RE = /^[0-9a-f]{64}$/i;
 const MAX_TRUSTED_KEY_FILE_BYTES = 64 * 1024;
+const MAX_PACKAGE_FILE_BYTES = 4 * 1024 * 1024;
+const RUST_VALIDATOR_TIMEOUT_MS = 30_000;
 
 const CLI_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TRUST_ROOT_CANDIDATES: readonly string[] = [
@@ -141,6 +152,15 @@ export interface CliDeps {
   createSnapshot?: SnapshotProvider;
   /** Override bundled trust root lookup paths for deterministic unit testing. */
   defaultTrustRootPaths?: readonly string[];
+  /** Optional `execFileSync` implementation override for deterministic Rust validator testing. */
+  execFileSyncImpl?: typeof execFileSync;
+  /** Optional state restorer override for deterministic `jfx restore` tests. */
+  stateRestorer?: SnapshotStateRestorer;
+  /** Optional snapshot restorer override for deterministic `jfx restore` tests. */
+  restoreSnapshot?: (
+    backupDir: string,
+    options?: RestoreSnapshotOptions,
+  ) => Promise<RestoreSnapshotResult>;
 }
 
 // ── Usage & Arg Parsing ──────────────────────────────────────────
@@ -149,9 +169,10 @@ function printUsage(write: (line: string) => void): void {
   write("Usage:");
   write("  jfx [--dry-run] [--execute] [--trusted-key <hex|path>] [--no-sudo] [--verbose] <fixture.json>");
   write("  jfx keygen --out <dir> [--force]");
-  write("  jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]");
+  write("  jfx sign <pkg.json> (--private-key <path> | --gen-key [--dev-skip-rust]) [--rust-bin <path>] [--out <path>] [--signer <name>]");
   write("  jfx verify <pkg.json> [--trusted-key <hex|path>]");
   write("  jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <id>] [--name <title>] [--out <pkg.json>] [--strict]");
+  write("  jfx restore <snapshot-dir> [--dry-run] [--execute]");
   write("");
   write("Default mode is dry-run (no changes made). Real execution requires --execute,");
   write("a valid cryptographic signature under a trusted key, and interactive confirmation.");
@@ -254,9 +275,14 @@ function isHybridPublicKeyV2(value: unknown): value is HybridPublicKeyV2 {
 function parseHybridKeyJson(raw: string, source: string): HybridPublicKeyV2[] {
   let parsed: unknown;
   try {
+    assertSafeJcsJsonText(raw);
     parsed = JSON.parse(raw);
-  } catch {
-    throw new Error(`Trusted key file '${source}' is neither 64-hex Ed25519 nor valid JSON`);
+  } catch (err) {
+    const detail = err instanceof Error && err.message.startsWith("RFC 8785") ? `: ${err.message}` : "";
+    throw new Error(
+      `Trusted key file '${source}' is neither 64-hex Ed25519 nor valid JSON${detail}`,
+      { cause: err },
+    );
   }
 
   if (isHybridPublicKeyV2(parsed)) {
@@ -530,6 +556,14 @@ export function loadEd25519PrivateKeyHex(keyFilePath: string): string {
 
 // ── Subcommands: keygen, sign, verify (`justfixit-jfx#12`) ───────
 
+/** Nearest enclosing directory that holds a `.git` entry, or `undefined`. */
+function findEnclosingGitRepository(dir: string): string | undefined {
+  for (let current = dir; ; current = dirname(current)) {
+    if (existsSync(join(current, ".git"))) return current;
+    if (dirname(current) === current) return undefined;
+  }
+}
+
 function runKeygenSubcommand(
   argv: readonly string[],
   stdout: (line: string) => void,
@@ -657,15 +691,180 @@ function runKeygenSubcommand(
   stdout(`  Public  PEM (0644): ${publicPemPath}`);
   stdout(`  Public  HEX (0644): ${publicHexPath}`);
   stdout(`  Public key hex:     ${publicHex}`);
+  const enclosingRepo = findEnclosingGitRepository(targetDir);
+  if (enclosingRepo) {
+    stderr(
+      `Warning: ${targetDir} is inside the git repository ${enclosingRepo}; move the private key files outside the repository ("git add -A" would stage them)`,
+    );
+  }
   return 0;
+}
+
+function resolveJfxValidateBin(
+  explicitBin: string | undefined,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const validateCandidate = (candidate: string, label: string): string => {
+    const resolved = resolve(candidate);
+    if (!existsSync(resolved)) {
+      throw new Error(`Specified ${label} does not exist: ${candidate}`);
+    }
+    let st;
+    try {
+      st = statSync(resolved);
+    } catch (err) {
+      throw new Error(
+        `Cannot stat ${label} '${candidate}': ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+    if (!st.isFile()) {
+      throw new Error(`Specified ${label} is not a regular file: ${candidate}`);
+    }
+    return resolved;
+  };
+
+  if (explicitBin !== undefined && explicitBin !== "") {
+    return validateCandidate(explicitBin, "--rust-bin");
+  }
+
+  const envBin = env["JUSTFIXIT_RUST_VALIDATOR_BIN"]?.trim();
+  if (envBin) {
+    return validateCandidate(envBin, "JUSTFIXIT_RUST_VALIDATOR_BIN");
+  }
+
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  const candidates: string[] = [];
+  const cargoTargetDir = env["CARGO_TARGET_DIR"]?.trim();
+  if (cargoTargetDir) {
+    candidates.push(
+      resolve(cargoTargetDir, `release/jfx-validate${exeSuffix}`),
+      resolve(cargoTargetDir, `debug/jfx-validate${exeSuffix}`),
+    );
+  }
+  candidates.push(
+    resolve(CLI_DIR, `../../../packages/local-agent/target/release/jfx-validate${exeSuffix}`),
+    resolve(CLI_DIR, `../../../packages/local-agent/target/debug/jfx-validate${exeSuffix}`),
+    resolve(CLI_DIR, `../../local-agent/target/release/jfx-validate${exeSuffix}`),
+    resolve(CLI_DIR, `../../local-agent/target/debug/jfx-validate${exeSuffix}`),
+  );
+  const pathEnv = env["PATH"] ?? "";
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  for (const dirEntry of pathEnv.split(delimiter)) {
+    const trimmedDir = dirEntry.trim();
+    if (!trimmedDir) continue;
+    candidates.push(join(trimmedDir, `jfx-validate${exeSuffix}`));
+  }
+
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      if (statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Continue scanning fallback paths.
+    }
+  }
+  return null;
+}
+
+function runRustValidatorForSign(
+  inputPath: string,
+  rustBin: string,
+  execImpl: typeof execFileSync,
+): { valid: boolean; errors: string[] } {
+  const argv = [resolve(inputPath), "--format", "json", "--unsigned"];
+  let stdout = "";
+  let stderr = "";
+  let exitCode = 0;
+
+  try {
+    stdout = execImpl(rustBin, argv, {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: RUST_VALIDATOR_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (err && typeof err === "object" && "status" in err && typeof err.status === "number") {
+      const spawnErr = err as { status: number; stdout?: unknown; stderr?: unknown };
+      exitCode = spawnErr.status;
+      stdout = typeof spawnErr.stdout === "string" ? spawnErr.stdout : "";
+      stderr = typeof spawnErr.stderr === "string" ? spawnErr.stderr : "";
+    } else {
+      return {
+        valid: false,
+        errors: [
+          `[rust] failed to execute ${rustBin}: ${err instanceof Error ? err.message : String(err)}`,
+        ],
+      };
+    }
+  }
+
+  if (stdout.trim().length > 0) {
+    try {
+      const summary = JSON.parse(stdout) as {
+        results?: Array<{ valid?: boolean; errors?: unknown[] }>;
+      };
+      const fileResult = Array.isArray(summary.results) ? summary.results[0] : undefined;
+      if (fileResult && typeof fileResult === "object") {
+        const rustErrors = Array.isArray(fileResult.errors)
+          ? fileResult.errors.map((e) => `[rust] ${String(e)}`)
+          : [];
+        const isValid = exitCode === 0 && fileResult.valid === true && rustErrors.length === 0;
+        if (!isValid && rustErrors.length === 0) {
+          rustErrors.push(`[rust] jfx-validate rejected package (exit ${exitCode})`);
+        }
+        return { valid: isValid, errors: rustErrors };
+      }
+    } catch (parseErr) {
+      return {
+        valid: false,
+        errors: [
+          `[rust] jfx-validate returned non-JSON output (exit ${exitCode}): ${
+            parseErr instanceof Error ? parseErr.message : String(parseErr)
+          }`,
+        ],
+      };
+    }
+  }
+
+  if (exitCode !== 0) {
+    const detail = stderr.trim() || `exit code ${exitCode}`;
+    return { valid: false, errors: [`[rust] jfx-validate failed: ${detail}`] };
+  }
+
+  return {
+    valid: false,
+    errors: ["[rust] jfx-validate produced empty output (fail closed)"],
+  };
+}
+
+function isUnsignedPlaceholderSigs(signatures: unknown): boolean {
+  if (signatures === undefined) {
+    return true;
+  }
+  if (!signatures || typeof signatures !== "object" || Array.isArray(signatures)) {
+    return false;
+  }
+  const obj = signatures as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length === 0) {
+    return true;
+  }
+  return keys.length === 1 && keys[0] === "content_hash" && obj["content_hash"] === "";
 }
 
 function runSignSubcommand(
   argv: readonly string[],
+  deps: CliDeps,
   stdout: (line: string) => void,
   stderr: (line: string) => void,
 ): number {
   let privateKeyPath: string | undefined;
+  let genKey = false;
+  let devSkipRust = false;
+  let rustBinArg: string | undefined;
   let outPath: string | undefined;
   let signer = "local-dev";
   const files: string[] = [];
@@ -687,6 +886,25 @@ function runSignSubcommand(
         return 1;
       }
       privateKeyPath = val;
+    } else if (arg === "--gen-key") {
+      genKey = true;
+    } else if (arg === "--dev-skip-rust" || arg === "--allow-ts-only-dev") {
+      devSkipRust = true;
+    } else if (arg === "--rust-bin") {
+      const next = argv[i + 1];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        stderr("Error: --rust-bin requires a binary path");
+        return 1;
+      }
+      rustBinArg = next.trim();
+      i += 1;
+    } else if (arg.startsWith("--rust-bin=")) {
+      const val = arg.slice("--rust-bin=".length).trim();
+      if (!val) {
+        stderr("Error: --rust-bin requires a non-empty binary path");
+        return 1;
+      }
+      rustBinArg = val;
     } else if (arg === "--out") {
       const next = argv[i + 1];
       if (!next || !next.trim() || next.startsWith("-")) {
@@ -718,7 +936,9 @@ function runSignSubcommand(
       }
       signer = val;
     } else if (arg === "--help" || arg === "-h") {
-      stdout("Usage: jfx sign <pkg.json> --private-key <path> [--out <path>] [--signer <name>]");
+      stdout(
+        "Usage: jfx sign <pkg.json> (--private-key <path> | --gen-key [--dev-skip-rust]) [--rust-bin <path>] [--out <path>] [--signer <name>]",
+      );
       return 0;
     } else if (arg.startsWith("-")) {
       stderr(`Error: Unknown flag for sign: ${arg}`);
@@ -732,43 +952,163 @@ function runSignSubcommand(
     stderr("Error: sign requires exactly one <pkg.json> path");
     return 1;
   }
-  if (!privateKeyPath) {
-    stderr("Error: sign requires --private-key <path>");
+  if (privateKeyPath && genKey) {
+    stderr("Error: --private-key and --gen-key cannot be combined");
+    return 1;
+  }
+  if (!privateKeyPath && !genKey) {
+    stderr("Error: sign requires --private-key <path> or --gen-key");
     return 1;
   }
 
-  let privateKeyHex: string;
-  try {
-    privateKeyHex = loadEd25519PrivateKeyHex(privateKeyPath);
-  } catch (err) {
-    stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    return 1;
+  const env = deps.env ?? process.env;
+  if (devSkipRust) {
+    if (privateKeyPath) {
+      stderr(
+        "Error: --dev-skip-rust is forbidden with --private-key; only ephemeral --gen-key may skip Rust validation",
+      );
+      return 1;
+    }
+    if (rustBinArg || env["JUSTFIXIT_RUST_VALIDATOR_BIN"]?.trim()) {
+      stderr(
+        "Error: --dev-skip-rust cannot be combined with --rust-bin or JUSTFIXIT_RUST_VALIDATOR_BIN",
+      );
+      return 1;
+    }
   }
 
+  // Gate 1: Read bounded non-symlink file, enforce JCS text bounds BEFORE
+  // JSON.parse, validate schema/semantics, dry-run every declared platform,
+  // and run Rust jfx-validate BEFORE reading or generating any signing key.
   const inputPath = resolve(files[0]);
-  let raw: string;
+  const readOutcome = readRegularScriptFileBounded(inputPath, MAX_PACKAGE_FILE_BYTES);
+  if (!readOutcome.ok) {
+    stderr(`Error: ${readOutcome.error}`);
+    return 1;
+  }
+  const raw = readOutcome.content;
+
   try {
-    raw = readFileSync(inputPath, "utf-8");
-  } catch {
-    stderr(`Error: Cannot read file: ${inputPath}`);
+    assertSafeJcsJsonText(raw);
+  } catch (err) {
+    stderr(`Error: Unsafe JSON for RFC 8785 canonicalization in ${inputPath}: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 
   let pkg: JfxPackage;
   try {
+    assertSafeJcsJsonText(raw);
     pkg = JSON.parse(raw) as JfxPackage;
-  } catch {
-    stderr(`Error: Invalid JSON in ${inputPath}`);
+  } catch (err) {
+    stderr(
+      `Error: Invalid JSON in ${inputPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return 1;
   }
 
-  const validation = validatePackage(pkg);
+  if (!pkg || typeof pkg !== "object" || Array.isArray(pkg)) {
+    stderr(`Error: Package root must be a JSON object in ${inputPath}`);
+    return 1;
+  }
+
+  try {
+    assertSafeJcsValue(pkg);
+  } catch (err) {
+    stderr(`Error: Unsafe JCS value in ${inputPath}: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  let validationCandidate = pkg;
+  const rawRecord = pkg as unknown as Record<string, unknown>;
+  if (isUnsignedPlaceholderSigs(rawRecord["signatures"])) {
+    let candidateHash = `sha256:${"0".repeat(64)}`;
+    try {
+      candidateHash = computeContentHash(pkg);
+    } catch {
+      // Schema validation below surfaces canonicalization/shape defects.
+    }
+    validationCandidate = {
+      ...pkg,
+      signatures: { content_hash: candidateHash },
+    };
+  }
+
+  const validation = validatePackage(validationCandidate);
   if (!validation.valid) {
     stderr("Validation errors (refusing to sign invalid package):");
     for (const err of validation.errors) {
       stderr(`  - [${err.path}] ${err.message}`);
     }
     return 1;
+  }
+
+  const declaredPlatforms = Array.isArray(validationCandidate.metadata?.platform)
+    ? [...new Set(validationCandidate.metadata.platform)]
+    : [];
+  for (const plat of declaredPlatforms) {
+    const dryRun = dryRunPackage(validationCandidate, plat as DryRunPlatform);
+    if (!dryRun.valid || dryRun.validation_errors.length > 0) {
+      stderr(`Dry-run validation errors for platform '${plat}' (refusing to sign invalid package):`);
+      for (const err of dryRun.validation_errors) {
+        stderr(`  - ${err}`);
+      }
+      return 1;
+    }
+  }
+
+  if (!devSkipRust) {
+    let rustBin: string | null = null;
+    try {
+      rustBin = resolveJfxValidateBin(rustBinArg, env);
+    } catch (err) {
+      stderr(`Error: [rust] ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+    if (!rustBin) {
+      stderr(
+        "Error: [rust] jfx-validate binary not found. Pass --rust-bin <path>, set JUSTFIXIT_RUST_VALIDATOR_BIN, " +
+          "or use ephemeral --gen-key --dev-skip-rust for local dev-only testing.",
+      );
+      return 1;
+    }
+    const rustRes = runRustValidatorForSign(
+      inputPath,
+      rustBin,
+      deps.execFileSyncImpl ?? execFileSync,
+    );
+    if (!rustRes.valid) {
+      stderr("Rust dual-validator rejected package (refusing to sign):");
+      for (const err of rustRes.errors) {
+        stderr(`  - ${err}`);
+      }
+      return 1;
+    }
+  }
+
+  // Gate 2: Resolve private signing key ONLY after all validation gates pass.
+  let privateKeyHex: string;
+  if (privateKeyPath) {
+    try {
+      privateKeyHex = loadEd25519PrivateKeyHex(privateKeyPath);
+    } catch (err) {
+      stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  } else {
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const jwk = privateKey.export({ format: "jwk" }) as { d: string };
+    privateKeyHex = Buffer.from(jwk.d, "base64url").toString("hex");
+    const keyDir = mkdtempSync(join(tmpdir(), "jfx-gen-key-"));
+    try {
+      if (process.platform !== "win32") {
+        chmodSync(keyDir, 0o700);
+      }
+    } catch {
+      // Best-effort permissions tightening.
+    }
+    const genPath = join(keyDir, "private.hex");
+    writeFileSync(genPath, `${privateKeyHex}\n`, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    stderr(`Generated ephemeral private key -> ${genPath} (0600, KEEP OUT OF GIT)`);
   }
 
   const contentHash = computeContentHash(pkg);
@@ -870,9 +1210,12 @@ function runVerifySubcommand(
 
   let pkg: JfxPackage;
   try {
+    assertSafeJcsJsonText(raw);
     pkg = JSON.parse(raw) as JfxPackage;
-  } catch {
-    stderr(`Error: Invalid JSON in ${inputPath}`);
+  } catch (err) {
+    stderr(
+      `Error: Invalid JSON in ${inputPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return 1;
   }
 
@@ -996,7 +1339,7 @@ function runConvertSubcommand(
   let packageId: string | undefined;
   let name: string | undefined;
   let outPath: string | undefined;
-  let strict = false;
+  let strict = true;
   const files: string[] = [];
 
   const validPlatforms = new Set<DryRunPlatform>(["windows", "macos", "linux"]);
@@ -1006,11 +1349,13 @@ function runConvertSubcommand(
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       stdout(
-        "Usage: jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <reverse.dns.id>] [--name <title>] [--out <pkg.json>] [--strict]",
+        "Usage: jfx convert <script.ps1|script.sh> [--platform windows|macos|linux] [--lang powershell|bash|auto] [--id <reverse.dns.id>] [--name <title>] [--out <pkg.json>] [--strict|--non-strict]",
       );
       return 0;
     } else if (arg === "--strict") {
       strict = true;
+    } else if (arg === "--non-strict" || arg === "--no-strict") {
+      strict = false;
     } else if (arg === "--platform" || arg.startsWith("--platform=")) {
       const val =
         arg === "--platform" ? argv[++i]?.trim() : arg.slice("--platform=".length).trim();
@@ -1188,6 +1533,94 @@ function runConvertSubcommand(
   return 0;
 }
 
+// ── Subcommand: restore ──────────────────────────────────────────
+
+async function runRestoreSubcommand(
+  argv: readonly string[],
+  deps: CliDeps,
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+): Promise<number> {
+  let explicitDryRun = false;
+  let execute = false;
+  const targets: string[] = [];
+
+  for (const arg of argv) {
+    if (arg === "--dry-run") {
+      explicitDryRun = true;
+    } else if (arg === "--execute") {
+      execute = true;
+    } else if (arg === "--help" || arg === "-h") {
+      stdout("Usage: jfx restore <snapshot-dir> [--dry-run] [--execute]");
+      return 0;
+    } else if (arg.startsWith("-")) {
+      stderr(`Error: Unknown flag for restore: ${arg}`);
+      return 1;
+    } else {
+      targets.push(arg);
+    }
+  }
+
+  if (explicitDryRun && execute) {
+    stderr("Error: Conflicting flags: --dry-run and --execute cannot be combined");
+    return 1;
+  }
+  if (targets.length !== 1) {
+    stderr("Error: restore requires exactly one <snapshot-dir> path");
+    return 1;
+  }
+
+  const dryRun = !execute;
+  const snapshotDir = resolve(targets[0]);
+  const restoreFn = deps.restoreSnapshot ?? restorePreExecutionSnapshot;
+
+  let result: RestoreSnapshotResult;
+  try {
+    result = await restoreFn(snapshotDir, {
+      dryRun,
+      stateRestorer: deps.stateRestorer,
+    });
+  } catch (err) {
+    stderr(`Error: Snapshot restore failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  stdout("=".repeat(60));
+  stdout("  justfixit.AI — JFX Snapshot Restore");
+  stdout("=".repeat(60));
+  stdout(`  Snapshot:       ${result.snapshotId}`);
+  stdout(`  Directory:      ${result.backupDir}`);
+  stdout(`  Platform:       ${result.platform}`);
+  stdout(`  Mode:           ${result.dryRun ? "DRY RUN" : "EXECUTE"}`);
+  stdout(`  Verified files: ${result.verifiedFiles}`);
+  stdout(`  Actions:        ${result.actions.length}`);
+  stdout("=".repeat(60));
+
+  for (const item of result.actions) {
+    const tag = item.executed ? "RESTORED" : "PLANNED";
+    stdout(`  [${tag}] (${item.kind}) ${item.target} -> ${item.action}`);
+  }
+
+  if (result.packageRestorePlan.length > 0) {
+    stdout("");
+    stdout("Package Restore Commands:");
+    for (const plan of result.packageRestorePlan) {
+      const status = plan.executed ? "executed" : "manual";
+      stdout(`  - [${status}] ${plan.commandText}${plan.note ? ` (${plan.note})` : ""}`);
+    }
+  }
+
+  if (result.uncapturableOps.length > 0) {
+    stdout("");
+    stdout("Uncapturable Operations (not reversible by snapshot):");
+    for (const op of result.uncapturableOps) {
+      stdout(`  - [${op.section} #${op.step}] ${op.op} (${op.reason})`);
+    }
+  }
+
+  return 0;
+}
+
 // ── Interactive Confirmation ─────────────────────────────────────
 
 /**
@@ -1278,13 +1711,16 @@ export async function runCli(
     return runKeygenSubcommand(argv.slice(1), stdout, stderr);
   }
   if (argv[0] === "sign") {
-    return runSignSubcommand(argv.slice(1), stdout, stderr);
+    return runSignSubcommand(argv.slice(1), deps, stdout, stderr);
   }
   if (argv[0] === "verify") {
     return runVerifySubcommand(argv.slice(1), deps, stdout, stderr);
   }
   if (argv[0] === "convert") {
     return runConvertSubcommand(argv.slice(1), detectedPlatform, stdout, stderr);
+  }
+  if (argv[0] === "restore") {
+    return runRestoreSubcommand(argv.slice(1), deps, stdout, stderr);
   }
 
   let parsedArgs: ParsedCliArgs;
@@ -1312,9 +1748,12 @@ export async function runCli(
 
   let pkg: JfxPackage;
   try {
+    assertSafeJcsJsonText(raw);
     pkg = JSON.parse(raw) as JfxPackage;
-  } catch {
-    stderr(`Error: Invalid JSON in ${fixturePath}`);
+  } catch (err) {
+    stderr(
+      `Error: Invalid JSON in ${fixturePath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return 1;
   }
 
@@ -1470,6 +1909,7 @@ export async function runCli(
   const interpreter = createInterpreter({
     platform: detectedPlatform,
     executor,
+    createSnapshot: async () => snapshot,
     onStep: (event: StepEvent) => {
       const icon = {
         start: "->",

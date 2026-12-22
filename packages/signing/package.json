@@ -1,6 +1,6 @@
 {
   "name": "@justfixit/signing",
-  "version": "0.1.0",
+  "version": "0.2.0-preview",
   "private": false,
   "type": "module",
   "description": "Sigstore-based package signing and verification for justfixit.AI",

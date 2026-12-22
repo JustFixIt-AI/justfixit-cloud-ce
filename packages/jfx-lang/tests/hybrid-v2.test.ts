@@ -132,4 +132,76 @@ describe("JFX Package Hybrid v2 Dual-Signature Contract (ADR-019 Phase 2)", () =
       false,
     );
   });
+
+  it("enforces vendor != platform signature and key_id independence on v2 dual-slot packages", () => {
+    const fixture = loadGoldenFixture();
+    const platKp = generateHybridKeyPairV2("fix-packages-platform-2026");
+    const vendKp = generateHybridKeyPairV2("fix-packages-vendor-2026");
+    const canonical = computeCanonicalPackageBytes(fixture.jfx_package);
+    const sha384 = computeCanonicalContentHashSha384(fixture.jfx_package);
+    const platEnv = signHybridV2("jfx", canonical, platKp.privateKey);
+    const vendEnv = signHybridV2("jfx", canonical, vendKp.privateKey);
+
+    const dualPkg: JfxPackage = {
+      ...fixture.jfx_package,
+      signatures: {
+        ...fixture.jfx_package.signatures,
+        platform: { signer: "platform.justfixit.ai", signature: "aa".repeat(64) },
+        vendor: { signer: "vendor.example.com", signature: "bb".repeat(64) },
+        content_hash_sha384: sha384,
+        v2: platEnv,
+        v2_vendor: vendEnv,
+      },
+    };
+
+    expect(validatePackage(dualPkg).valid).toBe(true);
+    expect(
+      verifyPackageHybridV2(dualPkg, [platKp.publicKey], [vendKp.publicKey]).valid,
+    ).toBe(true);
+
+    // Same key_id across v2 and v2_vendor -> rejected
+    const sameKeyId: JfxPackage = {
+      ...dualPkg,
+      signatures: {
+        ...dualPkg.signatures,
+        v2_vendor: { ...vendEnv, key_id: platEnv.key_id },
+      },
+    };
+    const rKeyId = verifyPackageHybridV2(
+      sameKeyId,
+      [platKp.publicKey],
+      [vendKp.publicKey],
+    );
+    expect(rKeyId.valid).toBe(false);
+    expect(rKeyId.error).toContain("key_id");
+
+    // Same p384_sig bytes across v2 and v2_vendor -> rejected
+    const sameP384: JfxPackage = {
+      ...dualPkg,
+      signatures: {
+        ...dualPkg.signatures,
+        v2_vendor: { ...vendEnv, p384_sig: platEnv.p384_sig },
+      },
+    };
+    expect(
+      verifyPackageHybridV2(sameP384, [platKp.publicKey], [vendKp.publicKey]).valid,
+    ).toBe(false);
+
+    // Same ml_dsa_87_sig bytes across v2 and v2_vendor -> rejected
+    const sameMlDsa: JfxPackage = {
+      ...dualPkg,
+      signatures: {
+        ...dualPkg.signatures,
+        v2_vendor: { ...vendEnv, ml_dsa_87_sig: platEnv.ml_dsa_87_sig },
+      },
+    };
+    expect(
+      verifyPackageHybridV2(sameMlDsa, [platKp.publicKey], [vendKp.publicKey]).valid,
+    ).toBe(false);
+
+    // Overlapping trusted platform/vendor key lists -> rejected
+    expect(
+      verifyPackageHybridV2(dualPkg, [platKp.publicKey], [platKp.publicKey]).valid,
+    ).toBe(false);
+  });
 });

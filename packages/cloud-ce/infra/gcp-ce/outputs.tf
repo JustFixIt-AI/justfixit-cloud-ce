@@ -5,5 +5,5 @@ output "service_url" {
 
 output "catalog_bucket" {
   value       = google_storage_bucket.catalog.name
-  description = "GCS bucket for hosting your signed catalog.json and .jfx files."
+  description = "GCS bucket for storing your signed catalog.json and .jfx files. The Cloud CE server does not read it; the served catalog is baked into the container image."
 }
