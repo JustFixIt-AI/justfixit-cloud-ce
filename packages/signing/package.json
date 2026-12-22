@@ -17,7 +17,7 @@
   "dependencies": {
     "@justfixit/shared-types": "workspace:*",
     "sigstore": "^5.0.1",
-    "tuf-js": "^3.0.0",
+    "tuf-js": "^6.0.3",
     "@google-cloud/kms": "^6.3.0"
   },
   "devDependencies": {

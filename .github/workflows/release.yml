@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish or update a GitHub Release (requires a v* tag ref)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install standalone pnpm
+        run: npm install -g pnpm@10.34.5
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm build
+
+      - name: Run workspace tests
+        run: pnpm test
+
+      - name: Package release archive and checksums
+        id: package
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME}"
+          if [[ "${REF_TYPE}" != "tag" ]]; then
+            VERSION="snapshot-${GITHUB_SHA::12}"
+          fi
+          ARCHIVE="justfixit-cloud-ce-${VERSION}.tar.gz"
+          OUT_DIR="release-artifacts"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          tar --exclude="./.git" \
+              --exclude="./node_modules" \
+              --exclude="./packages/*/node_modules" \
+              --exclude="./packages/*/*/node_modules" \
+              --exclude="./.venv*" \
+              --exclude="./${OUT_DIR}" \
+              -czf "${OUT_DIR}/${ARCHIVE}" \
+              .
+
+          (cd "${OUT_DIR}" && sha256sum "${ARCHIVE}" > SHA256SUMS.txt)
+          echo "archive=${OUT_DIR}/${ARCHIVE}" >> "${GITHUB_OUTPUT}"
+          echo "checksums=${OUT_DIR}/SHA256SUMS.txt" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksums }}
+
+      - name: Publish or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          CHECKSUMS: ${{ steps.package.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          if [[ "${REF_TYPE}" != "tag" || "${REF_NAME}" != v* ]]; then
+            echo "::error::Publishing a release requires a v* tag ref (got ${REF_TYPE}: ${REF_NAME})."
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          if [[ "${REF_NAME}" == *"-beta"* || "${REF_NAME}" == *"-rc"* || "${REF_NAME}" == *"-alpha"* || "${REF_NAME}" == *"-preview"* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "${REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${REF_NAME}" "${ARCHIVE}" "${CHECKSUMS}" --clobber
+            if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+              gh release edit "${REF_NAME}" "${EXTRA_ARGS[@]}"
+            fi
+          else
+            gh release create "${REF_NAME}" "${ARCHIVE}" "${CHECKSUMS}" \
+              --title "${REF_NAME}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi

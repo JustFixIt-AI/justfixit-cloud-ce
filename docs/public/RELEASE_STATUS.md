@@ -7,13 +7,17 @@ are published at [legal.justfixit.ai](https://legal.justfixit.ai).
 
 ## Public Preview (live) & GA roadmap
 
-- **Source preview live:** `JustFixIt-AI/justfixit-cloud-ce` is published as an
-  Apache-2.0 curated snapshot with fork-safe public CI, automated secret
-  scanning, private-reference checks, and CycloneDX SBOM / third-party notices.
-- **Release tags:** `v0.2.0-preview` is the current preview tag. Check out that
+- **Canonical public-first repository:** `JustFixIt-AI/justfixit-cloud-ce` is
+  the canonical public-first Apache-2.0 repository for JustFixIt Cloud
+  Community Edition and the JustFixIt SDKs, with fork-safe public CI, automated
+  secret scanning, dependency review, attested `v*` releases, and CycloneDX
+  SBOM / third-party notices. See [GOVERNANCE.md](../../GOVERNANCE.md) and
+  [MAINTAINERS.md](../../MAINTAINERS.md).
+- **Release tags:** `v0.3.0-preview` is the current preview tag. Check out that
   tag or build from `main`.
 - **Security note — do not use `v0.1.0`.** The `v0.1.0` tags still exist and
-  carry unsafe defaults that are fixed in `v0.2.0-preview`:
+  carry unsafe defaults that were fixed in `v0.2.0-preview` (and remain fixed in
+  `v0.3.0-preview` and `main`):
   - `justfixit-jfx` `v0.1.0`: the JFX CLI executed packages by default and did
     not verify signatures.
   - `justfixit-mcp` `v0.1.0`: the Streamable HTTP transport had no inbound
@@ -54,5 +58,8 @@ Node 26.8, standalone pnpm 10.34.5; Linux x86_64 verified in CI):
 
 TypeScript package versions in this repository are `0.2.0-preview`; the Python
 SDK reports `0.2.0rc0`, the PEP 440 spelling of the same version. The packages
-are not published to npm or PyPI; install and run from source per
-[SETUP.md](SETUP.md).
+are not yet published to npm or PyPI; install and run from source per
+[SETUP.md](SETUP.md). See [GOVERNANCE.md](../../GOVERNANCE.md),
+[MAINTAINERS.md](../../MAINTAINERS.md), and
+[https://legal.justfixit.ai](https://legal.justfixit.ai) for project governance
+and legal policies.

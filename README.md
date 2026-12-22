@@ -4,12 +4,13 @@ Self-hostable Apache-2.0 Community Edition management server, BYO Ed25519 + Hybr
 catalog signer/verifier CLI, JavaScript/TypeScript & Python SDKs, Docker Compose homelab
 starter, and Bring-Your-Own-GCP Cloud Run Free-Tier template for JustFixIt.AI.
 
-> **Status: source preview.** This repository is a curated snapshot of the
-> JustFixIt source, exported from source commit `5e5db2480818`. Repository
-> history is not published. Packages (`@justfixit/cloud-ce`, `@justfixit/sdk`,
-> `justfixit`) are currently built and installed from source (not yet published
-> to npm or PyPI). See
-> [docs/public/RELEASE_STATUS.md](docs/public/RELEASE_STATUS.md) and
+> **Status: canonical public-first open-source repository.**
+> `JustFixIt-AI/justfixit-cloud-ce` is the canonical public repository for
+> JustFixIt Cloud Community Edition and the JustFixIt SDKs. Packages
+> (`@justfixit/cloud-ce`, `@justfixit/sdk`, `justfixit`) are currently built and
+> installed from source (not yet published to npm or PyPI). See
+> [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md),
+> [docs/public/RELEASE_STATUS.md](docs/public/RELEASE_STATUS.md), and
 > [docs/public/SELF_HOSTING.md](docs/public/SELF_HOSTING.md).
 
 ## Contents
@@ -356,9 +357,9 @@ results = client.search_sync("dns")
 
 ```text
 justfixit-cloud-ce/
-├── README.md, CONTRIBUTING.md
-├── LICENSE, NOTICE, TRADEMARKS.md
-├── THIRD_PARTY_NOTICES.md, sbom.cdx.json, EXPORT_MANIFEST.json
+├── README.md, CONTRIBUTING.md, GOVERNANCE.md, MAINTAINERS.md
+├── LICENSE, LICENSE-CC-BY-SA-4.0, NOTICE, TRADEMARKS.md
+├── THIRD_PARTY_NOTICES.md, sbom.cdx.json
 ├── docs/public/                        shared public guides (SELF_HOSTING, INSTALL, DEVELOP_JFX, …)
 └── packages/
     ├── cloud-ce/                       @justfixit/cloud-ce server, catalog CLI, sample fixes, Docker Compose, GCP CE starter
@@ -374,13 +375,15 @@ justfixit-cloud-ce/
 ## Contributing, security, and license
 
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/public/CONTRIBUTING.md](docs/public/CONTRIBUTING.md). All commits require a [DCO 1.1](https://developercertificate.org/) `Signed-off-by:` trailer (`git commit -s`); no CLA is required.
+- **Governance & Maintainers:** See [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
+- **Legal:** Terms of Service, Privacy Policy, and Legal FAQ are published at [https://legal.justfixit.ai](https://legal.justfixit.ai).
 
 ### Security reporting
 
-Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](https://github.com/JustFixIt-AI/.github/blob/main/SECURITY.md).
+Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
 ### License
 
-Apache License 2.0 — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [TRADEMARKS.md](TRADEMARKS.md). Third-party dependency notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [sbom.cdx.json](sbom.cdx.json).
+Apache License 2.0 for source code — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [TRADEMARKS.md](TRADEMARKS.md). Community JFX fix catalog packages use [CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0); see [docs/public/CATALOG_LICENSE_POLICY.md](docs/public/CATALOG_LICENSE_POLICY.md). Third-party dependency notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [sbom.cdx.json](sbom.cdx.json).
 
 Copyright 2026 JustFixIt.AI LLC.
