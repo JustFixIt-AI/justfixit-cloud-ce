@@ -1,0 +1,42 @@
+services:
+  mirror:
+    build: .
+    container_name: justfixit-mirror
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MIRROR_UPSTREAM_URL: ${MIRROR_UPSTREAM_URL:-https://updates.justfixit.ai}
+      MIRROR_SYNC_INTERVAL_SECONDS: ${MIRROR_SYNC_INTERVAL_SECONDS:-21600}
+      MIRROR_HOST: "0.0.0.0"
+      MIRROR_PORT: "8090"
+      MIRROR_DATA_DIR: /data
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - mirror-data:/data
+
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: justfixit-mirror-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      - mirror
+    environment:
+      MIRROR_DOMAIN: ${MIRROR_DOMAIN:-mirror.example.org}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  mirror-data:
+  caddy-data:
+  caddy-config:
