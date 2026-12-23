@@ -43,6 +43,8 @@ export interface StoredOutcomeRecord {
 }
 
 export interface OutcomeQueryOptions {
+  /** Strict scope: when defined (even empty) only records whose actor equals it exactly are returned. */
+  restrictToActor?: string;
   actor?: string;
   fixId?: string;
   outcome?: string;
@@ -160,7 +162,7 @@ export class OutcomeAuditStore {
     try {
       if (fstatSync(fd).size + Buffer.byteLength(line) > this.maxFileBytes) {
         closeSync(fd);
-        renameSync(this.filePath, `${this.filePath}.1`);
+        renameSync(this.filePath, `${this.filePath}.${Date.now()}`);
         fd = open();
       }
       writeSync(fd, line);
@@ -197,6 +199,7 @@ export class OutcomeAuditStore {
 
     const filtered: StoredOutcomeRecord[] = [];
     for (const r of this.records) {
+      if (options.restrictToActor !== undefined && r.actor !== options.restrictToActor) continue;
       if (actorFilter && r.actor !== actorFilter) continue;
       if (fixFilter && r.fix_id !== fixFilter) continue;
       if (outcomeFilter && r.outcome !== outcomeFilter) continue;

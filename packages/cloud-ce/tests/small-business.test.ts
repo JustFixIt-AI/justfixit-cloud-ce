@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -240,7 +240,7 @@ describe("audit store file cap", () => {
         } as never);
       }
       expect(statSync(join(dir, "outcomes.jsonl")).size).toBeLessThanOrEqual(600);
-      expect(existsSync(join(dir, "outcomes.jsonl.1"))).toBe(true);
+      expect(readdirSync(dir).some((f) => f.startsWith("outcomes.jsonl."))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

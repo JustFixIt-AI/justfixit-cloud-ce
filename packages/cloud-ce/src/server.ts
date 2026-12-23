@@ -704,6 +704,9 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
   const nowFn = options.now ?? (() => Date.now());
   const resolveActor = options.resolveActor;
   const adminActorSet = new Set((options.adminActors ?? []).map((a) => `actor:${a.trim()}`));
+  if (adminActorSet.size > 0 && !(options.apiKeys && Object.keys(options.apiKeys).length > 0)) {
+    throw new Error("adminActors requires per-actor apiKeys");
+  }
 
   const { catalogRootReal, state: catalogState } = loadCatalogRecords(
     options.catalogDir,
@@ -1396,6 +1399,10 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       if (pathname.startsWith("/api/v1/")) {
         const auth = authenticate(req, res);
         if (!auth.ok) return;
+        if (!auth.actor.trim()) {
+          sendJson(res, 401, { error: "Unauthorized", code: "UNAUTHORIZED" });
+          return;
+        }
         authenticatedActor = auth.actor;
       }
 
@@ -1768,7 +1775,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           }
           limit = Number(rawLimit.trim());
         }
-        const perActor = actorKeyPairs.some((p) => p.actor.startsWith("actor:"));
+        const perActor = Boolean(resolveActor) || adminActorSet.size > 0 || actorKeyPairs.some((p) => p.actor.startsWith("actor:"));
         const isAdmin = !perActor || adminActorSet.has(authenticatedActor);
         const requestedActor = url.searchParams.get("actor") ?? undefined;
         if (!isAdmin && requestedActor !== undefined && requestedActor !== authenticatedActor) {
@@ -1779,7 +1786,8 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           return;
         }
         const rows = auditStore.query({
-          actor: isAdmin ? requestedActor : authenticatedActor,
+          actor: isAdmin ? requestedActor : undefined,
+          restrictToActor: isAdmin ? undefined : authenticatedActor,
           fixId: url.searchParams.get("fix_id") ?? undefined,
           outcome: url.searchParams.get("outcome") ?? undefined,
           limit,
