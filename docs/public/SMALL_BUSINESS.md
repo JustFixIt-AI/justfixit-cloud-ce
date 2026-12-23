@@ -114,3 +114,7 @@ curl -H "Authorization: Bearer $CLOUD_CE_API_KEY" \
 ## License
 
 Apache License 2.0.
+
+## Audit access (per-actor keys)
+
+When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only actors listed in `adminActors` can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. `outcomes.jsonl` rotates at 32 MiB into timestamped files that are never deleted automatically; apply your own retention policy.

@@ -176,6 +176,15 @@ export interface CatalogPackageEntry {
   versions: Record<string, CatalogVersionEntry>;
 }
 
+export interface CatalogKillSwitch {
+  revoked_packages: string[];
+}
+
+export interface CatalogRolloutPolicy {
+  ring?: "canary" | "early" | "general";
+  rollout_pct?: number;
+}
+
 export interface StaticCatalog {
   version: 2;
   digest_alg: "sha384";
@@ -184,6 +193,10 @@ export interface StaticCatalog {
   updated_at: string;
   /** RFC 3339 freshness deadline (TUF freeze-attack defense). */
   expires_at: string;
+  /** Optional internal kill switch / revoked package list (`<id>@<version>`). */
+  kill_switch?: CatalogKillSwitch;
+  /** Optional staged canary/early/general rollout policy. */
+  rollout?: CatalogRolloutPolicy;
   packages: Record<string, CatalogPackageEntry>;
 }
 
@@ -218,6 +231,10 @@ export interface BuildCatalogOptions {
   signPackages?: boolean;
   /** Optional clock source returning epoch milliseconds (for deterministic tests). */
   now?: () => number;
+  /** Optional list of revoked `<package_id>@<version>` strings for `kill_switch.revoked_packages`. */
+  revokedPackages?: string[];
+  /** Optional staged rollout policy (`ring` and/or `rollout_pct` 0..100). */
+  rollout?: CatalogRolloutPolicy;
 }
 
 export interface BuildCatalogResult {
@@ -883,6 +900,24 @@ export function buildSignedCatalog(
     sequence,
     updated_at: updatedAt,
     expires_at: expiresAt,
+    ...(options.revokedPackages && options.revokedPackages.length > 0
+      ? {
+          kill_switch: {
+            revoked_packages: [...new Set(options.revokedPackages.map((s) => s.trim()).filter(Boolean))],
+          },
+        }
+      : {}),
+    ...(options.rollout &&
+    (options.rollout.ring !== undefined || options.rollout.rollout_pct !== undefined)
+      ? {
+          rollout: {
+            ...(options.rollout.ring !== undefined ? { ring: options.rollout.ring } : {}),
+            ...(options.rollout.rollout_pct !== undefined
+              ? { rollout_pct: options.rollout.rollout_pct }
+              : {}),
+          },
+        }
+      : {}),
     packages,
   };
 

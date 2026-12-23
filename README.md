@@ -470,6 +470,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/public/CONTRIBUTING.md](docs/publi
 
 Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
+## Small Business & Team Private Repair Hub (OSS-3)
+
+Running JustFixIt.AI for a small business, school, homelab fleet, or MSP? See [`docs/public/SMALL_BUSINESS.md`](docs/public/SMALL_BUSINESS.md) for the 10-minute guide covering:
+- Offline company Ed25519 signing keys & canary rollouts (`--ring canary`, `--rollout-pct`, `--revoke`)
+- Per-technician API keys (`CLOUD_CE_API_KEYS_JSON`) & persistent `0600` JSONL audit logs (`CLOUD_CE_DATA_DIR`)
+- Spreadsheet-safe CSV / JSON audit exports (`GET /api/v1/audit/outcomes?format=csv`)
+- Turnkey Intune / GPO / Jamf / Ansible pinning scripts (`cloud-ce-catalog fleet-policy`)
+
 ## Ephemeral Sandbox PR Test Runners (OSS-6 Roadmap — Help Wanted)
 
 Want to help verify community JFX 1.0 fix PRs across real OS images without handing signing keys or GitHub tokens to volunteer runners? See [`docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md`](docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md) for the 7 non-negotiable security invariants, v1 Ed25519-signed wire schemas (`RunnerIdentityV1`, `SandboxWorkUnitV1`, `SandboxAttestationV1`), and the 4-phase contributor pickup plan (Phase 1 local `jfx sandbox-test` harness is the best starting point).

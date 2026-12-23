@@ -31,7 +31,9 @@ import {
   buildSignedCatalog,
   generateSigningKeypair,
   verifyCatalogDirectory,
+  type CatalogRolloutPolicy,
 } from "./catalog-tools.js";
+import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 
 export interface CatalogCliIo {
   stdout: (line: string) => void;
@@ -40,8 +42,9 @@ export interface CatalogCliIo {
 
 const USAGE = `Usage:
   cloud-ce-catalog keygen --out-dir <dir> [--force]
-  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>]
+  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>] [--ring <canary|early|general>] [--rollout-pct <0..100>] [--revoke <id@ver>]...
   cloud-ce-catalog verify --catalog <dir> --public-key <64-hex-or-file>
+  cloud-ce-catalog fleet-policy --url <https://...> --public-key <64-hex-or-file> [--out-dir <dir>] [--org <name>]
   cloud-ce-catalog --help`;
 
 /** Nearest enclosing directory that holds a `.git` entry, or `undefined`. */
@@ -52,8 +55,12 @@ function findEnclosingGitRepository(dir: string): string | undefined {
   }
 }
 
-function parseFlags(args: string[]): Map<string, string | boolean> {
+function parseFlags(args: string[]): {
+  flags: Map<string, string | boolean>;
+  revokes: string[];
+} {
   const flags = new Map<string, string | boolean>();
+  const revokes: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (token === "--help" || token === "-h") {
@@ -62,6 +69,13 @@ function parseFlags(args: string[]): Map<string, string | boolean> {
       flags.set("force", true);
     } else if (token === "--no-sign-packages") {
       flags.set("no-sign-packages", true);
+    } else if (token === "--revoke") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("--")) {
+        throw new Error(`Missing value for flag --revoke`);
+      }
+      revokes.push(value.trim());
+      i++;
     } else if (
       token === "--out-dir" ||
       token === "--source" ||
@@ -69,8 +83,12 @@ function parseFlags(args: string[]): Map<string, string | boolean> {
       token === "--private-key" ||
       token === "--sequence" ||
       token === "--expires-in-days" ||
+      token === "--ring" ||
+      token === "--rollout-pct" ||
       token === "--catalog" ||
-      token === "--public-key"
+      token === "--public-key" ||
+      token === "--url" ||
+      token === "--org"
     ) {
       const value = args[i + 1];
       if (!value || value.startsWith("--")) {
@@ -82,7 +100,7 @@ function parseFlags(args: string[]): Map<string, string | boolean> {
       throw new Error(`Unknown argument: ${token}`);
     }
   }
-  return flags;
+  return { flags, revokes };
 }
 
 function assertNotSymlinkPath(filePath: string): void {
@@ -138,7 +156,7 @@ export function runCatalogCli(
       return 0;
     }
 
-    const flags = parseFlags(rest);
+    const { flags, revokes } = parseFlags(rest);
     if (flags.get("help") === true) {
       io.stdout(USAGE);
       return 0;
@@ -229,6 +247,26 @@ export function runCatalogCli(
       const expiresInDays = parsePositiveIntFlag("expires-in-days");
       const noSignPackages = flags.get("no-sign-packages") === true;
 
+      let rollout: CatalogRolloutPolicy | undefined;
+      const rawRing = flags.get("ring");
+      if (rawRing !== undefined) {
+        if (typeof rawRing !== "string" || !["canary", "early", "general"].includes(rawRing.trim())) {
+          throw new Error("--ring must be one of: canary, early, general");
+        }
+        rollout = { ...(rollout ?? {}), ring: rawRing.trim() as CatalogRolloutPolicy["ring"] };
+      }
+      const rawPct = flags.get("rollout-pct");
+      if (rawPct !== undefined) {
+        if (typeof rawPct !== "string" || !/^\d+$/.test(rawPct.trim())) {
+          throw new Error("--rollout-pct must be an integer between 0 and 100");
+        }
+        const pct = Number(rawPct.trim());
+        if (!Number.isSafeInteger(pct) || pct < 0 || pct > 100) {
+          throw new Error("--rollout-pct must be an integer between 0 and 100");
+        }
+        rollout = { ...(rollout ?? {}), rollout_pct: pct };
+      }
+
       const result = buildSignedCatalog(
         sourceArg.trim(),
         outArg.trim(),
@@ -237,6 +275,8 @@ export function runCatalogCli(
           ...(sequence !== undefined ? { sequence } : {}),
           ...(expiresInDays !== undefined ? { expiresInDays } : {}),
           ...(noSignPackages ? { signPackages: false } : {}),
+          ...(revokes.length > 0 ? { revokedPackages: revokes } : {}),
+          ...(rollout ? { rollout } : {}),
         },
       );
       io.stdout(
@@ -248,6 +288,45 @@ export function runCatalogCli(
       io.stdout(`  domain: ${JSON.stringify(result.signatureDomain)}`);
       io.stdout(`  signed: ${Boolean(result.ed25519Sig)}`);
       io.stdout(`  packages_signed: ${result.packagesSigned}`);
+      if (revokes.length > 0) {
+        io.stdout(`  revoked_packages: ${revokes.join(", ")}`);
+      }
+      if (rollout) {
+        io.stdout(`  rollout: ${JSON.stringify(rollout)}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "fleet-policy") {
+      const urlArg = flags.get("url");
+      const pubKeyArg = flags.get("public-key");
+      if (
+        typeof urlArg !== "string" ||
+        !urlArg.trim() ||
+        typeof pubKeyArg !== "string" ||
+        !pubKeyArg.trim()
+      ) {
+        throw new Error(
+          "fleet-policy requires --url <https://...> and --public-key <64-hex-or-file>",
+        );
+      }
+      const publicKeyHex = resolvePublicKeyHex(pubKeyArg.trim());
+      const orgName = typeof flags.get("org") === "string" ? (flags.get("org") as string) : undefined;
+      const bundle = buildFleetPolicyBundle({
+        catalogUrl: urlArg.trim(),
+        publicKeyHex,
+        orgName,
+      });
+      const outDirArg = flags.get("out-dir");
+      if (typeof outDirArg === "string" && outDirArg.trim()) {
+        const files = writeFleetPolicyBundle(outDirArg.trim(), bundle);
+        io.stdout(`Generated fleet policy bundle in ${resolve(outDirArg.trim())}:`);
+        for (const f of files) {
+          io.stdout(`  - ${f}`);
+        }
+      } else {
+        io.stdout(bundle.catalogPolicyJson.trimEnd());
+      }
       return 0;
     }
 
