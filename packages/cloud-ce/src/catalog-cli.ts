@@ -19,7 +19,11 @@
 import {
   chmodSync,
   existsSync,
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
+  openSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -33,6 +37,11 @@ import {
   verifyCatalogDirectory,
   type CatalogRolloutPolicy,
 } from "./catalog-tools.js";
+import {
+  validateCommunityTapDescriptor,
+  verifyTapCatalogCompliance,
+  type CommunityTapDescriptor,
+} from "./tap.js";
 import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 
 export interface CatalogCliIo {
@@ -44,6 +53,8 @@ const USAGE = `Usage:
   cloud-ce-catalog keygen --out-dir <dir> [--force]
   cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>] [--ring <canary|early|general>] [--rollout-pct <0..100>] [--revoke <id@ver>]...
   cloud-ce-catalog verify --catalog <dir> --public-key <64-hex-or-file>
+  cloud-ce-catalog tap-init --tap-id <id> --name <label> --url <https://...> --public-key <64-hex-or-file> --namespace <prefix.> [--namespace ...] [--out <file>]
+  cloud-ce-catalog tap-verify --tap <justfixit-tap.json> --catalog <dir>   (publisher self-check: trusts the key in the descriptor; NOT consumer trust verification)
   cloud-ce-catalog fleet-policy --url <https://...> --public-key <64-hex-or-file> [--out-dir <dir>] [--org <name>]
   cloud-ce-catalog --help`;
 
@@ -58,9 +69,11 @@ function findEnclosingGitRepository(dir: string): string | undefined {
 function parseFlags(args: string[]): {
   flags: Map<string, string | boolean>;
   revokes: string[];
+  namespaces: string[];
 } {
   const flags = new Map<string, string | boolean>();
   const revokes: string[] = [];
+  const namespaces: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (token === "--help" || token === "-h") {
@@ -69,6 +82,13 @@ function parseFlags(args: string[]): {
       flags.set("force", true);
     } else if (token === "--no-sign-packages") {
       flags.set("no-sign-packages", true);
+    } else if (token === "--namespace") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("--")) {
+        throw new Error("Missing value for flag --namespace");
+      }
+      namespaces.push(value.trim());
+      i++;
     } else if (token === "--revoke") {
       const value = args[i + 1];
       if (!value || value.startsWith("--")) {
@@ -87,7 +107,10 @@ function parseFlags(args: string[]): {
       token === "--rollout-pct" ||
       token === "--catalog" ||
       token === "--public-key" ||
+      token === "--tap-id" ||
+      token === "--name" ||
       token === "--url" ||
+      token === "--tap" ||
       token === "--org"
     ) {
       const value = args[i + 1];
@@ -100,7 +123,7 @@ function parseFlags(args: string[]): {
       throw new Error(`Unknown argument: ${token}`);
     }
   }
-  return { flags, revokes };
+  return { flags, revokes, namespaces };
 }
 
 function assertNotSymlinkPath(filePath: string): void {
@@ -139,6 +162,27 @@ function resolvePublicKeyHex(rawArg: string): string {
   return content.toLowerCase();
 }
 
+function readTapDescriptorFile(tapPath: string): string {
+  const refuse = () => new Error(`Refusing to read tap descriptor from symlink or invalid file: ${tapPath}`);
+  let fd: number;
+  try {
+    fd = openSync(tapPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch {
+    throw refuse();
+  }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.size > 65536n) throw refuse();
+    // Open first, then confirm the path is still that same non-symlink file
+    // (O_NOFOLLOW is unavailable on Windows, where open follows symlinks).
+    const path = lstatSync(tapPath, { bigint: true });
+    if (path.isSymbolicLink() || path.ino !== opened.ino || path.dev !== opened.dev) throw refuse();
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Execute the `cloud-ce-catalog` CLI and return a process exit code (`0` = ok, `1` = error).
  */
@@ -156,7 +200,7 @@ export function runCatalogCli(
       return 0;
     }
 
-    const { flags, revokes } = parseFlags(rest);
+    const { flags, revokes, namespaces } = parseFlags(rest);
     if (flags.get("help") === true) {
       io.stdout(USAGE);
       return 0;
@@ -352,6 +396,62 @@ export function runCatalogCli(
       );
       io.stdout(`  catalog_sha384: ${verified.catalogSha384}`);
       io.stdout(`  signature_verified: ${verified.verifiedSignature}`);
+      return 0;
+    }
+
+    if (cmd === "tap-init") {
+      const tapId = flags.get("tap-id");
+      const name = flags.get("name");
+      const url = flags.get("url");
+      const pubKeyArg = flags.get("public-key");
+      if (
+        typeof tapId !== "string" ||
+        typeof name !== "string" ||
+        typeof url !== "string" ||
+        typeof pubKeyArg !== "string" ||
+        namespaces.length === 0
+      ) {
+        throw new Error(
+          "tap-init requires --tap-id, --name, --url, --public-key, and at least one --namespace",
+        );
+      }
+      const descriptor = validateCommunityTapDescriptor({
+        tap_id: tapId,
+        display_name: name,
+        catalog_url: url,
+        public_key: resolvePublicKeyHex(pubKeyArg),
+        allowed_namespace_prefixes: namespaces,
+      });
+      const outArg = flags.get("out");
+      const jsonText = `${JSON.stringify(descriptor, null, 2)}\n`;
+      if (typeof outArg === "string" && outArg.trim()) {
+        const outPath = resolve(outArg.trim());
+        assertNotSymlinkPath(outPath);
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, jsonText, "utf8");
+        io.stdout(`Wrote tap descriptor -> ${outPath}`);
+      } else {
+        io.stdout(jsonText.trimEnd());
+      }
+      return 0;
+    }
+
+    if (cmd === "tap-verify") {
+      const tapArg = flags.get("tap");
+      const catalogArg = flags.get("catalog");
+      if (typeof tapArg !== "string" || typeof catalogArg !== "string") {
+        throw new Error("tap-verify requires --tap <justfixit-tap.json> and --catalog <dir>");
+      }
+      const tapPath = resolve(tapArg.trim());
+      const descriptor = JSON.parse(readTapDescriptorFile(tapPath)) as CommunityTapDescriptor;
+      const result = verifyTapCatalogCompliance(descriptor, catalogArg.trim());
+      io.stdout(
+        `Verified community tap '${result.descriptor.tap_id}' (${result.packageCount} package(s), namespaces: ${result.descriptor.allowed_namespace_prefixes.join(", ")})`,
+      );
+      io.stdout(`  catalog_sha384: ${result.verifiedCatalog.catalogSha384}`);
+      io.stdout(
+        "  note: publisher self-check only; the key was read from the descriptor beside the catalog. Consumers must pin the key out-of-band in catalog-policy.json.",
+      );
       return 0;
     }
 

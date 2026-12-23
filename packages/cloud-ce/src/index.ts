@@ -69,6 +69,15 @@ export {
   type VerifiedCatalogResult,
   type VerifyCatalogOptions,
 } from "./catalog-tools.js";
+export {
+  MAX_COMMUNITY_TAPS,
+  RESERVED_OFFICIAL_PREFIX,
+  RESERVED_VENDOR_LABELS,
+  validateCommunityTapDescriptor,
+  verifyTapCatalogCompliance,
+  type CommunityTapDescriptor,
+  type TapComplianceResult,
+} from "./tap.js";
 
 /** Default bind host for Cloud CE: loopback-only (`127.0.0.1`) so it never exposes on all interfaces unexpectedly. */
 export const DEFAULT_CLOUD_CE_HOST = "127.0.0.1";

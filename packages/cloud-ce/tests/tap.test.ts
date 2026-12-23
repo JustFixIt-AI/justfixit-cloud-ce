@@ -1,0 +1,283 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildSignedCatalog,
+  generateSigningKeypair,
+  RESERVED_VENDOR_LABELS,
+  validateCommunityTapDescriptor,
+  verifyTapCatalogCompliance,
+} from "../src/index.js";
+import { runCatalogCli } from "../src/catalog-cli.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeSamplePkg(dir: string, packageId: string): void {
+  writeFileSync(
+    join(dir, `${packageId}.jfx`),
+    JSON.stringify({
+      jfx_version: "1.0",
+      package_id: packageId,
+      version: "1.0.0",
+      metadata: {
+        name: "Homelab Sample Fix",
+        description: "Sample read-only tap check.",
+        author: "Homelab Group",
+        platform: ["linux"],
+        category: "other",
+        risk_level: "low",
+        estimated_time_minutes: 1,
+        requires_reboot: false,
+        tags: ["homelab"],
+      },
+      diagnostics: { detection_rules: [], applies_when: "ALL" },
+      prerequisites: [],
+      execution: { steps: [{ step: 1, op: "GET_OS_VERSION → $os", on_fail: "ABORT" }] },
+      rollback: { steps: [{ step: 1, op: "LOG 'read-only'", on_fail: "CONTINUE" }] },
+      verification: { success_criteria: [] },
+      signatures: { content_hash: `sha256:${"0".repeat(64)}` },
+    }),
+    "utf8",
+  );
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("OSS-4 Opt-In Community Catalog Taps", () => {
+  it("validates valid descriptors and rejects reserved IDs, official namespace squatting, and non-HTTPS URLs", () => {
+    const kp = generateSigningKeypair();
+    const ok = validateCommunityTapDescriptor({
+      tap_id: "homelab-fixes",
+      display_name: "Homelab Community Fixes",
+      catalog_url: "https://homelab-fixes.example.org/",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    });
+    expect(ok.catalog_url).toBe("https://homelab-fixes.example.org");
+    expect(ok.schema_version).toBe(1);
+    expect(ok.enabled).toBe(true);
+
+    expect(() =>
+      validateCommunityTapDescriptor({ ...ok, tap_id: "official" }),
+    ).toThrow(/Reserved tap_id/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...ok, allowed_namespace_prefixes: ["com.justfixit."] }),
+    ).toThrow(/official namespace/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...ok, allowed_namespace_prefixes: ["com."] }),
+    ).toThrow(/two reverse-DNS labels/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...ok, allowed_namespace_prefixes: ["com.justfixit.sub."] }),
+    ).toThrow(/official namespace/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...ok, catalog_url: "http://homelab-fixes.example.org" }),
+    ).toThrow(/https/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...ok, catalog_url: "https://u:p@homelab-fixes.example.org" }),
+    ).toThrow(/credentials/);
+  });
+
+  it("rejects catalog_url hosts that are private, loopback, link-local, metadata, or IPv4-mapped forms", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab Community Fixes",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    const bad = [
+      "https://10.0.0.5",
+      "https://172.16.4.1",
+      "https://172.31.255.255",
+      "https://192.168.1.10",
+      "https://127.0.0.1",
+      "https://127.1",
+      "https://2130706433",
+      "https://0x7f.0.0.1",
+      "https://169.254.169.254/latest",
+      "https://0.0.0.0",
+      "https://100.100.100.200",
+      "https://[::1]",
+      "https://[::]",
+      "https://[fe80::1]",
+      "https://[fd00::1]",
+      "https://[fc00::1]",
+      "https://[::ffff:169.254.169.254]",
+      "https://[::ffff:a9fe:a9fe]",
+      "https://[::ffff:10.0.0.1]",
+      "https://[::ffff:7f00:1]",
+      "https://[64:ff9b::a9fe:a9fe]",
+      "https://localhost",
+      "https://foo.localhost",
+      "https://metadata.google.internal",
+      "https://metadata.google.internal.",
+      "https://printer.local",
+    ];
+    for (const catalog_url of bad) {
+      expect(() => validateCommunityTapDescriptor({ ...base, catalog_url }), catalog_url).toThrow(
+        /non-public address/,
+      );
+    }
+    for (const catalog_url of [
+      "https://homelab-fixes.example.org",
+      "https://8.8.8.8",
+      "https://172.32.0.1",
+      "https://[2606:4700:4700::1111]",
+      "https://[::ffff:8.8.8.8]",
+    ]) {
+      expect(() => validateCommunityTapDescriptor({ ...base, catalog_url }), catalog_url).not.toThrow();
+    }
+    // Existing dev exception still works: plain http loopback only with the explicit option.
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, catalog_url: "http://127.0.0.1:8080" }),
+    ).toThrow(/https/);
+    expect(
+      validateCommunityTapDescriptor(
+        { ...base, catalog_url: "http://127.0.0.1:8080" },
+        { allowDevHttpLoopback: true },
+      ).catalog_url,
+    ).toBe("http://127.0.0.1:8080");
+    expect(
+      validateCommunityTapDescriptor(
+        { ...base, catalog_url: "http://localhost:8080" },
+        { allowDevHttpLoopback: true },
+      ).catalog_url,
+    ).toBe("http://localhost:8080");
+    expect(() =>
+      validateCommunityTapDescriptor(
+        { ...base, catalog_url: "http://10.0.0.5" },
+        { allowDevHttpLoopback: true },
+      ),
+    ).toThrow(/https/);
+  });
+
+  it("rejects namespace prefixes that claim reserved vendor namespaces", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab Community Fixes",
+      catalog_url: "https://homelab-fixes.example.org",
+      public_key: kp.publicKeyHex,
+    };
+    for (const vendor of RESERVED_VENDOR_LABELS) {
+      for (const prefix of [`com.${vendor}.`, `org.${vendor}.tools.`]) {
+        expect(() =>
+          validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: [prefix] }),
+        ).toThrow(/reserved vendor|official namespace/);
+      }
+    }
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["com.microsoft."] }),
+    ).toThrow(/reserved vendor/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["com.mojang."] }),
+    ).toThrow(/reserved vendor/);
+    expect(
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["org.homelab."] })
+        .allowed_namespace_prefixes,
+    ).toEqual(["org.homelab."]);
+  });
+
+  it("verifies signed tap catalogs inside declared namespace and rejects out-of-namespace packages", () => {
+    const kp = generateSigningKeypair();
+    const srcOk = makeTempDir("jfi-tap-src-ok-");
+    const catOk = makeTempDir("jfi-tap-cat-ok-");
+    writeSamplePkg(srcOk, "org.homelab.nas-check");
+    buildSignedCatalog(srcOk, catOk, kp.privateKeyPem);
+
+    const desc = validateCommunityTapDescriptor({
+      tap_id: "homelab-fixes",
+      display_name: "Homelab Fixes",
+      catalog_url: "https://homelab-fixes.example.org",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    });
+    const res = verifyTapCatalogCompliance(desc, catOk);
+    expect(res.packageCount).toBe(1);
+
+    // Out-of-namespace package MUST fail closed
+    const srcBad = makeTempDir("jfi-tap-src-bad-");
+    const catBad = makeTempDir("jfi-tap-cat-bad-");
+    writeSamplePkg(srcBad, "org.other.unauthorized-fix");
+    buildSignedCatalog(srcBad, catBad, kp.privateKeyPem);
+    expect(() => verifyTapCatalogCompliance(desc, catBad)).toThrow(/outside allowed_namespace_prefixes/);
+
+    // CLI tap-init + tap-verify roundtrip
+    const outDir = makeTempDir("jfi-tap-cli-");
+    const tapPath = join(outDir, "justfixit-tap.json");
+    const errInit: string[] = [];
+    const codeInit = runCatalogCli(
+      [
+        "tap-init",
+        "--tap-id",
+        "homelab-fixes",
+        "--name",
+        "Homelab Fixes",
+        "--url",
+        "https://homelab-fixes.example.org",
+        "--public-key",
+        kp.publicKeyHex,
+        "--namespace",
+        "org.homelab.",
+        "--out",
+        tapPath,
+      ],
+      { stdout: () => {}, stderr: (l) => errInit.push(l) },
+    );
+    expect(codeInit, errInit.join("\n")).toBe(0);
+    expect(JSON.parse(readFileSync(tapPath, "utf8")).tap_id).toBe("homelab-fixes");
+
+    const errVerify: string[] = [];
+    const codeVerify = runCatalogCli(
+      ["tap-verify", "--tap", tapPath, "--catalog", catOk],
+      { stdout: () => {}, stderr: (l) => errVerify.push(l) },
+    );
+    expect(codeVerify, errVerify.join("\n")).toBe(0);
+  });
+  it("trims catalog_url trailing slashes in linear time on hostile input", () => {
+    const kp = generateSigningKeypair();
+    const started = Date.now();
+    try {
+      validateCommunityTapDescriptor({
+        tap_id: "homelab-fixes",
+        display_name: "Homelab Community Fixes",
+        catalog_url: `https://homelab-fixes.example.org/${"/".repeat(200_000)}x`,
+        public_key: kp.publicKeyHex,
+        allowed_namespace_prefixes: ["org.homelab."],
+      });
+    } catch {
+      // rejection is fine; only the running time matters here
+    }
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it("tap-verify refuses symlinked and oversized tap descriptors", () => {
+    const dir = makeTempDir("jfi-tap-refuse-");
+    const real = join(dir, "real.json");
+    writeFileSync(real, "{}");
+    const link = join(dir, "link.json");
+    symlinkSync(real, link);
+    const big = join(dir, "big.json");
+    writeFileSync(big, " ".repeat(70_000));
+    for (const target of [link, big]) {
+      const err: string[] = [];
+      const code = runCatalogCli(["tap-verify", "--tap", target, "--catalog", dir], {
+        stdout: () => {},
+        stderr: (l) => err.push(l),
+      });
+      expect(code).not.toBe(0);
+      expect(err.join("\n")).toMatch(/Refusing to read tap descriptor/);
+    }
+  });
+});
