@@ -191,6 +191,7 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     // fleet-policy CLI
     expect(() => validateFleetCatalogUrl("http://fixes.corp.local")).toThrow(/https/i);
     expect(() => validateFleetCatalogUrl("https://user:pass@fixes.corp.com")).toThrow(/credential/i);
+    expect(validateFleetCatalogUrl("https://fixes.corp.com/catalog///")).toBe("https://fixes.corp.com/catalog");
     expect(validateFleetCatalogUrl("https://fixes.corp.com/")).toBe("https://fixes.corp.com");
 
     const bundle = buildFleetPolicyBundle({
@@ -226,6 +227,13 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
 });
 
 describe("audit store file cap", () => {
+  it("trims trailing slashes in linear time on hostile URLs", () => {
+    const hostile = `https://fixes.corp.com/${"/".repeat(200_000)}x`;
+    const started = Date.now();
+    validateFleetCatalogUrl(hostile);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
   it("rotates outcomes.jsonl instead of growing without bound", () => {
     const dir = mkdtempSync(join(tmpdir(), "audit-cap-"));
     try {
