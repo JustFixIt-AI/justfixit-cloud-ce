@@ -19,8 +19,16 @@ cd packages/cloud-ce
 docker compose --profile ollama up -d
 ```
 
-The `jfx_` prefix matters: `justfixit-mcp` and the agent refuse an API key that
-does not start with `jfx_`, so use the same `jfx_` + random hex recipe everywhere.
+The `jfx_` prefix matters: `justfixit-mcp` requires API keys to start with
+`jfx_` (`justfixit-agent` and `cloud-ce` accept any key of at least 16
+characters with at least 8 distinct characters), so use the same `jfx_` + random
+hex recipe everywhere for compatibility with all clients.
+
+For multi-actor deployments, you can set `CLOUD_CE_API_KEYS_JSON` (mapping actor
+IDs to distinct API keys) instead of `CLOUD_CE_API_KEY`. To verify Hybrid PQC v2
+catalog signatures (`catalog.json.sig.v2.json`), pass
+`CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON`. Both variables are forwarded by
+`packages/cloud-ce/docker-compose.yml`.
 
 Verify health:
 
@@ -29,6 +37,14 @@ curl -s http://127.0.0.1:8080/health
 ```
 
 ## Option 2: Bring-Your-Own Google Cloud (Cloud Run Free-Tier)
+
+**Prerequisites (for Option 2 and `catalog-cli.js` below):** From the
+repository root, install dependencies and build the workspace packages first so
+`packages/cloud-ce/dist/catalog-cli.js` exists:
+
+```bash
+pnpm install --frozen-lockfile && pnpm build
+```
 
 Deploy `justfixit-cloud-ce` into **your own** Google Cloud project with `min_instance_count = 0` (`$0` at idle) and `max_instances = 1` (single instance preserves in-memory single-use confirmation tokens):
 

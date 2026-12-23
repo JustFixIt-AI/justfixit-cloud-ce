@@ -473,6 +473,21 @@ Never open a public issue for a vulnerability. Use GitHub Private Vulnerability 
 ## Ephemeral Sandbox PR Test Runners (OSS-6 Roadmap — Help Wanted)
 
 Want to help verify community JFX 1.0 fix PRs across real OS images without handing signing keys or GitHub tokens to volunteer runners? See [`docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md`](docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md) for the 7 non-negotiable security invariants, v1 Ed25519-signed wire schemas (`RunnerIdentityV1`, `SandboxWorkUnitV1`, `SandboxAttestationV1`), and the 4-phase contributor pickup plan (Phase 1 local `jfx sandbox-test` harness is the best starting point).
+
+## Run an Independent Transparency Witness (OSS-5)
+
+Independently audit JustFixIt.AI signed catalog releases, detect split-view/equivocation, rollbacks, alias parity drift, mirror divergence, and catalog expiry using [`packages/witness-node/`](packages/witness-node/README.md) (`@justfixit/witness-node`, Apache-2.0, zero runtime dependencies):
+
+```bash
+cd packages/witness-node
+docker compose up -d --build
+# or run one-shot verification via Node.js 22+:
+node dist/cli.js once \
+  --primary https://updates.justfixit.ai \
+  --manifest-alias https://justfixit.ai/downloads/manifest.json \
+  --log ./witness-log.jsonl
+```
+
 ## Run a Volunteer Mirror Node (OSS-1)
 
 Want to help JustFixIt.AI without running a full Cloud CE server or holding any keys? [`packages/mirror-node/`](packages/mirror-node/README.md) ships a **zero-trust, zero-runtime-dependency** signed read-only catalog mirror (~2.4 MB for the live 320-package catalog):

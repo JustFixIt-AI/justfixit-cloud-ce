@@ -1,0 +1,23 @@
+services:
+  witness:
+    build: .
+    container_name: justfixit-witness
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      WITNESS_PRIMARY_URL: ${WITNESS_PRIMARY_URL:-https://updates.justfixit.ai}
+      WITNESS_MANIFEST_ALIAS_URL: ${WITNESS_MANIFEST_ALIAS_URL:-https://justfixit.ai/downloads/manifest.json}
+      WITNESS_MIRROR_URLS: ${WITNESS_MIRROR_URLS:-}
+      WITNESS_LOG_PATH: /data/witness-log.jsonl
+      WITNESS_INTERVAL_SECONDS: ${WITNESS_INTERVAL_SECONDS:-3600}
+      WITNESS_EXPIRY_WARN_DAYS: ${WITNESS_EXPIRY_WARN_DAYS:-30}
+      WITNESS_WEBHOOK_URL: ${WITNESS_WEBHOOK_URL:-}
+    volumes:
+      - witness-data:/data
+
+volumes:
+  witness-data:

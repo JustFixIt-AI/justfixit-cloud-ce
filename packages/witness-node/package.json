@@ -1,0 +1,36 @@
+{
+  "name": "@justfixit/witness-node",
+  "version": "0.1.0",
+  "description": "Zero-trust, zero-dependency independent transparency witness and parity watchdog for JustFixIt.AI signed catalogs (OSS-5 / ADR-033).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "justfixit-witness": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "Dockerfile",
+    "docker-compose.yml"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "node --experimental-strip-types --test tests/witness-node.test.ts",
+    "start": "node dist/cli.js watch"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
