@@ -1,0 +1,37 @@
+{
+  "name": "@justfixit/mirror-node",
+  "version": "0.1.0",
+  "description": "Zero-trust, zero-dependency signed read-only catalog and release mirror node for JustFixIt.AI (OSS-1 / ADR-029).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "justfixit-mirror": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "Dockerfile",
+    "docker-compose.yml",
+    "Caddyfile"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "node --experimental-strip-types --test tests/mirror-node.test.ts",
+    "start": "node dist/cli.js serve"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

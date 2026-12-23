@@ -1,6 +1,8 @@
 # Ephemeral Sandbox PR Test Runners — Roadmap & RFC (`OSS-6`)
 
-> **Status:** Open RFC / Help Wanted — no VM runner infrastructure is live yet. Pick up any phase below!
+> **Status:** Open RFC / Help Wanted — no VM runner infrastructure is live yet. Pick up any phase below by commenting on [`JustFixIt-AI/justfixit-cloud-ce#26`](https://github.com/JustFixIt-AI/justfixit-cloud-ce/issues/26)!
+
+*Part of the [OSS Volunteer & Operator Guides](OSS_ECOSYSTEM_GUIDES.md).*
 
 Today, community JFX 1.0 fix pull requests run fork-safe static and schema validation (`contents: read` only, dual TypeScript/Rust validation). Static checks catch syntax errors, denied operations, and missing rollback blocks — **but they cannot prove that a fix works and cleanly rolls back on a real OS.**
 
@@ -146,7 +148,7 @@ Allowed `verdict` values: `"pass"`, `"fail"`, `"inconclusive"`, `"timeout"`, `"e
 
 ## How to Pick Up a Phase
 
-1. **Claim a phase** by commenting on the `RFC / Roadmap (OSS-6): Ephemeral Sandbox PR Test Runners (Help Wanted)` issue in `JustFixIt-AI/justfixit-cloud-ce`.
+1. **Claim a phase** by commenting on [`JustFixIt-AI/justfixit-cloud-ce#26`](https://github.com/JustFixIt-AI/justfixit-cloud-ce/issues/26) (`RFC / Roadmap (OSS-6): Ephemeral Sandbox PR Test Runners (Help Wanted)`).
 2. **Start small:** A single PR implementing the Phase 1 schema types + mock driver + one hypervisor backend (e.g., QEMU+KVM or Windows Sandbox) is ideal.
 3. **Keep PRs fork-safe & DCO-signed:** Use `git commit -s` (DCO 1.1), include offline unit tests, and never commit keys, tokens, or personal paths.
 4. **Preserve the trust boundary:** No runner code path may require official signing keys, GitHub write tokens, or live network egress during fix execution.
