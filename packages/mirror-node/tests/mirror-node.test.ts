@@ -407,6 +407,12 @@ test("fail-closed: a vanished pointer and a corrupt status file are rejected", a
     await syncMirrorOnce(opts);
     servePointer = false;
     await assert.rejects(() => syncMirrorOnce(opts), /pointer\.json disappeared/);
+    // Legacy status file without has_pointer, but a pointer already on disk: still fail closed.
+    const statusPath = join(dataDir, "mirror-status.json");
+    const legacy = JSON.parse(readFileSync(statusPath, "utf8")) as Record<string, unknown>;
+    delete legacy.has_pointer;
+    writeFileSync(statusPath, JSON.stringify(legacy));
+    await assert.rejects(() => syncMirrorOnce(opts), /pointer\.json disappeared/);
     servePointer = true;
     writeFileSync(join(dataDir, "mirror-status.json"), "{not json");
     await assert.rejects(() => syncMirrorOnce(opts), /mirror-status\.json is corrupt/);

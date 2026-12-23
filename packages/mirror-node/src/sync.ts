@@ -283,7 +283,8 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
       throw new Error(`pointer.json fetch returned HTTP ${ptrRes.status} (fail-closed)`);
     }
   }
-  if (!pointerBytes && previous?.has_pointer) {
+  const hadPointer = Boolean(previous?.has_pointer) || existsSync(join(dataDir, "catalog", "current", "pointer.json"));
+  if (!pointerBytes && hadPointer) {
     throw new Error("pointer.json disappeared upstream after a previous sync had one (fail-closed)");
   }
 
