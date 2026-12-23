@@ -23,12 +23,16 @@ services:
       CLOUD_CE_API_KEY: "${CLOUD_CE_API_KEY:?Set CLOUD_CE_API_KEY (>= 16 chars) before starting}"
       CLOUD_CE_CONFIRMATION_SECRET: "${CLOUD_CE_CONFIRMATION_SECRET:?Set CLOUD_CE_CONFIRMATION_SECRET (>= 32 bytes) before starting}"
       CLOUD_CE_CATALOG_DIR: "/data/catalog"
+      CLOUD_CE_DATA_DIR: "/data/state"
       CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: "${CLOUD_CE_CATALOG_PUBLIC_KEY_HEX:-}"
+      CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON: "${CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON:-}"
+      CLOUD_CE_API_KEYS_JSON: "${CLOUD_CE_API_KEYS_JSON:-}"
       CLOUD_CE_ALLOW_UNSIGNED_CATALOG: "${CLOUD_CE_ALLOW_UNSIGNED_CATALOG:-false}"
       OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen3-coder:30b}"
     volumes:
       - ./catalog:/data/catalog:ro
+      - cloud_ce_state:/data/state
     restart: unless-stopped
 
   ollama:
@@ -41,4 +45,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  cloud_ce_state:
   ollama_data:

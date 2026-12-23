@@ -456,6 +456,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/public/CONTRIBUTING.md](docs/publi
 
 Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
+## Small Business & Team Private Repair Hub (OSS-3)
+
+Running JustFixIt.AI for a small business, school, homelab fleet, or MSP? See [`docs/public/SMALL_BUSINESS.md`](docs/public/SMALL_BUSINESS.md) for the 10-minute guide covering:
+- Offline company Ed25519 signing keys & canary rollouts (`--ring canary`, `--rollout-pct`, `--revoke`)
+- Per-technician API keys (`CLOUD_CE_API_KEYS_JSON`) & persistent `0600` JSONL audit logs (`CLOUD_CE_DATA_DIR`)
+- Spreadsheet-safe CSV / JSON audit exports (`GET /api/v1/audit/outcomes?format=csv`)
+- Turnkey Intune / GPO / Jamf / Ansible pinning scripts (`cloud-ce-catalog fleet-policy`)
+
 ### Published Licenses & Governance
 
 | Document / Resource | Purpose |

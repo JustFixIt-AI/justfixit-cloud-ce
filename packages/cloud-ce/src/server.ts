@@ -48,6 +48,7 @@ import {
 } from "node:http";
 import { join, resolve } from "node:path";
 import { getOperation } from "@justfixit/jfx-lang";
+import { OutcomeAuditStore, type StoredOutcomeRecord } from "./audit-store.js";
 import {
   computeArtifactSha384,
   isSafeCatalogSegment,
@@ -146,17 +147,14 @@ export interface CloudCeOptions {
   now?: () => number;
   /** Optional server-side actor identity resolver (never read untrusted client headers without verification). */
   resolveActor?: (req: IncomingMessage, defaultActor: string) => string;
+  /**
+   * Optional directory for persistent `0600` JSONL audit logging (`outcomes.jsonl`,
+   * `CLOUD_CE_DATA_DIR`, OSS-3 / ADR-031). When omitted, outcomes remain in memory only.
+   */
+  dataDir?: string;
 }
 
-interface StoredOutcome {
-  execution_id: string;
-  fix_id: string;
-  problem_id?: string;
-  outcome: "success" | "failure" | "partial" | "rollback" | "timeout" | "skipped";
-  health_delta: number;
-  execution_time_seconds?: number;
-  recorded_at: string;
-}
+type StoredOutcome = StoredOutcomeRecord;
 
 interface LoadedPackageRecord {
   package_id: string;
@@ -721,7 +719,10 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
 
   const issuedApprovals = new Map<string, ServerApprovalRecord>();
   const consumedNonces = new Map<string, number>();
-  const outcomes: StoredOutcome[] = [];
+  const auditStore = new OutcomeAuditStore({
+    dataDir: options.dataDir,
+    maxRecords: MAX_OUTCOMES,
+  });
 
   function pruneConfirmationState(now: number): void {
     for (const [nonce, rec] of issuedApprovals) {
@@ -899,6 +900,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       catalog_verified: catalogVerified,
       anonymous_access: actorKeyPairs.length === 0 && allowAnonymous,
       llm_mode: ollamaBaseUrl ? "ollama" : "catalog-only",
+      audit_storage: auditStore.isPersistent ? "persistent" : "memory",
     };
   }
 
@@ -1172,7 +1174,16 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       }
 
       if (method === "GET" && pathname === "/") {
-        const successCount = outcomes.filter((o) => o.outcome === "success").length;
+        const allOutcomes = auditStore.all();
+        const successCount = allOutcomes.filter((o) => o.outcome === "success").length;
+        const recentRows = allOutcomes
+          .slice(-10)
+          .reverse()
+          .map(
+            (o) =>
+              `<tr><td>${escapeHtml(o.recorded_at)}</td><td>${escapeHtml(o.actor ?? "-")}</td><td>${escapeHtml(o.fix_id.slice(0, 32))}</td><td>${escapeHtml(o.outcome)}</td></tr>`,
+          )
+          .join("");
         const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -1186,8 +1197,11 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     <ul>
       <li>Loaded catalog packages: <strong>${escapeHtml(String(records.length))}</strong> (signature verified: <strong>${escapeHtml(String(catalogVerified))}</strong>)</li>
       <li>LLM mode: <strong>${escapeHtml(ollamaBaseUrl ? `ollama (${ollamaModel})` : "catalog-only")}</strong></li>
-      <li>Recorded outcomes: <strong>${escapeHtml(String(outcomes.length))}</strong> (${escapeHtml(String(successCount))} succeeded)</li>
+      <li>Audit storage: <strong>${escapeHtml(auditStore.isPersistent ? "persistent (outcomes.jsonl)" : "in-memory")}</strong> (actors: <strong>${escapeHtml(String(auditStore.distinctActors()))}</strong>)</li>
+      <li>Recorded outcomes: <strong>${escapeHtml(String(allOutcomes.length))}</strong> (${escapeHtml(String(successCount))} succeeded)</li>
     </ul>
+    <h2>Recent Outcomes</h2>
+    ${recentRows ? `<table><thead><tr><th>Time</th><th>Actor</th><th>Fix</th><th>Outcome</th></tr></thead><tbody>${recentRows}</tbody></table>` : "<p>No outcomes recorded yet.</p>"}
     <h2>Endpoints</h2>
     <ul>
       <li><code>GET /health</code></li>
@@ -1203,6 +1217,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       <li><code>GET /api/v1/health</code></li>
       <li><code>POST /api/v1/auth/verify</code></li>
       <li><code>POST /api/v1/outcomes</code></li>
+      <li><code>GET /api/v1/audit/outcomes?format=json|csv</code></li>
     </ul>
   </main>
 </body>
@@ -1630,12 +1645,12 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           return;
         }
 
-        if (outcomes.length >= MAX_OUTCOMES) outcomes.shift();
         const stored: StoredOutcome = {
           execution_id: executionId,
           fix_id: fixId,
           outcome: outcome as StoredOutcome["outcome"],
           health_delta: healthDelta,
+          ...(authenticatedActor ? { actor: authenticatedActor } : {}),
           recorded_at: new Date(nowFn()).toISOString(),
         };
         if (typeof rawProblemId === "string") {
@@ -1644,7 +1659,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         if (typeof execTime === "number") {
           stored.execution_time_seconds = execTime;
         }
-        outcomes.push(stored);
+        auditStore.append(stored);
         sendJson(res, 200, { acknowledged: true });
         return;
       }
@@ -1705,14 +1720,14 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
 
         const mappedOutcome = outcomeCode as StoredOutcome["outcome"];
 
-        if (outcomes.length >= MAX_OUTCOMES) outcomes.shift();
-        outcomes.push({
+        auditStore.append({
           execution_id: cleanInstallId,
           fix_id: fixPackageHash,
           problem_id: problemSignatureHash,
           outcome: mappedOutcome,
           health_delta: healthDeltaScore,
           execution_time_seconds: durationMs / 1000,
+          ...(authenticatedActor ? { actor: authenticatedActor } : {}),
           recorded_at: new Date(nowFn()).toISOString(),
         });
         sendJson(res, 200, { recorded: true });
@@ -1720,22 +1735,58 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       }
 
       if (method === "GET" && pathname === "/api/v1/outcomes/summary") {
-        const counts: {
-          success: number;
-          failure: number;
-          partial: number;
-          rollback: number;
-          timeout?: number;
-          skipped?: number;
-        } = { success: 0, failure: 0, partial: 0, rollback: 0 };
-        for (const o of outcomes) {
-          if (o.outcome === "timeout" || o.outcome === "skipped") {
-            counts[o.outcome] = (counts[o.outcome] ?? 0) + 1;
-          } else {
-            counts[o.outcome]++;
-          }
+        sendJson(res, 200, {
+          total: auditStore.size,
+          counts: auditStore.summaryCounts(),
+        });
+        return;
+      }
+
+      // Small Business / Team persistent audit trail & CSV export (OSS-3 / ADR-031)
+      if (method === "GET" && pathname === "/api/v1/audit/outcomes") {
+        const format = (url.searchParams.get("format") ?? "json").trim().toLowerCase();
+        if (format !== "json" && format !== "csv") {
+          sendJson(res, 400, {
+            error: "Invalid format (expected json or csv)",
+            code: "AUDIT_BAD_FORMAT",
+          });
+          return;
         }
-        sendJson(res, 200, { total: outcomes.length, counts });
+        const rawLimit = url.searchParams.get("limit");
+        let limit: number | undefined;
+        if (rawLimit !== null && rawLimit.trim() !== "") {
+          if (!/^[1-9]\d*$/.test(rawLimit.trim())) {
+            sendJson(res, 400, {
+              error: "Invalid limit (expected positive integer)",
+              code: "AUDIT_BAD_LIMIT",
+            });
+            return;
+          }
+          limit = Number(rawLimit.trim());
+        }
+        const rows = auditStore.query({
+          actor: url.searchParams.get("actor") ?? undefined,
+          fixId: url.searchParams.get("fix_id") ?? undefined,
+          outcome: url.searchParams.get("outcome") ?? undefined,
+          limit,
+        });
+        if (format === "csv") {
+          const csv = OutcomeAuditStore.toCsv(rows);
+          res.writeHead(200, {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": 'attachment; filename="audit-outcomes.csv"',
+            "Content-Length": Buffer.byteLength(csv, "utf8"),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end(csv);
+          return;
+        }
+        sendJson(res, 200, {
+          storage: auditStore.isPersistent ? "persistent" : "memory",
+          total: rows.length,
+          outcomes: rows,
+        });
         return;
       }
 
