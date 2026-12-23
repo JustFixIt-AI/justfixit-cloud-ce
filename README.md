@@ -456,6 +456,25 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/public/CONTRIBUTING.md](docs/publi
 
 Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
+## Run a Volunteer Mirror Node (OSS-1)
+
+Want to help JustFixIt.AI without running a full Cloud CE server or holding any keys? [`packages/mirror-node/`](packages/mirror-node/README.md) ships a **zero-trust, zero-runtime-dependency** signed read-only catalog mirror (~2.4 MB for the live 320-package catalog):
+
+```sh
+cd packages/mirror-node
+
+# Localhost-only mirror (binds 127.0.0.1:8090)
+docker compose up -d --build
+
+# Public HTTPS mirror with automatic Caddy TLS certificate
+MIRROR_DOMAIN=mirror.your-domain.org docker compose --profile caddy up -d --build
+
+# Independently verify any mirror URL (zero-trust health crawler)
+node dist/cli.js check --url https://mirror.your-domain.org
+```
+
+Mirrors hold **zero private signing keys** — every catalog, revocation list, and `.jfx` package is verified against JustFixIt's pinned public key (`PRIMARY_SIGNING_KEY`) before promotion and again fail-closed by `justfixit-agent`. Users opt in via `JUSTFIXIT_CATALOG_MIRRORS=https://mirror.your-domain.org`.
+
 ### Published Licenses & Governance
 
 | Document / Resource | Purpose |
