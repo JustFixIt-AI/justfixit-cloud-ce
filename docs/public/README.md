@@ -23,6 +23,13 @@ before General Availability. See [Source setup](SETUP.md#supported-build-machine
 | Understand launch requirements and who pays | [Running and costs](RUNNING_AND_COSTS.md) |
 | See which keys I might need (none to build) | [Keys and credentials](#keys-and-credentials-you-may-need-to-create) |
 | Report a bug or contribute code/docs/fixes | [Contributing](CONTRIBUTING.md) |
+| Browse all volunteer, operator & business OSS guides | [OSS Ecosystem Guides](OSS_ECOSYSTEM_GUIDES.md) |
+| Run a volunteer signed read-only catalog mirror (OSS-1) | [Volunteer Mirror](VOLUNTEER_MIRROR.md) |
+| Draft JFX 1.0 fixes with Ollama / BYO-LLM (OSS-2) | [BYO-LLM Fix Drafting](BYO_LLM_FIX_DRAFTING.md) |
+| Run a small-business / team private repair hub (OSS-3) | [Small Business Hub](SMALL_BUSINESS.md) |
+| Publish or opt into community catalog taps (OSS-4) | [Community Taps](COMMUNITY_TAPS.md) |
+| Monitor catalogs for equivocation/rollback/drift (OSS-5) | [Transparency Witness](TRANSPARENCY_WITNESS.md) |
+| Help build ephemeral sandbox PR test runners (OSS-6 RFC) | [Sandbox PR Runners Roadmap](SANDBOX_PR_RUNNERS_ROADMAP.md) |
 | See release status, CI and what's verified | [Release status](RELEASE_STATUS.md) |
 | Read Terms of Service, Privacy Policy & Legal FAQ | [legal.justfixit.ai](https://legal.justfixit.ai) |
 

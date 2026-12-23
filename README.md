@@ -61,6 +61,7 @@ Free-Tier template for [JustFixIt.AI](https://justfixit.ai).
   - [Python SDK (`packages/sdk/python`)](#python-sdk-packagessdkpython)
 - [Configuration (environment variables)](#configuration-environment-variables)
 - [Community Edition vs. JustFixIt Cloud](#community-edition-vs-justfixit-cloud)
+- [OSS Operator & Volunteer Guides](#oss-operator--volunteer-guides)
 - [Repository layout](#repository-layout)
 - [Contributing, security, and license](#contributing-security-and-license)
   - [How to Contribute & Submit a PR](#how-to-contribute--submit-a-pr)
@@ -430,6 +431,19 @@ justfixit-cloud-ce/
     ├── shared-types/                   shared TypeScript domain types
     └── ai-providers/                   optional multi-provider / Ollama model router
 ```
+
+## OSS Operator & Volunteer Guides
+
+Start at the **[OSS Ecosystem Guides Hub](docs/public/OSS_ECOSYSTEM_GUIDES.md)** — every role works with **zero official JustFixIt signing keys**:
+
+| Guide | What It Covers | Status |
+| --- | --- | --- |
+| [Volunteer Signed Read-Only Mirror (`OSS-1`)](docs/public/VOLUNTEER_MIRROR.md) | Zero-trust CDN mirror (`@justfixit/mirror-node`, ~2.4 MB disk) | PR open (`cloud-ce#21`) |
+| [BYO-LLM Fix Drafting (`OSS-2`)](docs/public/BYO_LLM_FIX_DRAFTING.md) | Draft unsigned JFX 1.0 fixes with Ollama / OpenAI / Anthropic / Gemini (`jfx draft`) | PR open (`jfx#39`) |
+| [Small Business Private Repair Hub (`OSS-3`)](docs/public/SMALL_BUSINESS.md) | Fleet-only hub with canary rollouts, `0600` audit logs & MDM scripts | PR open (`cloud-ce#22`) |
+| [Community Catalog Taps (`OSS-4`)](docs/public/COMMUNITY_TAPS.md) | Homebrew-style opt-in niche catalogs (`tap-init` / `tap-verify`) | Phase 1 PR open (`cloud-ce#23`) |
+| [Independent Transparency Witness (`OSS-5`)](docs/public/TRANSPARENCY_WITNESS.md) | Hash-chained equivocation/rollback/parity watchdog (`@justfixit/witness-node`) | PR open (`cloud-ce#24`) |
+| [Ephemeral Sandbox PR Test Runners (`OSS-6`)](docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md) | Open RFC / help-wanted 4-phase roadmap ([`cloud-ce#26`](https://github.com/JustFixIt-AI/justfixit-cloud-ce/issues/26)) | Help Wanted (RFC) |
 
 ## Contributing, security, and license
 
