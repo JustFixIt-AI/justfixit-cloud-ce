@@ -34,6 +34,9 @@ pnpm build
 pnpm test
 ```
 
+Standalone ESLint is not configured in this repository; `pnpm build` runs
+strict TypeScript typechecking (`tsc`).
+
 For the Python SDK (`packages/sdk/python`):
 
 ```bash
@@ -63,7 +66,8 @@ Pay special care when modifying:
 Contributions are licensed under [Apache License 2.0](LICENSE). Please sign off
 every commit with `git commit -s`
 ([Developer Certificate of Origin 1.1](https://developercertificate.org/)).
-Do not contribute brand artwork; see [TRADEMARKS.md](TRADEMARKS.md).
+Public pull-request CI enforces valid `Signed-off-by:` trailers. Do not
+contribute brand artwork; see [TRADEMARKS.md](TRADEMARKS.md).
 
 ## Code of Conduct
 
