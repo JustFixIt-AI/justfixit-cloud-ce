@@ -678,6 +678,14 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
 
   // Historical rollback & equivocation checks against prior verified chain.
   const verifiedPrimary = primary.signatureValid === true;
+  if (verifiedPrimary && (primary.catalogSequence === undefined || primary.catalogSequence <= 0)) {
+    alerts.push({
+      code: "INVALID_CATALOG_SEQUENCE",
+      severity: "critical",
+      endpoint: primaryUrl,
+      message: "Signed catalog has a missing or non-positive sequence, so rollback protection cannot be applied",
+    });
+  }
   if (verifiedPrimary && primary.catalogSequence !== undefined && primary.catalogSequence > 0) {
     if (logState.maxSequence > 0 && primary.catalogSequence < logState.maxSequence) {
       alerts.push({

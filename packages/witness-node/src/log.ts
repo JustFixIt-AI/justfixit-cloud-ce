@@ -27,6 +27,7 @@ export type AlertSeverity = "warning" | "critical";
 export type WitnessAlertCode =
   | "EQUIVOCATION_SAME_SEQUENCE"
   | "ROLLBACK_DETECTED"
+  | "INVALID_CATALOG_SEQUENCE"
   | "INVALID_CATALOG_SIGNATURE"
   | "INVALID_REVOCATIONS_SIGNATURE"
   | "INVALID_POINTER_SIGNATURE"

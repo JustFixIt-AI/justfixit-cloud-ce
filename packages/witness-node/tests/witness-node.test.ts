@@ -251,6 +251,26 @@ describe("@justfixit/witness-node", () => {
     });
   });
 
+  it("alerts when a validly signed catalog has no usable sequence", async () => {
+    await withTempDir(async (dir) => {
+      const kp = makeKeypair();
+      const primary = "https://updates.example.org";
+      const cat = makeCatalog(0, FUTURE_EXP, 1);
+      const r = await runWitnessCheck({
+        primaryUrl: primary,
+        logPath: join(dir, "witness-log.jsonl"),
+        trustedPublicKeyHex: kp.pubHex,
+        nowMs: NOW_MS,
+        fetchImpl: createMockFetch({
+          [`${primary}/manifest.json`]: { body: makeManifest(primary, "catalog-v1", cat.sha256) },
+          [`${primary}/releases/catalog-v1/catalog.json`]: { body: cat.body },
+          [`${primary}/releases/catalog-v1/catalog.json.sig`]: { body: kp.signV1(cat.body) },
+        }),
+      });
+      assert.ok(r.alerts.some((a) => a.code === "INVALID_CATALOG_SEQUENCE"));
+    });
+  });
+
   it("detects rollback, alias drift, mirror divergence/staleness, expiry, and invalid signatures", async () => {
     await withTempDir(async (dir) => {
       const kp = makeKeypair();
