@@ -417,6 +417,7 @@ interface LoadedCatalogState {
   catalogSha384: string | null;
   catalogSigSha384: string | null;
   catalogSigV2Sha384: string | null;
+  auxiliarySha384: Map<string, string>;
   packageSha384ByKey: Map<string, string>;
 }
 
@@ -445,6 +446,7 @@ function loadCatalogRecords(
     catalogSha384: null,
     catalogSigSha384: null,
     catalogSigV2Sha384: null,
+    auxiliarySha384: new Map(),
     packageSha384ByKey: new Map(),
   };
 
@@ -600,6 +602,7 @@ function loadCatalogRecords(
       catalogSha384: verified.catalogSha384,
       catalogSigSha384: verified.catalogSigSha384,
       catalogSigV2Sha384: verified.catalogSigV2Sha384,
+      auxiliarySha384: verified.auxiliarySha384,
       packageSha384ByKey,
     },
   };
@@ -715,6 +718,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     catalogSha384,
     catalogSigSha384,
     catalogSigV2Sha384,
+    auxiliarySha384,
     packageSha384ByKey,
   } = catalogState;
   const recordById = new Map(records.map((r) => [r.package_id, r]));
@@ -1292,6 +1296,11 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       };
       const auxEntry = isStaticRead ? staticAuxiliaryFiles[pathname] : undefined;
       if (auxEntry && catalogRootReal) {
+        const auxPinned = auxiliarySha384.get(auxEntry.file);
+        if (!auxPinned) {
+          sendJson(res, 404, { error: "Not found", code: "NOT_FOUND" });
+          return;
+        }
         serveStaticCatalogFile(
           req,
           res,
@@ -1299,6 +1308,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           join(catalogRootReal, auxEntry.file),
           "public, max-age=60, must-revalidate",
           auxEntry.contentType,
+          auxPinned,
         );
         return;
       }
