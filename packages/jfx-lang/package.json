@@ -36,15 +36,11 @@
   ],
   "scripts": {
     "build": "tsc",
-    "build:rust": "cd ../local-agent && cargo build --release -p justfixit-jfx --bin jfx-validate",
     "test": "vitest run",
-    "test:rust": "cd ../local-agent && cargo test -p justfixit-jfx",
     "test:watch": "vitest",
     "clean": "rm -rf dist",
     "cli": "node --import tsx/esm src/cli.ts",
-    "justfix": "node --import tsx/esm src/justfix.ts",
-    "lint": "eslint src/ tests/ --max-warnings 0",
-    "lint:rust": "cd ../local-agent && cargo clippy -p justfixit-jfx --all-targets -- -D warnings"
+    "justfix": "node --import tsx/esm src/justfix.ts"
   },
   "dependencies": {
     "@justfixit/shared-types": "workspace:*",

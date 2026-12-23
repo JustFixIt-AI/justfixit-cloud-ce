@@ -122,12 +122,17 @@ describe("packages/cloud-ce/docker-compose.yml contract", () => {
     expect(compose).toMatch(/profiles:\s*\["ollama"\]/);
   });
 
-  it("binds host port to loopback 127.0.0.1, requires CLOUD_CE_CONFIRMATION_SECRET, wires catalog key env, and mounts existing ./catalog", () => {
+  it("binds host port to loopback 127.0.0.1, requires CLOUD_CE_CONFIRMATION_SECRET, wires API key and catalog key envs, and mounts existing ./catalog", () => {
     expect(compose).toContain('"127.0.0.1:8080:8080"');
+    expect(compose).toMatch(/CLOUD_CE_API_KEY:\s*["']\$\{CLOUD_CE_API_KEY:-\}["']/);
+    expect(compose).toMatch(/CLOUD_CE_API_KEYS_JSON:\s*["']\$\{CLOUD_CE_API_KEYS_JSON:-\}["']/);
     expect(compose).toMatch(
       /CLOUD_CE_CONFIRMATION_SECRET:\s*["']\$\{CLOUD_CE_CONFIRMATION_SECRET:\?[^}]+\}["']/,
     );
     expect(compose).toMatch(/CLOUD_CE_CATALOG_PUBLIC_KEY_HEX:/);
+    expect(compose).toMatch(
+      /CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON:\s*["']\$\{CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON:-\}["']/,
+    );
     expect(compose).toMatch(/CLOUD_CE_ALLOW_UNSIGNED_CATALOG:/);
     expect(existsSync(catalogGitkeepPath)).toBe(true);
   });

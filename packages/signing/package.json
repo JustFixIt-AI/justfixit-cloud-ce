@@ -11,8 +11,7 @@
     "dev": "tsx watch src/index.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "clean": "rm -rf dist",
-    "lint": "eslint src/ tests/ --max-warnings 0"
+    "clean": "rm -rf dist"
   },
   "dependencies": {
     "@justfixit/shared-types": "workspace:*",

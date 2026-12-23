@@ -998,6 +998,13 @@ export interface VerifiedCatalogResult {
   catalogSigSha384: string | null;
   /** Pinned lowercase SHA-384 digest of `catalog.json.sig.v2.json` when present at load, else `null`. */
   catalogSigV2Sha384: string | null;
+  /**
+   * Pinned lowercase SHA-384 digests (keyed by file name) of the standalone
+   * `revocations.json*` / `freshness.json*` files present at load. `revocations.json`
+   * is signature-verified at load when a trusted key is configured; `freshness.json`
+   * has no defined signing domain, so it is integrity-pinned only.
+   */
+  auxiliarySha384: Map<string, string>;
   /** True when at least one configured trusted public key verified `catalog.json`. */
   verifiedSignature: boolean;
   /** Map of `"<packageId>/<version>"` to verified `.jfx` file bytes and lowercase SHA-384 hex digest. */
@@ -1209,6 +1216,7 @@ export function verifyCatalogDirectory(
   // catalog-local `revocations.json` (which MUST be validly signed when a
   // trusted key is configured).
   let revocationManifest: RevocationManifest = getDefaultRevocationManifest();
+  const auxiliarySha384 = new Map<string, string>();
   const catalogRevPath = join(rootReal, "revocations.json");
   let catalogRevExists = false;
   try {
@@ -1228,6 +1236,7 @@ export function verifyCatalogDirectory(
     );
   }
   if (catalogRevBytes) {
+    auxiliarySha384.set("revocations.json", computeArtifactSha384(catalogRevBytes));
     if (hasTrustedKey) {
       if (cleanEd25519Key) {
         const revSig = readContainedRegularFileSafe(
@@ -1240,6 +1249,7 @@ export function verifyCatalogDirectory(
             "Refusing to load catalog: revocations.json failed Ed25519 signature verification or is missing revocations.json.sig",
           );
         }
+        auxiliarySha384.set("revocations.json.sig", computeArtifactSha384(revSig));
       }
       if (hybridKey) {
         const revSigV2 =
@@ -1273,6 +1283,7 @@ export function verifyCatalogDirectory(
             `Refusing to load catalog: revocations.json failed Hybrid PQC v2 signature verification: ${v2Res.error ?? "invalid signature"}`,
           );
         }
+        auxiliarySha384.set("revocations.json.sig.v2.json", computeArtifactSha384(revSigV2));
       }
     }
     try {
@@ -1286,6 +1297,24 @@ export function verifyCatalogDirectory(
         { cause: err },
       );
     }
+  }
+
+  // Pin every remaining standalone aux file present at load (freshness.json has no
+  // defined signing domain, so it is integrity-pinned by SHA-384 only).
+  for (const name of [
+    "revocations.json.sig",
+    "revocations.json.sig.v2.json",
+    "freshness.json",
+    "freshness.json.sig",
+    "freshness.json.sig.v2.json",
+  ]) {
+    if (auxiliarySha384.has(name)) continue;
+    const auxBytes = readContainedRegularFileSafe(
+      rootReal,
+      join(rootReal, name),
+      name === "freshness.json" ? MAX_CATALOG_JSON_BYTES : MAX_SIG_FILE_BYTES,
+    );
+    if (auxBytes) auxiliarySha384.set(name, computeArtifactSha384(auxBytes));
   }
 
   // Also pin optional companion signature files present on disk at load time so
@@ -1500,6 +1529,7 @@ export function verifyCatalogDirectory(
     catalogSha384: computeArtifactSha384(catalogBytes),
     catalogSigSha384,
     catalogSigV2Sha384,
+    auxiliarySha384,
     verifiedSignature,
     packageFiles,
   };

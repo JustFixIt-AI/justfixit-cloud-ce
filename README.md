@@ -477,6 +477,21 @@ Running JustFixIt.AI for a small business, school, homelab fleet, or MSP? See [`
 - Per-technician API keys (`CLOUD_CE_API_KEYS_JSON`) & persistent `0600` JSONL audit logs (`CLOUD_CE_DATA_DIR`)
 - Spreadsheet-safe CSV / JSON audit exports (`GET /api/v1/audit/outcomes?format=csv`)
 - Turnkey Intune / GPO / Jamf / Ansible pinning scripts (`cloud-ce-catalog fleet-policy`)
+
+## Run an Independent Transparency Witness (OSS-5)
+
+Independently audit JustFixIt.AI signed catalog releases, detect split-view/equivocation, rollbacks, alias parity drift, mirror divergence, and catalog expiry using [`packages/witness-node/`](packages/witness-node/README.md) (`@justfixit/witness-node`, Apache-2.0, zero runtime dependencies):
+
+```bash
+cd packages/witness-node
+docker compose up -d --build
+# or run one-shot verification via Node.js 22+:
+node dist/cli.js once \
+  --primary https://updates.justfixit.ai \
+  --manifest-alias https://justfixit.ai/downloads/manifest.json \
+  --log ./witness-log.jsonl
+```
+
 ## Run a Volunteer Mirror Node (OSS-1)
 
 Want to help JustFixIt.AI without running a full Cloud CE server or holding any keys? [`packages/mirror-node/`](packages/mirror-node/README.md) ships a **zero-trust, zero-runtime-dependency** signed read-only catalog mirror (~2.4 MB for the live 320-package catalog):

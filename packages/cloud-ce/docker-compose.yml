@@ -1,9 +1,13 @@
 # Self-hosted homelab starter for JustFixIt Cloud Community Edition (Apache-2.0)
 # Usage (catalog-only default — Ollama disabled):
+#   Set CLOUD_CE_API_KEY (or CLOUD_CE_API_KEYS_JSON for multi-actor mode);
+#   the server fails closed with HTTP 503 on /api/v1/* if neither is set.
 #   export CLOUD_CE_API_KEY="jfx_$(openssl rand -hex 24)"
 #   export CLOUD_CE_CONFIRMATION_SECRET="$(openssl rand -hex 32)"
 #   # If you built a signed catalog under ./catalog, also export:
 #   # export CLOUD_CE_CATALOG_PUBLIC_KEY_HEX="$(cat /path/to/catalog-public.hex)"
+#   # Optional Hybrid PQC v2 catalog public key bundle (JSON):
+#   # export CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON='{"key_id":"...","p384_spki_b64":"...","ml_dsa_87_pub_b64":"..."}'
 #   docker compose up -d
 #
 # Optional local Ollama profile:
@@ -20,13 +24,13 @@ services:
     environment:
       PORT: "8080"
       CLOUD_CE_HOST: "${CLOUD_CE_HOST:-0.0.0.0}"
-      CLOUD_CE_API_KEY: "${CLOUD_CE_API_KEY:?Set CLOUD_CE_API_KEY (>= 16 chars) before starting}"
+      CLOUD_CE_API_KEY: "${CLOUD_CE_API_KEY:-}"
+      CLOUD_CE_API_KEYS_JSON: "${CLOUD_CE_API_KEYS_JSON:-}"
       CLOUD_CE_CONFIRMATION_SECRET: "${CLOUD_CE_CONFIRMATION_SECRET:?Set CLOUD_CE_CONFIRMATION_SECRET (>= 32 bytes) before starting}"
       CLOUD_CE_CATALOG_DIR: "/data/catalog"
       CLOUD_CE_DATA_DIR: "/data/state"
       CLOUD_CE_CATALOG_PUBLIC_KEY_HEX: "${CLOUD_CE_CATALOG_PUBLIC_KEY_HEX:-}"
       CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON: "${CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON:-}"
-      CLOUD_CE_API_KEYS_JSON: "${CLOUD_CE_API_KEYS_JSON:-}"
       CLOUD_CE_ALLOW_UNSIGNED_CATALOG: "${CLOUD_CE_ALLOW_UNSIGNED_CATALOG:-false}"
       OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen3-coder:30b}"
