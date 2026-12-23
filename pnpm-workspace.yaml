@@ -1,5 +1,6 @@
 packages:
   - "packages/cloud-ce"
+  - "packages/witness-node"
   - "packages/sdk/javascript"
   - "packages/jfx-lang"
   - "packages/signing"

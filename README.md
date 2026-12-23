@@ -456,6 +456,20 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/public/CONTRIBUTING.md](docs/publi
 
 Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
+## Run an Independent Transparency Witness (OSS-5)
+
+Independently audit JustFixIt.AI signed catalog releases, detect split-view/equivocation, rollbacks, alias parity drift, mirror divergence, and catalog expiry using [`packages/witness-node/`](packages/witness-node/README.md) (`@justfixit/witness-node`, Apache-2.0, zero runtime dependencies):
+
+```bash
+cd packages/witness-node
+docker compose up -d --build
+# or run one-shot verification via Node.js 22+:
+node dist/cli.js once \
+  --primary https://updates.justfixit.ai \
+  --manifest-alias https://justfixit.ai/downloads/manifest.json \
+  --log ./witness-log.jsonl
+```
+
 ### Published Licenses & Governance
 
 | Document / Resource | Purpose |
