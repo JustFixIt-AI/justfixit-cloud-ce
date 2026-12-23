@@ -55,6 +55,10 @@ node packages/cloud-ce/dist/catalog-cli.js tap-verify \
 
 `tap-verify` checks the Ed25519 signature, every `.jfx` SHA-384 digest, non-expiration, and that **every** package ID stays inside `allowed_namespace_prefixes` (blocking `com.justfixit.`).
 
+> **`tap-verify` is a PUBLISHER SELF-CHECK, not consumer trust verification.** It reads the public key from the `justfixit-tap.json` descriptor that sits beside the catalog, so it only proves the catalog is internally consistent with the key *you* published. A consumer must never treat a passing `tap-verify` as evidence the tap is trustworthy: trust comes solely from the public key an administrator explicitly pins in `catalog-policy.json` after obtaining it out-of-band.
+
+Descriptor validation also rejects `catalog_url` hosts that are loopback, private (RFC 1918), link-local, ULA, CGNAT, or cloud-metadata addresses (including IPv4-mapped IPv6 forms), and namespace prefixes that claim a reserved vendor label (`microsoft`, `mojang`, `google`, `apple`, `oracle`, `adobe`, `mozilla`, `amazon`, `meta`, `nvidia`, `intel`, `amd`, `dell`, `hp`, `lenovo`, `justfixit`).
+
 ## Opting In (`catalog-policy.json`)
 
 Administrators can declare up to 8 opt-in taps in `catalog-policy.json`:

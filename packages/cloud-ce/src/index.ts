@@ -57,6 +57,7 @@ export {
 export {
   MAX_COMMUNITY_TAPS,
   RESERVED_OFFICIAL_PREFIX,
+  RESERVED_VENDOR_LABELS,
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
   type CommunityTapDescriptor,

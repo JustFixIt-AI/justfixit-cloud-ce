@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   buildSignedCatalog,
   generateSigningKeypair,
+  RESERVED_VENDOR_LABELS,
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
 } from "../src/index.js";
@@ -85,6 +86,107 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
     expect(() =>
       validateCommunityTapDescriptor({ ...ok, catalog_url: "https://u:p@homelab-fixes.example.org" }),
     ).toThrow(/credentials/);
+  });
+
+  it("rejects catalog_url hosts that are private, loopback, link-local, metadata, or IPv4-mapped forms", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab Community Fixes",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    const bad = [
+      "https://10.0.0.5",
+      "https://172.16.4.1",
+      "https://172.31.255.255",
+      "https://192.168.1.10",
+      "https://127.0.0.1",
+      "https://127.1",
+      "https://2130706433",
+      "https://0x7f.0.0.1",
+      "https://169.254.169.254/latest",
+      "https://0.0.0.0",
+      "https://100.100.100.200",
+      "https://[::1]",
+      "https://[::]",
+      "https://[fe80::1]",
+      "https://[fd00::1]",
+      "https://[fc00::1]",
+      "https://[::ffff:169.254.169.254]",
+      "https://[::ffff:a9fe:a9fe]",
+      "https://[::ffff:10.0.0.1]",
+      "https://[::ffff:7f00:1]",
+      "https://[64:ff9b::a9fe:a9fe]",
+      "https://localhost",
+      "https://foo.localhost",
+      "https://metadata.google.internal",
+      "https://metadata.google.internal.",
+      "https://printer.local",
+    ];
+    for (const catalog_url of bad) {
+      expect(() => validateCommunityTapDescriptor({ ...base, catalog_url }), catalog_url).toThrow(
+        /non-public address/,
+      );
+    }
+    for (const catalog_url of [
+      "https://homelab-fixes.example.org",
+      "https://8.8.8.8",
+      "https://172.32.0.1",
+      "https://[2606:4700:4700::1111]",
+      "https://[::ffff:8.8.8.8]",
+    ]) {
+      expect(() => validateCommunityTapDescriptor({ ...base, catalog_url }), catalog_url).not.toThrow();
+    }
+    // Existing dev exception still works: plain http loopback only with the explicit option.
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, catalog_url: "http://127.0.0.1:8080" }),
+    ).toThrow(/https/);
+    expect(
+      validateCommunityTapDescriptor(
+        { ...base, catalog_url: "http://127.0.0.1:8080" },
+        { allowDevHttpLoopback: true },
+      ).catalog_url,
+    ).toBe("http://127.0.0.1:8080");
+    expect(
+      validateCommunityTapDescriptor(
+        { ...base, catalog_url: "http://localhost:8080" },
+        { allowDevHttpLoopback: true },
+      ).catalog_url,
+    ).toBe("http://localhost:8080");
+    expect(() =>
+      validateCommunityTapDescriptor(
+        { ...base, catalog_url: "http://10.0.0.5" },
+        { allowDevHttpLoopback: true },
+      ),
+    ).toThrow(/https/);
+  });
+
+  it("rejects namespace prefixes that claim reserved vendor namespaces", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab Community Fixes",
+      catalog_url: "https://homelab-fixes.example.org",
+      public_key: kp.publicKeyHex,
+    };
+    for (const vendor of RESERVED_VENDOR_LABELS) {
+      for (const prefix of [`com.${vendor}.`, `org.${vendor}.tools.`]) {
+        expect(() =>
+          validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: [prefix] }),
+        ).toThrow(/reserved vendor/);
+      }
+    }
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["com.microsoft."] }),
+    ).toThrow(/reserved vendor/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["com.mojang."] }),
+    ).toThrow(/reserved vendor/);
+    expect(
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["org.homelab."] })
+        .allowed_namespace_prefixes,
+    ).toEqual(["org.homelab."]);
   });
 
   it("verifies signed tap catalogs inside declared namespace and rejects out-of-namespace packages", () => {

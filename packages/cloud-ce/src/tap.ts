@@ -13,6 +13,41 @@ import { verifyCatalogDirectory, type VerifiedCatalogResult } from "./catalog-to
 export const RESERVED_OFFICIAL_PREFIX = "com.justfixit.";
 export const MAX_COMMUNITY_TAPS = 8;
 
+/**
+ * Vendor labels a community tap may never claim in any reverse-DNS namespace
+ * prefix label (e.g. `com.microsoft.`, `org.mozilla.`, `com.mojang.`).
+ */
+export const RESERVED_VENDOR_LABELS: readonly string[] = Object.freeze([
+  "microsoft",
+  "mojang",
+  "google",
+  "apple",
+  "oracle",
+  "adobe",
+  "mozilla",
+  "amazon",
+  "meta",
+  "nvidia",
+  "intel",
+  "amd",
+  "dell",
+  "hp",
+  "lenovo",
+  "justfixit",
+]);
+
+const BLOCKED_HOSTNAMES = new Set([
+  "localhost",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+  "instance-data.ec2.internal",
+  "metadata.azure.com",
+  "metadata.tencentyun.com",
+]);
+const BLOCKED_HOST_SUFFIXES = [".localhost", ".internal", ".local", ".localdomain", ".home.arpa"];
+
 const RESERVED_TAP_IDS = new Set(["official", "justfixit", "default", "core", "system"]);
 const ED25519_HEX_RE = /^[0-9a-f]{64}$/i;
 const TAP_ID_RE = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
@@ -31,6 +66,87 @@ export interface TapComplianceResult {
   descriptor: CommunityTapDescriptor;
   verifiedCatalog: VerifiedCatalogResult;
   packageCount: number;
+}
+
+function parseIpv4(host: string): number[] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const octets = m.slice(1).map(Number);
+  return octets.every((o) => o <= 255) ? octets : null;
+}
+
+function isBlockedIpv4(o: readonly number[]): boolean {
+  const [a, b] = o;
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && o[2] === 0) ||
+    a >= 224
+  );
+}
+
+function parseIpv6(host: string): number[] | null {
+  let h = host.toLowerCase();
+  const zone = h.indexOf("%");
+  if (zone !== -1) h = h.slice(0, zone);
+  const lastColon = h.lastIndexOf(":");
+  if (lastColon !== -1 && h.includes(".", lastColon)) {
+    const v4 = parseIpv4(h.slice(lastColon + 1));
+    if (!v4) return null;
+    h = `${h.slice(0, lastColon + 1)}${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`;
+  }
+  const halves = h.split("::");
+  if (halves.length > 2) return null;
+  const parse = (part: string): number[] | null => {
+    if (part === "") return [];
+    const groups = part.split(":");
+    if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+    return groups.map((g) => parseInt(g, 16));
+  };
+  const head = parse(halves[0]);
+  if (!head) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const tail = parse(halves[1]);
+  if (!tail || head.length + tail.length > 7) return null;
+  return [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+}
+
+function isBlockedIpv6(g: readonly number[]): boolean {
+  const embedded = (hi: number, lo: number): number[] => [hi >> 8, hi & 255, lo >> 8, lo & 255];
+  if (g.every((x) => x === 0)) return true;
+  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true;
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  const isMapped = g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff;
+  const isCompat = g.slice(0, 6).every((x) => x === 0);
+  const isNat64 = g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0);
+  if (isMapped || isCompat || isNat64) return isBlockedIpv4(embedded(g[6], g[7]));
+  return false;
+}
+
+function assertPublicCatalogHost(tapId: string, hostname: string): void {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  const bracketed = host.startsWith("[") && host.endsWith("]");
+  const bare = bracketed ? host.slice(1, -1) : host;
+  const v4 = parseIpv4(bare);
+  const v6 = bracketed || bare.includes(":") ? parseIpv6(bare) : null;
+  const blocked =
+    BLOCKED_HOSTNAMES.has(bare) ||
+    BLOCKED_HOST_SUFFIXES.some((suffix) => bare.endsWith(suffix)) ||
+    (v4 !== null && isBlockedIpv4(v4)) ||
+    (v6 !== null && isBlockedIpv6(v6)) ||
+    ((bracketed || bare.includes(":")) && v6 === null);
+  if (blocked) {
+    throw new Error(
+      `Invalid catalog_url for tap "${tapId}": host "${hostname}" is a loopback, private, link-local, metadata, or otherwise non-public address`,
+    );
+  }
 }
 
 function validateNamespacePrefix(prefix: string): void {
@@ -61,6 +177,12 @@ function validateNamespacePrefix(prefix: string): void {
   ) {
     throw new Error(
       `Invalid namespace prefix "${prefix}": overlaps reserved official namespace "${RESERVED_OFFICIAL_PREFIX}"`,
+    );
+  }
+  const reservedVendor = labels.find((l) => RESERVED_VENDOR_LABELS.includes(l));
+  if (reservedVendor) {
+    throw new Error(
+      `Invalid namespace prefix "${prefix}": claims reserved vendor namespace "${reservedVendor}"`,
     );
   }
 }
@@ -105,13 +227,14 @@ export function validateCommunityTapDescriptor(
     hostLower === "127.0.0.1" ||
     hostLower === "::1" ||
     hostLower === "[::1]";
-  if (
-    parsed.protocol !== "https:" &&
-    !(options.allowDevHttpLoopback && parsed.protocol === "http:" && isLoopback)
-  ) {
+  const devLoopbackException = Boolean(options.allowDevHttpLoopback && isLoopback);
+  if (parsed.protocol !== "https:" && !(devLoopbackException && parsed.protocol === "http:")) {
     throw new Error(
       `Invalid catalog_url for tap "${tapId}": must use https://`,
     );
+  }
+  if (!devLoopbackException) {
+    assertPublicCatalogHost(tapId, parsed.hostname);
   }
 
   const publicKey = String(input.public_key ?? "").trim().toLowerCase();

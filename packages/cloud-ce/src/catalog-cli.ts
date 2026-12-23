@@ -48,7 +48,7 @@ const USAGE = `Usage:
   cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>]
   cloud-ce-catalog verify --catalog <dir> --public-key <64-hex-or-file>
   cloud-ce-catalog tap-init --tap-id <id> --name <label> --url <https://...> --public-key <64-hex-or-file> --namespace <prefix.> [--namespace ...] [--out <file>]
-  cloud-ce-catalog tap-verify --tap <justfixit-tap.json> --catalog <dir>
+  cloud-ce-catalog tap-verify --tap <justfixit-tap.json> --catalog <dir>   (publisher self-check: trusts the key in the descriptor; NOT consumer trust verification)
   cloud-ce-catalog --help`;
 
 /** Nearest enclosing directory that holds a `.git` entry, or `undefined`. */
@@ -352,6 +352,9 @@ export function runCatalogCli(
         `Verified community tap '${result.descriptor.tap_id}' (${result.packageCount} package(s), namespaces: ${result.descriptor.allowed_namespace_prefixes.join(", ")})`,
       );
       io.stdout(`  catalog_sha384: ${result.verifiedCatalog.catalogSha384}`);
+      io.stdout(
+        "  note: publisher self-check only; the key was read from the descriptor beside the catalog. Consumers must pin the key out-of-band in catalog-policy.json.",
+      );
       return 0;
     }
 
