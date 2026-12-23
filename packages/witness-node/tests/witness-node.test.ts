@@ -142,7 +142,10 @@ describe("@justfixit/witness-node", () => {
       assert.equal(r1.entry.seq, 1);
       assert.equal(r1.entry.package_count, 3);
       assert.equal(r1.entry.has_revocations, true);
-      assert.equal(statSync(logPath).mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        // Windows NTFS does not model POSIX 0o600 file modes on statSync().mode.
+        assert.equal(statSync(logPath).mode & 0o777, 0o600);
+      }
 
       // Second run extends chain cleanly
       const r2 = await runWitnessCheck({
