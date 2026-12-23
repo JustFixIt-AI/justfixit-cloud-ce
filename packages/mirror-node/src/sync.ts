@@ -13,6 +13,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
   unlinkSync,
 } from "node:fs";
@@ -341,6 +342,9 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   if (sequence < previousSeq) {
     throw new Error(`Catalog rollback rejected: received sequence ${sequence} < previous ${previousSeq}`);
   }
+  if (sequence === previousSeq && previous?.catalog_sha256 && previous.catalog_sha256 !== actualCatSha256) {
+    throw new Error(`Catalog equivocation rejected: sequence ${sequence} was previously accepted with a different hash`);
+  }
   if (!isNotExpired(catalog.expires_at, nowMs)) {
     throw new Error(`Catalog expired at ${String(catalog.expires_at)}`);
   }
@@ -368,6 +372,11 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     revBytes = revRes.body;
     revSigBytes = revSigRes.body;
     bytesDownloaded += revRes.body.length + revSigRes.body.length;
+  } else if (revRes.status !== 404) {
+    throw new Error(`revocations.json fetch returned HTTP ${revRes.status} (fail-closed)`);
+  }
+  if (!revBytes && previous?.has_revocations) {
+    throw new Error("revocations.json disappeared upstream after a previous sync had one (fail-closed)");
   }
 
   // 4. Download & digest-verify every package version in the catalog (skip already-verified files).
@@ -469,6 +478,10 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   if (pointerBytes && pointerSigBytes) {
     writeAtomic(join(currentDir, "pointer.json"), pointerBytes);
     writeAtomic(join(currentDir, "pointer.json.sig"), pointerSigBytes);
+  } else {
+    for (const stale of ["pointer.json", "pointer.json.sig"]) {
+      rmSync(join(currentDir, stale), { force: true });
+    }
   }
 
   if (manifestBytes) writeAtomic(join(dataDir, "manifest.json"), manifestBytes);

@@ -308,3 +308,68 @@ test("full E2E: mock upstream -> sync -> serve -> check -> rollback/expiry/tampe
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("fail-closed: vanished revocations and same-sequence/different-hash catalogs are rejected", async () => {
+  const kp = genKeypair();
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-failclosed-"));
+  const makeCatalog = (seq: number, marker: string) => {
+    const raw = Buffer.from(
+      JSON.stringify({ version: 1, sequence: seq, expires_at: "2028-01-01T00:00:00Z", marker, packages: {} }),
+      "utf8",
+    );
+    return { raw, sig: kp.signDomain(CATALOG_SIG_DOMAIN_V1, raw), sha: sha256Hex(raw) };
+  };
+  const revRaw = Buffer.from('{"revoked":[]}', "utf8");
+  const revSig = kp.signDomain(REVOCATIONS_SIG_DOMAIN_V1, revRaw);
+
+  let cat = makeCatalog(10, "a");
+  let dir = "catalog-v2026.12.23.10";
+  let serveRevocations = true;
+
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const send = (code: number, body?: Buffer | string) => {
+      res.writeHead(code);
+      res.end(body);
+    };
+    if (path === "/manifest.json") {
+      return send(
+        200,
+        JSON.stringify({
+          components: {
+            catalog: { version: dir.replace("catalog-v", ""), url: `https://updates.justfixit.ai/releases/${dir}/catalog.json`, sha256: cat.sha },
+          },
+        }),
+      );
+    }
+    if (path === `/releases/${dir}/catalog.json`) return send(200, cat.raw);
+    if (path === `/releases/${dir}/catalog.json.sig`) return send(200, cat.sig);
+    if (serveRevocations && path === `/releases/${dir}/revocations.json`) return send(200, revRaw);
+    if (serveRevocations && path === `/releases/${dir}/revocations.json.sig`) return send(200, revSig);
+    return send(404);
+  });
+  const upstreamUrl = await listen(upstream);
+  const opts = { upstreamBaseUrl: upstreamUrl, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  try {
+    const st1 = await syncMirrorOnce(opts);
+    assert.equal(st1.has_revocations, true);
+
+    // Same sequence, different catalog bytes: equivocation must be rejected.
+    cat = makeCatalog(10, "b");
+    await assert.rejects(() => syncMirrorOnce(opts), /equivocation/i);
+
+    // Newer sequence but revocations vanished: must be rejected, not silently dropped.
+    cat = makeCatalog(11, "c");
+    dir = "catalog-v2026.12.23.11";
+    serveRevocations = false;
+    await assert.rejects(() => syncMirrorOnce(opts), /revocations\.json disappeared/);
+
+    // Revocations present again: sync succeeds.
+    serveRevocations = true;
+    const st3 = await syncMirrorOnce(opts);
+    assert.equal(st3.catalog_sequence, 11);
+  } finally {
+    await close(upstream);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
