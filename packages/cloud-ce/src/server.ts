@@ -1194,6 +1194,8 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       <li><code>GET /catalog.json</code></li>
       <li><code>GET /catalog.json.sig</code></li>
       <li><code>GET /catalog.json.sig.v2</code> / <code>GET /catalog.json.sig.v2.json</code></li>
+      <li><code>GET /revocations.json</code> (+ <code>.sig</code> / <code>.sig.v2</code> / <code>.sig.v2.json</code>)</li>
+      <li><code>GET /freshness.json</code> (+ <code>.sig</code> / <code>.sig.v2</code> / <code>.sig.v2.json</code>)</li>
       <li><code>GET /packages/:id/:version.jfx</code></li>
       <li><code>POST /api/v1/diagnose</code></li>
       <li><code>GET /api/v1/search?q=...</code></li>
@@ -1273,6 +1275,30 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           "public, max-age=60, must-revalidate",
           "application/json; charset=utf-8",
           catalogSigV2Sha384,
+        );
+        return;
+      }
+
+      // Standalone signed revocations & TUF-lite freshness timestamp endpoints (D-05)
+      const staticAuxiliaryFiles: Readonly<Record<string, { file: string; contentType: string }>> = {
+        "/revocations.json": { file: "revocations.json", contentType: "application/json; charset=utf-8" },
+        "/revocations.json.sig": { file: "revocations.json.sig", contentType: "text/plain; charset=utf-8" },
+        "/revocations.json.sig.v2": { file: "revocations.json.sig.v2.json", contentType: "application/json; charset=utf-8" },
+        "/revocations.json.sig.v2.json": { file: "revocations.json.sig.v2.json", contentType: "application/json; charset=utf-8" },
+        "/freshness.json": { file: "freshness.json", contentType: "application/json; charset=utf-8" },
+        "/freshness.json.sig": { file: "freshness.json.sig", contentType: "text/plain; charset=utf-8" },
+        "/freshness.json.sig.v2": { file: "freshness.json.sig.v2.json", contentType: "application/json; charset=utf-8" },
+        "/freshness.json.sig.v2.json": { file: "freshness.json.sig.v2.json", contentType: "application/json; charset=utf-8" },
+      };
+      const auxEntry = isStaticRead ? staticAuxiliaryFiles[pathname] : undefined;
+      if (auxEntry && catalogRootReal) {
+        serveStaticCatalogFile(
+          req,
+          res,
+          catalogRootReal,
+          join(catalogRootReal, auxEntry.file),
+          "public, max-age=60, must-revalidate",
+          auxEntry.contentType,
         );
         return;
       }
