@@ -373,3 +373,45 @@ test("fail-closed: vanished revocations and same-sequence/different-hash catalog
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("fail-closed: a vanished pointer and a corrupt status file are rejected", async () => {
+  const kp = genKeypair();
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-pointer-"));
+  const dir = "catalog-v2026.12.23.20";
+  const catRaw = Buffer.from(
+    JSON.stringify({ version: 1, sequence: 20, expires_at: "2028-01-01T00:00:00Z", packages: {} }),
+    "utf8",
+  );
+  const catSig = kp.signDomain(CATALOG_SIG_DOMAIN_V1, catRaw);
+  const ptrRaw = Buffer.from(
+    JSON.stringify({ sequence: 20, expires_at: "2028-01-01T00:00:00Z", catalog_base_url: `https://updates.justfixit.ai/releases/${dir}` }),
+    "utf8",
+  );
+  const ptrSig = kp.signDomain(POINTER_SIG_DOMAIN_V1, ptrRaw);
+  let servePointer = true;
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const send = (code: number, body?: Buffer | string) => {
+      res.writeHead(code);
+      res.end(body);
+    };
+    if (servePointer && path === "/catalog/current/pointer.json") return send(200, ptrRaw);
+    if (servePointer && path === "/catalog/current/pointer.json.sig") return send(200, ptrSig);
+    if (path === `/releases/${dir}/catalog.json`) return send(200, catRaw);
+    if (path === `/releases/${dir}/catalog.json.sig`) return send(200, catSig);
+    return send(404);
+  });
+  const upstreamUrl = await listen(upstream);
+  const opts = { upstreamBaseUrl: upstreamUrl, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  try {
+    await syncMirrorOnce(opts);
+    servePointer = false;
+    await assert.rejects(() => syncMirrorOnce(opts), /pointer\.json disappeared/);
+    servePointer = true;
+    writeFileSync(join(dataDir, "mirror-status.json"), "{not json");
+    await assert.rejects(() => syncMirrorOnce(opts), /mirror-status\.json is corrupt/);
+  } finally {
+    await close(upstream);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

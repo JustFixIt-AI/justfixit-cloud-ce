@@ -48,6 +48,7 @@ export interface MirrorStatus {
   package_count: number;
   signature_pack_count: number;
   has_revocations: boolean;
+  has_pointer?: boolean;
   last_sync_at: string;
   packages_downloaded: number;
   packages_reused: number;
@@ -175,13 +176,16 @@ async function fetchBounded(
 function readPreviousStatus(dataDir: string): MirrorStatus | null {
   const statusPath = join(dataDir, "mirror-status.json");
   if (!existsSync(statusPath)) return null;
+  let parsed: MirrorStatus;
   try {
-    const parsed = JSON.parse(readFileSync(statusPath, "utf8")) as MirrorStatus;
-    if (typeof parsed.catalog_sequence === "number") return parsed;
-    return null;
+    parsed = JSON.parse(readFileSync(statusPath, "utf8")) as MirrorStatus;
   } catch {
-    return null;
+    throw new Error("mirror-status.json is corrupt; refusing to sync (fail-closed). Remove it to re-bootstrap explicitly.");
   }
+  if (typeof parsed.catalog_sequence !== "number") {
+    throw new Error("mirror-status.json is missing catalog_sequence; refusing to sync (fail-closed).");
+  }
+  return parsed;
 }
 
 function extractCatalogDirFromUrl(catalogUrl: string): string {
@@ -245,7 +249,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
 
   let pointerBytes: Buffer | null = null;
   let pointerSigBytes: Buffer | null = null;
-  try {
+  {
     const ptrRes = await fetchBounded(`${upstream}/catalog/current/pointer.json`, fetchFn, timeoutMs, 64 * 1024);
     if (ptrRes.status === 200) {
       const ptrSigRes = await fetchBounded(
@@ -275,13 +279,12 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
       pointerBytes = ptrRes.body;
       pointerSigBytes = ptrSigRes.body;
       bytesDownloaded += ptrRes.body.length + ptrSigRes.body.length;
+    } else if (ptrRes.status !== 404) {
+      throw new Error(`pointer.json fetch returned HTTP ${ptrRes.status} (fail-closed)`);
     }
-  } catch (err) {
-    // Only tolerate missing pointer; fail closed on invalid signature / rollback / expiry.
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/verification FAILED|rollback rejected|expired|without pointer\.json\.sig/.test(msg)) {
-      throw err;
-    }
+  }
+  if (!pointerBytes && previous?.has_pointer) {
+    throw new Error("pointer.json disappeared upstream after a previous sync had one (fail-closed)");
   }
 
   const manifestRes = await fetchBounded(`${upstream}/manifest.json`, fetchFn, timeoutMs, 1024 * 1024);
@@ -375,7 +378,8 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   } else if (revRes.status !== 404) {
     throw new Error(`revocations.json fetch returned HTTP ${revRes.status} (fail-closed)`);
   }
-  if (!revBytes && previous?.has_revocations) {
+  const hadRevocations = Boolean(previous?.has_revocations) || existsSync(join(dataDir, "catalog", "current", "revocations.json"));
+  if (!revBytes && hadRevocations) {
     throw new Error("revocations.json disappeared upstream after a previous sync had one (fail-closed)");
   }
 
@@ -498,6 +502,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     package_count: packageTasks.length,
     signature_pack_count: packTasks.length,
     has_revocations: Boolean(revBytes && revSigBytes),
+    has_pointer: Boolean(pointerBytes && pointerSigBytes),
     last_sync_at: new Date(nowMs).toISOString(),
     packages_downloaded: packagesDownloaded,
     packages_reused: packagesReused,
