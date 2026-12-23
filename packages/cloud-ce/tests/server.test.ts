@@ -2237,4 +2237,104 @@ describe("Cloud CE local-agent interoperability", () => {
       );
     }
   });
+
+  it("serves standalone /revocations.json and /freshness.json only when present at load, and refuses post-load tampering (D-05)", async () => {
+    const dir = makeTempDir("jfi-cloud-ce-aux-");
+    mkdirSync(join(dir, "packages"), { recursive: true });
+    writeFileSync(
+      join(dir, "catalog.json"),
+      JSON.stringify({
+        catalog_version: "1.0.0",
+        sequence: 1,
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        packages: {},
+      }),
+      "utf8",
+    );
+    const revBody = JSON.stringify({
+      schema_version: 1,
+      sequence: 2,
+      issued_at: "2026-12-13T00:00:00Z",
+      expires_at: "2027-12-13T00:00:00Z",
+      revoked_content_hashes: [],
+      revoked_packages: [],
+    });
+    const freshBody = JSON.stringify({ sequence: 1, expires_at: "2027-01-01T00:00:00Z" });
+    writeFileSync(join(dir, "revocations.json"), revBody, "utf8");
+    writeFileSync(join(dir, "freshness.json"), freshBody, "utf8");
+    writeFileSync(join(dir, "freshness.json.sig"), "ab".repeat(64), "utf8");
+    const server = createCloudCeServer({
+      apiKey: makeTestApiKey("aux"),
+      confirmationSecret: makeTestSecret(),
+      catalogDir: dir,
+      allowUnsignedCatalog: true,
+    });
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const rRev = await fetch(`${base}/revocations.json`);
+      expect(rRev.status).toBe(200);
+      expect(rRev.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+      expect(await rRev.text()).toBe(revBody);
+
+      const hFresh = await fetch(`${base}/freshness.json`, { method: "HEAD" });
+      expect(hFresh.status).toBe(200);
+      expect(await hFresh.text()).toBe("");
+
+      const rSig = await fetch(`${base}/freshness.json.sig`);
+      expect(rSig.status).toBe(200);
+      expect(await rSig.text()).toBe("ab".repeat(64));
+
+      // Absent at load => 404, and a file dropped in after load is never served.
+      expect((await fetch(`${base}/revocations.json.sig`)).status).toBe(404);
+      writeFileSync(join(dir, "revocations.json.sig"), "cd".repeat(64), "utf8");
+      expect((await fetch(`${base}/revocations.json.sig`)).status).toBe(404);
+
+      // Post-load tampering is refused (integrity pinned at load).
+      writeFileSync(join(dir, "revocations.json"), revBody.replace("\"sequence\":2", "\"sequence\":3"), "utf8");
+      writeFileSync(join(dir, "freshness.json"), JSON.stringify({ sequence: 99 }), "utf8");
+      writeFileSync(join(dir, "freshness.json.sig"), "ef".repeat(64), "utf8");
+      for (const route of ["/revocations.json", "/freshness.json", "/freshness.json.sig"]) {
+        const r = await fetch(`${base}${route}`);
+        expect(r.status).toBe(500);
+        expect(((await r.json()) as { code: string }).code).toBe("CATALOG_INTEGRITY_ERROR");
+      }
+    } finally {
+      await new Promise<void>((res, rej) => server.close((err) => (err ? rej(err) : res())));
+    }
+  });
+
+  it("404s standalone /revocations.json and /freshness.json when absent at load (D-05)", async () => {
+    const dir = makeTempDir("jfi-cloud-ce-aux-absent-");
+    mkdirSync(join(dir, "packages"), { recursive: true });
+    writeFileSync(
+      join(dir, "catalog.json"),
+      JSON.stringify({
+        catalog_version: "1.0.0",
+        sequence: 1,
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        packages: {},
+      }),
+      "utf8",
+    );
+    const server = createCloudCeServer({
+      apiKey: makeTestApiKey("aux2"),
+      confirmationSecret: makeTestSecret(),
+      catalogDir: dir,
+      allowUnsignedCatalog: true,
+    });
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      for (const route of ["/revocations.json", "/freshness.json", "/freshness.json.sig"]) {
+        expect((await fetch(`${base}${route}`)).status).toBe(404);
+      }
+    } finally {
+      await new Promise<void>((res, rej) => server.close((err) => (err ? rej(err) : res())));
+    }
+  });
 });

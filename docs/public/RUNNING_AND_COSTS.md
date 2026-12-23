@@ -1,8 +1,10 @@
 # Running JustFixIt and who pays
 
-These are pre-release guides. Source preview works within the recorded build
-limits; a complete public self-hosted middleware deployment and a public shared
-AI service are not yet provided. See [release status](RELEASE_STATUS.md).
+These are pre-release guides. A self-hosted Community Edition server
+(`@justfixit/cloud-ce`, Apache-2.0) with Docker Compose and BYO-GCP starters is
+available in this repository (see [SELF_HOSTING.md](SELF_HOSTING.md)); a public
+shared hosted AI service is not yet provided. See
+[release status](RELEASE_STATUS.md).
 
 ## Choose a starting point
 
@@ -29,13 +31,14 @@ execution requires explicit `--execute`, a valid signature, and interactive
 confirmation. A preview or local signature is not certification, consent or
 proof that repair/restore succeeds.
 
-The public client/JFX/signing components are an open core. Hosted repair intelligence,
-curation and platform services are separate proprietary components today. Having
-public client code does not give you the private server source or permission to
-redistribute it. Some dependencies/assets still need clearance before the curated
-public release. The middleware must be explicitly licensed/provided, or replaced
-with an independently owned compatible implementation, before a full self-hosted
-launch can be promised.
+The public agent, JFX, signing, MCP, SDK, and Cloud Community Edition
+(`@justfixit/cloud-ce`) components are Apache-2.0 open source. See
+[SELF_HOSTING.md](SELF_HOSTING.md) for the Docker Compose and BYO-GCP Cloud Run
+starters that serve a signed static catalog and `/api/v1/*` with optional local
+Ollama fallback. Hosted repair intelligence, curation and multi-tenant platform
+services are separate proprietary components today. Having public client and
+Community Edition code does not give you the private hosted server source or
+permission to redistribute it.
 
 ## Checklist for an independent operator
 
@@ -59,11 +62,16 @@ Before exposing a service, you need all of the following, with your own owners:
 7. Evidence that your actual install, restart, network-denial, paid-work denial and
    restore paths behave as intended on each supported OS.
 
-This checklist describes requirements. It is not a claim they are all implemented.
-The current root Compose file is not a verified full-stack launch recipe: service
-origin/port and emulator wiring need work. API startup failure no longer selects a
-simulated fallback, but successful startup does not prove provider availability or
-durable stores. Do not expose a development/in-memory service as production.
+This checklist describes requirements for operating a service. It is not a
+claim that every item is automated out of the box. The self-hosted starter is
+[`packages/cloud-ce/docker-compose.yml`](../../packages/cloud-ce/docker-compose.yml)
+(there is no root Compose file in this repository); see
+[SELF_HOSTING.md](SELF_HOSTING.md) for required environment variables
+(`CLOUD_CE_API_KEY` or `CLOUD_CE_API_KEYS_JSON`, `CLOUD_CE_CONFIRMATION_SECRET`,
+and a signed catalog + trusted key). API startup failure no longer selects a
+simulated fallback, and successful startup does not prove external provider
+availability or durable stores. Do not expose a development/in-memory service
+as production.
 
 ## Own credits, company credits and project subsidies
 

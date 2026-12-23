@@ -61,6 +61,7 @@ Free-Tier template for [JustFixIt.AI](https://justfixit.ai).
   - [Python SDK (`packages/sdk/python`)](#python-sdk-packagessdkpython)
 - [Configuration (environment variables)](#configuration-environment-variables)
 - [Community Edition vs. JustFixIt Cloud](#community-edition-vs-justfixit-cloud)
+- [OSS Operator & Volunteer Guides](#oss-operator--volunteer-guides)
 - [Repository layout](#repository-layout)
 - [Contributing, security, and license](#contributing-security-and-license)
   - [How to Contribute & Submit a PR](#how-to-contribute--submit-a-pr)
@@ -431,6 +432,19 @@ justfixit-cloud-ce/
     └── ai-providers/                   optional multi-provider / Ollama model router
 ```
 
+## OSS Operator & Volunteer Guides
+
+Start at the **[OSS Ecosystem Guides Hub](docs/public/OSS_ECOSYSTEM_GUIDES.md)** — every role works with **zero official JustFixIt signing keys**:
+
+| Guide | What It Covers | Status |
+| --- | --- | --- |
+| [Volunteer Signed Read-Only Mirror (`OSS-1`)](docs/public/VOLUNTEER_MIRROR.md) | Zero-trust CDN mirror (`@justfixit/mirror-node`, ~2.4 MB disk) | PR open (`cloud-ce#21`) |
+| [BYO-LLM Fix Drafting (`OSS-2`)](docs/public/BYO_LLM_FIX_DRAFTING.md) | Draft unsigned JFX 1.0 fixes with Ollama / OpenAI / Anthropic / Gemini (`jfx draft`) | PR open (`jfx#39`) |
+| [Small Business Private Repair Hub (`OSS-3`)](docs/public/SMALL_BUSINESS.md) | Fleet-only hub with canary rollouts, `0600` audit logs & MDM scripts | PR open (`cloud-ce#22`) |
+| [Community Catalog Taps (`OSS-4`)](docs/public/COMMUNITY_TAPS.md) | Homebrew-style opt-in niche catalogs (`tap-init` / `tap-verify`) | Phase 1 PR open (`cloud-ce#23`) |
+| [Independent Transparency Witness (`OSS-5`)](docs/public/TRANSPARENCY_WITNESS.md) | Hash-chained equivocation/rollback/parity watchdog (`@justfixit/witness-node`) | PR open (`cloud-ce#24`) |
+| [Ephemeral Sandbox PR Test Runners (`OSS-6`)](docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md) | Open RFC / help-wanted 4-phase roadmap ([`cloud-ce#26`](https://github.com/JustFixIt-AI/justfixit-cloud-ce/issues/26)) | Help Wanted (RFC) |
+
 ## Contributing, security, and license
 
 ### How to Contribute & Submit a PR
@@ -459,6 +473,39 @@ Never open a public issue for a vulnerability. Use GitHub Private Vulnerability 
 ## Community Catalog Taps (OSS-4)
 
 Publish or opt into Homebrew-style third-party JFX 1.0 fix catalogs using your own Ed25519 key (zero official key sharing, namespace-scoped, never auto-fixed) — see [`docs/public/COMMUNITY_TAPS.md`](docs/public/COMMUNITY_TAPS.md) for `cloud-ce-catalog tap-init` / `tap-verify` and the 3-phase roadmap.
+
+## Run an Independent Transparency Witness (OSS-5)
+
+Independently audit JustFixIt.AI signed catalog releases, detect split-view/equivocation, rollbacks, alias parity drift, mirror divergence, and catalog expiry using [`packages/witness-node/`](packages/witness-node/README.md) (`@justfixit/witness-node`, Apache-2.0, zero runtime dependencies):
+
+```bash
+cd packages/witness-node
+docker compose up -d --build
+# or run one-shot verification via Node.js 22+:
+node dist/cli.js once \
+  --primary https://updates.justfixit.ai \
+  --manifest-alias https://justfixit.ai/downloads/manifest.json \
+  --log ./witness-log.jsonl
+```
+
+## Run a Volunteer Mirror Node (OSS-1)
+
+Want to help JustFixIt.AI without running a full Cloud CE server or holding any keys? [`packages/mirror-node/`](packages/mirror-node/README.md) ships a **zero-trust, zero-runtime-dependency** signed read-only catalog mirror (~2.4 MB for the live 320-package catalog):
+
+```sh
+cd packages/mirror-node
+
+# Localhost-only mirror (binds 127.0.0.1:8090)
+docker compose up -d --build
+
+# Public HTTPS mirror with automatic Caddy TLS certificate
+MIRROR_DOMAIN=mirror.your-domain.org docker compose --profile caddy up -d --build
+
+# Independently verify any mirror URL (zero-trust health crawler)
+node dist/cli.js check --url https://mirror.your-domain.org
+```
+
+Mirrors hold **zero private signing keys** — every catalog, revocation list, and `.jfx` package is verified against JustFixIt's pinned public key (`PRIMARY_SIGNING_KEY`) before promotion and again fail-closed by `justfixit-agent`. Users opt in via `JUSTFIXIT_CATALOG_MIRRORS=https://mirror.your-domain.org`.
 
 ### Published Licenses & Governance
 
