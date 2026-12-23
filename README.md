@@ -456,6 +456,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/public/CONTRIBUTING.md](docs/publi
 
 Never open a public issue for a vulnerability. Use GitHub Private Vulnerability Reporting (**Security** tab → **Report a vulnerability**) or email `security@justfixit.ai`. See [SECURITY.md](SECURITY.md).
 
+## Community Catalog Taps (OSS-4)
+
+Publish or opt into Homebrew-style third-party JFX 1.0 fix catalogs using your own Ed25519 key (zero official key sharing, namespace-scoped, never auto-fixed) — see [`docs/public/COMMUNITY_TAPS.md`](docs/public/COMMUNITY_TAPS.md) for `cloud-ce-catalog tap-init` / `tap-verify` and the 3-phase roadmap.
+
 ### Published Licenses & Governance
 
 | Document / Resource | Purpose |
