@@ -212,6 +212,45 @@ describe("@justfixit/witness-node", () => {
     });
   });
 
+  it("does not let an unsigned or wrongly signed catalog poison the sequence baseline", async () => {
+    await withTempDir(async (dir) => {
+      const kp = makeKeypair();
+      const attacker = makeKeypair();
+      const primary = "https://updates.example.org";
+      const logPath = join(dir, "witness-log.jsonl");
+
+      const forged = makeCatalog(999999999, FUTURE_EXP, 1);
+      const r1 = await runWitnessCheck({
+        primaryUrl: primary,
+        logPath,
+        trustedPublicKeyHex: kp.pubHex,
+        nowMs: NOW_MS,
+        fetchImpl: createMockFetch({
+          [`${primary}/manifest.json`]: { body: makeManifest(primary, "catalog-v999999999", forged.sha256) },
+          [`${primary}/releases/catalog-v999999999/catalog.json`]: { body: forged.body },
+          [`${primary}/releases/catalog-v999999999/catalog.json.sig`]: { body: attacker.signV1(forged.body) },
+        }),
+      });
+      assert.ok(r1.alerts.some((a) => a.code === "INVALID_CATALOG_SIGNATURE"), JSON.stringify(r1.alerts.map((a) => a.code)));
+
+      const real = makeCatalog(10, FUTURE_EXP, 1);
+      const r2 = await runWitnessCheck({
+        primaryUrl: primary,
+        logPath,
+        trustedPublicKeyHex: kp.pubHex,
+        nowMs: NOW_MS,
+        fetchImpl: createMockFetch({
+          [`${primary}/manifest.json`]: { body: makeManifest(primary, "catalog-v10", real.sha256) },
+          [`${primary}/releases/catalog-v10/catalog.json`]: { body: real.body },
+          [`${primary}/releases/catalog-v10/catalog.json.sig`]: { body: kp.signV1(real.body) },
+        }),
+      });
+      const codes = new Set(r2.alerts.map((a) => a.code));
+      assert.ok(!codes.has("ROLLBACK_DETECTED"), "forged sequence must not become the baseline");
+      assert.ok(!codes.has("EQUIVOCATION_DETECTED"));
+    });
+  });
+
   it("detects rollback, alias drift, mirror divergence/staleness, expiry, and invalid signatures", async () => {
     await withTempDir(async (dir) => {
       const kp = makeKeypair();

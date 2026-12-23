@@ -70,6 +70,7 @@ export interface WitnessLogEntryBody {
   catalog_expires_at?: string;
   package_count?: number;
   has_revocations?: boolean;
+  signature_valid?: boolean;
   alias_manifest_sha256?: string;
   alias_catalog_dir?: string;
   alias_catalog_sha256?: string;

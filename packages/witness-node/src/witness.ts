@@ -677,7 +677,8 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
   }
 
   // Historical rollback & equivocation checks against prior verified chain.
-  if (primary.catalogSequence !== undefined && primary.catalogSequence > 0) {
+  const verifiedPrimary = primary.signatureValid === true;
+  if (verifiedPrimary && primary.catalogSequence !== undefined && primary.catalogSequence > 0) {
     if (logState.maxSequence > 0 && primary.catalogSequence < logState.maxSequence) {
       alerts.push({
         code: "ROLLBACK_DETECTED",
@@ -738,8 +739,9 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
       ...(manifestAliasUrl ? { manifest_alias_url: manifestAliasUrl } : {}),
       trusted_public_key_hex: pubKeyHex,
       ...(primary.catalogDir ? { catalog_dir: primary.catalogDir } : {}),
-      ...(primary.catalogSequence !== undefined ? { catalog_sequence: primary.catalogSequence } : {}),
-      ...(primary.catalogSha256 ? { catalog_sha256: primary.catalogSha256 } : {}),
+      ...(verifiedPrimary && primary.catalogSequence !== undefined ? { catalog_sequence: primary.catalogSequence } : {}),
+      ...(verifiedPrimary && primary.catalogSha256 ? { catalog_sha256: primary.catalogSha256 } : {}),
+      signature_valid: verifiedPrimary,
       ...(primary.catalogExpiresAt ? { catalog_expires_at: primary.catalogExpiresAt } : {}),
       ...(primary.packageCount !== undefined ? { package_count: primary.packageCount } : {}),
       ...(primary.hasRevocations !== undefined ? { has_revocations: primary.hasRevocations } : {}),
