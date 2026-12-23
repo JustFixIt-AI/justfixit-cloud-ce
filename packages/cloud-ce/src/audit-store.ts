@@ -9,12 +9,17 @@
  */
 
 import {
-  appendFileSync,
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  renameSync,
+  writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -80,10 +85,12 @@ function csvCell(value: unknown): string {
 export class OutcomeAuditStore {
   private readonly records: StoredOutcomeRecord[] = [];
   private readonly maxRecords: number;
+  private readonly maxFileBytes: number;
   private readonly filePath: string | null;
 
-  constructor(options: { dataDir?: string; maxRecords?: number } = {}) {
+  constructor(options: { dataDir?: string; maxRecords?: number; maxFileBytes?: number } = {}) {
     this.maxRecords = options.maxRecords ?? 1000;
+    this.maxFileBytes = options.maxFileBytes ?? 32 * 1024 * 1024;
     const rawDir = options.dataDir?.trim();
     if (!rawDir) {
       this.filePath = null;
@@ -142,17 +149,28 @@ export class OutcomeAuditStore {
     this.pushMemory(record);
     if (!this.filePath) return;
     assertSafePath(this.filePath);
-    const existed = existsSync(this.filePath);
-    appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    if (!existed) {
-      try {
-        chmodSync(this.filePath, 0o600);
-      } catch {
-        // Best-effort on filesystems without POSIX mode bits
+    const line = `${JSON.stringify(record)}\n`;
+    const open = (): number =>
+      openSync(
+        this.filePath as string,
+        fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+    let fd = open();
+    try {
+      if (fstatSync(fd).size + Buffer.byteLength(line) > this.maxFileBytes) {
+        closeSync(fd);
+        renameSync(this.filePath, `${this.filePath}.1`);
+        fd = open();
       }
+      writeSync(fd, line);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      chmodSync(this.filePath, 0o600);
+    } catch {
+      // Best-effort on filesystems without POSIX mode bits
     }
   }
 

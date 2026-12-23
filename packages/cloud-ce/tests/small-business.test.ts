@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -40,6 +40,7 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     // Server instance 1
     const s1 = createCloudCeServer({
       apiKeys: { alice: aliceKey, bob: bobKey },
+      adminActors: ["bob"],
       confirmationSecret: secret,
       dataDir,
     });
@@ -85,6 +86,7 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     // Server instance 2 reloads persisted outcomes.jsonl
     const s2 = createCloudCeServer({
       apiKeys: { alice: aliceKey, bob: bobKey },
+      adminActors: ["bob"],
       confirmationSecret: secret,
       dataDir,
     });
@@ -106,6 +108,16 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
       expect(filtered.outcomes[0].actor).toBe("actor:alice");
       expect(filtered.outcomes[0].execution_id).toBe("exec-1");
 
+      // Non-admin actors cannot read other actors' records, and unfiltered reads are scoped to themselves.
+      const forbidden = await fetch(`${base2}/api/v1/audit/outcomes?actor=actor:bob`, {
+        headers: { Authorization: `Bearer ${aliceKey}` },
+      });
+      expect(forbidden.status).toBe(403);
+      const scoped = (await (
+        await fetch(`${base2}/api/v1/audit/outcomes`, { headers: { Authorization: `Bearer ${aliceKey}` } })
+      ).json()) as { outcomes: Array<{ actor: string }> };
+      expect(scoped.outcomes.every((o) => o.actor === "actor:alice")).toBe(true);
+
       const csvResp = await fetch(`${base2}/api/v1/audit/outcomes?format=csv`, {
         headers: { Authorization: `Bearer ${bobKey}` },
       });
@@ -118,6 +130,7 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
 
       // Management console HTML escapes formula/HTML content
       const html = await (await fetch(`${base2}/`)).text();
+      expect(html).not.toContain("actor:alice");
       expect(html).toContain("persistent (outcomes.jsonl)");
       expect(html).toContain("GET /api/v1/audit/outcomes?format=json|csv");
     } finally {
@@ -209,5 +222,27 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     expect(existsSync(join(policyDir, "install-policy-windows.ps1"))).toBe(true);
     expect(existsSync(join(policyDir, "install-policy-macos.sh"))).toBe(true);
     expect(existsSync(join(policyDir, "install-policy-linux.sh"))).toBe(true);
+  });
+});
+
+describe("audit store file cap", () => {
+  it("rotates outcomes.jsonl instead of growing without bound", () => {
+    const dir = mkdtempSync(join(tmpdir(), "audit-cap-"));
+    try {
+      const store = new OutcomeAuditStore({ dataDir: dir, maxFileBytes: 600 });
+      for (let i = 0; i < 20; i += 1) {
+        store.append({
+          execution_id: `exec-${i}`,
+          fix_id: "com.example.fix",
+          outcome: "success",
+          health_delta: 1,
+          recorded_at: new Date(1_700_000_000_000 + i).toISOString(),
+        } as never);
+      }
+      expect(statSync(join(dir, "outcomes.jsonl")).size).toBeLessThanOrEqual(600);
+      expect(existsSync(join(dir, "outcomes.jsonl.1"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

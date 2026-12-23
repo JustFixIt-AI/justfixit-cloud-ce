@@ -127,6 +127,12 @@ export interface CloudCeOptions {
    * deployments so confirmation tokens are strictly bound to each authenticated actor identity.
    */
   apiKeys?: Record<string, string>;
+  /**
+   * Actor ids (keys of `apiKeys`) allowed to read every actor's audit records.
+   * With per-actor keys, other actors only see their own records. Shared-key and
+   * explicit anonymous (single-tenant) deployments are treated as admin.
+   */
+  adminActors?: string[];
   /** Explicit opt-in for unauthenticated local/dev mode (default: false, fail-closed). */
   allowAnonymous?: boolean;
   /**
@@ -697,6 +703,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
   const fetchFn = options.fetchImpl ?? fetch;
   const nowFn = options.now ?? (() => Date.now());
   const resolveActor = options.resolveActor;
+  const adminActorSet = new Set((options.adminActors ?? []).map((a) => `actor:${a.trim()}`));
 
   const { catalogRootReal, state: catalogState } = loadCatalogRecords(
     options.catalogDir,
@@ -1179,10 +1186,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
         const recentRows = allOutcomes
           .slice(-10)
           .reverse()
-          .map(
-            (o) =>
-              `<tr><td>${escapeHtml(o.recorded_at)}</td><td>${escapeHtml(o.actor ?? "-")}</td><td>${escapeHtml(o.fix_id.slice(0, 32))}</td><td>${escapeHtml(o.outcome)}</td></tr>`,
-          )
+          .map((o) => `<tr><td>${escapeHtml(o.recorded_at)}</td><td>${escapeHtml(o.outcome)}</td></tr>`)
           .join("");
         const html = `<!doctype html>
 <html lang="en">
@@ -1201,7 +1205,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       <li>Recorded outcomes: <strong>${escapeHtml(String(allOutcomes.length))}</strong> (${escapeHtml(String(successCount))} succeeded)</li>
     </ul>
     <h2>Recent Outcomes</h2>
-    ${recentRows ? `<table><thead><tr><th>Time</th><th>Actor</th><th>Fix</th><th>Outcome</th></tr></thead><tbody>${recentRows}</tbody></table>` : "<p>No outcomes recorded yet.</p>"}
+    ${recentRows ? `<table><thead><tr><th>Time</th><th>Outcome</th></tr></thead><tbody>${recentRows}</tbody></table>` : "<p>No outcomes recorded yet.</p>"}
     <h2>Endpoints</h2>
     <ul>
       <li><code>GET /health</code></li>
@@ -1764,8 +1768,18 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           }
           limit = Number(rawLimit.trim());
         }
+        const perActor = actorKeyPairs.some((p) => p.actor.startsWith("actor:"));
+        const isAdmin = !perActor || adminActorSet.has(authenticatedActor);
+        const requestedActor = url.searchParams.get("actor") ?? undefined;
+        if (!isAdmin && requestedActor !== undefined && requestedActor !== authenticatedActor) {
+          sendJson(res, 403, {
+            error: "Audit records of other actors require an admin actor",
+            code: "AUDIT_FORBIDDEN",
+          });
+          return;
+        }
         const rows = auditStore.query({
-          actor: url.searchParams.get("actor") ?? undefined,
+          actor: isAdmin ? requestedActor : authenticatedActor,
           fixId: url.searchParams.get("fix_id") ?? undefined,
           outcome: url.searchParams.get("outcome") ?? undefined,
           limit,
