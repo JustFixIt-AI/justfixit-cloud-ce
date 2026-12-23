@@ -187,6 +187,12 @@ function validateNamespacePrefix(prefix: string): void {
   }
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 export function validateCommunityTapDescriptor(
   input: Omit<CommunityTapDescriptor, "schema_version" | "enabled"> & {
     schema_version?: number;
@@ -209,7 +215,7 @@ export function validateCommunityTapDescriptor(
     throw new Error(`Invalid display_name for tap "${tapId}"`);
   }
 
-  const rawUrl = String(input.catalog_url ?? "").trim().replace(/\/+$/, "");
+  const rawUrl = trimTrailingSlashes(String(input.catalog_url ?? "").trim());
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);

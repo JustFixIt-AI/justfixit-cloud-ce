@@ -19,7 +19,11 @@
 import {
   chmodSync,
   existsSync,
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
+  openSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -146,6 +150,23 @@ function resolvePublicKeyHex(rawArg: string): string {
 /**
  * Execute the `cloud-ce-catalog` CLI and return a process exit code (`0` = ok, `1` = error).
  */
+function readTapDescriptorFile(tapPath: string): string {
+  const refuse = () => new Error(`Refusing to read tap descriptor from symlink or invalid file: ${tapPath}`);
+  let fd: number;
+  try {
+    fd = openSync(tapPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch {
+    throw refuse();
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > 65536) throw refuse();
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function runCatalogCli(
   argv: string[],
   io: CatalogCliIo = {
@@ -342,11 +363,7 @@ export function runCatalogCli(
         throw new Error("tap-verify requires --tap <justfixit-tap.json> and --catalog <dir>");
       }
       const tapPath = resolve(tapArg.trim());
-      const st = lstatSync(tapPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > 65536) {
-        throw new Error(`Refusing to read tap descriptor from symlink or invalid file: ${tapPath}`);
-      }
-      const descriptor = JSON.parse(readFileSync(tapPath, "utf8")) as CommunityTapDescriptor;
+      const descriptor = JSON.parse(readTapDescriptorFile(tapPath)) as CommunityTapDescriptor;
       const result = verifyTapCatalogCompliance(descriptor, catalogArg.trim());
       io.stdout(
         `Verified community tap '${result.descriptor.tap_id}' (${result.packageCount} package(s), namespaces: ${result.descriptor.allowed_namespace_prefixes.join(", ")})`,

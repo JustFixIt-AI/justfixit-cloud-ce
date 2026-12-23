@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -244,5 +244,40 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
       { stdout: () => {}, stderr: (l) => errVerify.push(l) },
     );
     expect(codeVerify, errVerify.join("\n")).toBe(0);
+  });
+  it("trims catalog_url trailing slashes in linear time on hostile input", () => {
+    const kp = generateSigningKeypair();
+    const started = Date.now();
+    try {
+      validateCommunityTapDescriptor({
+        tap_id: "homelab-fixes",
+        display_name: "Homelab Community Fixes",
+        catalog_url: `https://homelab-fixes.example.org/${"/".repeat(200_000)}x`,
+        public_key: kp.publicKeyHex,
+        allowed_namespace_prefixes: ["org.homelab."],
+      });
+    } catch {
+      // rejection is fine; only the running time matters here
+    }
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it("tap-verify refuses symlinked and oversized tap descriptors", () => {
+    const dir = makeTempDir("jfi-tap-refuse-");
+    const real = join(dir, "real.json");
+    writeFileSync(real, "{}");
+    const link = join(dir, "link.json");
+    symlinkSync(real, link);
+    const big = join(dir, "big.json");
+    writeFileSync(big, " ".repeat(70_000));
+    for (const target of [link, big]) {
+      const err: string[] = [];
+      const code = runCatalogCli(["tap-verify", "--tap", target, "--catalog", dir], {
+        stdout: () => {},
+        stderr: (l) => err.push(l),
+      });
+      expect(code).not.toBe(0);
+      expect(err.join("\n")).toMatch(/Refusing to read tap descriptor/);
+    }
   });
 });
