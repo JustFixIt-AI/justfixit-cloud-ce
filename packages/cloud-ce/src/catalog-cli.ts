@@ -164,6 +164,13 @@ function resolvePublicKeyHex(rawArg: string): string {
 
 function readTapDescriptorFile(tapPath: string): string {
   const refuse = () => new Error(`Refusing to read tap descriptor from symlink or invalid file: ${tapPath}`);
+  let before;
+  try {
+    before = lstatSync(tapPath, { bigint: true });
+  } catch {
+    throw refuse();
+  }
+  if (before.isSymbolicLink()) throw refuse();
   let fd: number;
   try {
     fd = openSync(tapPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -171,8 +178,9 @@ function readTapDescriptorFile(tapPath: string): string {
     throw refuse();
   }
   try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > 65536) throw refuse();
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.size > 65536n) throw refuse();
+    if (st.ino !== before.ino || st.dev !== before.dev) throw refuse();
     return readFileSync(fd, "utf8");
   } finally {
     closeSync(fd);
