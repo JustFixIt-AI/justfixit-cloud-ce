@@ -20,6 +20,19 @@ export {
   type PackageRiskLevel,
 } from "./server.js";
 export {
+  OutcomeAuditStore,
+  type AuditOutcomeValue,
+  type OutcomeQueryOptions,
+  type StoredOutcomeRecord,
+} from "./audit-store.js";
+export {
+  buildFleetPolicyBundle,
+  validateFleetCatalogUrl,
+  writeFleetPolicyBundle,
+  type FleetPolicyBundle,
+  type FleetPolicyInput,
+} from "./fleet-policy.js";
+export {
   ARTIFACT_SIG_DOMAINS,
   DEFAULT_CATALOG_EXPIRES_IN_DAYS,
   HYBRID_CATALOG_V2_ALG,
@@ -43,7 +56,9 @@ export {
   type ArtifactDomainPrefix,
   type BuildCatalogOptions,
   type BuildCatalogResult,
+  type CatalogKillSwitch,
   type CatalogPackageEntry,
+  type CatalogRolloutPolicy,
   type CatalogVersionEntry,
   type HybridCatalogKeypairV2,
   type HybridCatalogPublicKeyV2,
@@ -184,6 +199,7 @@ export function buildCloudCeOptionsFromEnv(
     ...(rawApiKeysJson ? { apiKeys: parseApiKeysJson(rawApiKeysJson) } : {}),
     allowAnonymous: env.CLOUD_CE_ALLOW_ANONYMOUS === "true",
     confirmationSecret: env.CLOUD_CE_CONFIRMATION_SECRET,
+    dataDir: env.CLOUD_CE_DATA_DIR,
     ollamaBaseUrl: env.OLLAMA_BASE_URL,
     ollamaModel: env.OLLAMA_MODEL,
   };
