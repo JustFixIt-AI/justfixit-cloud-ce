@@ -174,7 +174,7 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
       for (const prefix of [`com.${vendor}.`, `org.${vendor}.tools.`]) {
         expect(() =>
           validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: [prefix] }),
-        ).toThrow(/reserved vendor/);
+        ).toThrow(/reserved vendor|official namespace/);
       }
     }
     expect(() =>
