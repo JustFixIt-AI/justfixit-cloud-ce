@@ -18,9 +18,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "clean": "rm -rf dist tsconfig.tsbuildinfo",
-    "lint": "eslint src/ --ignore-pattern 'src/generated/**' --max-warnings 0",
-    "sync:types": "cd ../local-agent && cargo test -p justfixit-types --features ts-export export_bindings"
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
   },
   "devDependencies": {
     "typescript": "^5.7.0"
