@@ -726,24 +726,24 @@ describe("@justfixit/witness-node", () => {
 
   it("classifies empty/unparsable, own-pid-foreign-nonce and dead-pid locks as stale only when appropriate", async () => {
     await withTempDir(async (dir) => {
-      const logPath = join(dir, "witness-log.jsonl");
-      const lock = `${logPath}.lock`;
-
-      writeFileSync(lock, "");
-      await assert.rejects(withWitnessLogLock(logPath, async () => undefined), WitnessLogIntegrityError);
       const old = new Date(Date.now() - 60_000);
-      utimesSync(lock, old, old);
-      await withWitnessLogLock(logPath, async () => undefined);
-      assert.equal(existsSync(lock), false);
+      const plantLock = (name: string, content: string, aged: boolean) => {
+        const logPath = join(dir, `${name}.jsonl`);
+        const lock = `${logPath}.lock`;
+        writeFileSync(lock, content);
+        if (aged) utimesSync(lock, old, old);
+        return { lock, run: () => withWitnessLogLock(logPath, async () => undefined) };
+      };
 
-      writeFileSync(lock, "{not json");
-      utimesSync(lock, old, old);
-      await withWitnessLogLock(logPath, async () => undefined);
-      assert.equal(existsSync(lock), false);
-
-      writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: "not-ours", started_at: "x" }));
-      await withWitnessLogLock(logPath, async () => undefined);
-      assert.equal(existsSync(lock), false);
+      await assert.rejects(plantLock("fresh-empty", "", false).run(), WitnessLogIntegrityError);
+      for (const stale of [
+        plantLock("old-empty", "", true),
+        plantLock("old-unparsable", "{not json", true),
+        plantLock("own-pid", JSON.stringify({ pid: process.pid, nonce: "not-ours", started_at: "x" }), false),
+      ]) {
+        await stale.run();
+        assert.equal(existsSync(stale.lock), false);
+      }
     });
   });
 
