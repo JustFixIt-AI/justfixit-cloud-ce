@@ -379,7 +379,7 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
       return code === 0 ? "ok" : err.join("\n");
     };
     expect(verify(good)).toBe("ok");
-    expect(verify(good.replace("{", '{"schema_version":999,'))).toMatch(/duplicate/);
+    expect(verify(`{"schema_version":999,${good.slice(1)}`)).toMatch(/duplicate/);
     expect(verify(good.replace('"schema_version":1', '"schema_version":1.0'))).toMatch(/schema_version/);
     expect(verify(good.replace('"schema_version":1', '"schema_version":1e0'))).toMatch(/schema_version/);
     expect(verify(good.replace('"Homelab"', '"Home\\ud800lab"'))).toMatch(/surrogate/);

@@ -472,7 +472,7 @@ Never open a public issue for a vulnerability. Use GitHub Private Vulnerability 
 
 ## Community Catalog Taps (OSS-4)
 
-Publish or opt into Homebrew-style third-party JFX 1.0 fix catalogs using your own Ed25519 key (zero official key sharing, namespace-scoped, never auto-fixed) — see [`docs/public/COMMUNITY_TAPS.md`](docs/public/COMMUNITY_TAPS.md) for `cloud-ce-catalog tap-init` / `tap-verify` and the 3-phase roadmap.
+Publish or opt into Homebrew-style third-party JFX 1.0 fix catalogs using your own Ed25519 key (zero official key sharing, namespace-scoped; not active yet: the agent validates tap settings but installs nothing from a tap) — see [`docs/public/COMMUNITY_TAPS.md`](docs/public/COMMUNITY_TAPS.md) for `cloud-ce-catalog tap-init` / `tap-verify` and the 3-phase roadmap.
 
 ## Small Business & Team Private Repair Hub (OSS-3)
 
