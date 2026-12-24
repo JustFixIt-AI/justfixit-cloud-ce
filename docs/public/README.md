@@ -8,8 +8,8 @@ and `justfixit-cloud-ce`, plus fork-safe public CI active.
 executes by default without signature checks, an unauthenticated MCP HTTP transport,
 and a Cloud CE server that does not verify its catalog). Details are in
 [Release status](RELEASE_STATUS.md).
-Signed/notarized desktop installers (`justfixit-agent` `.dmg`/`.pkg`/`.msi`/`.exe`),
-hosted local GGUF weights, and live Windows Chaos/Apply-Undo hardware QA remain pending
+Signed/notarized macOS (`.dmg`), Authenticode-signed Windows (`-setup.exe`), and Linux (`.deb`/`.AppImage`) beta installers are published on `justfixit-agent`;
+GA hardening, hosted local GGUF weights, and live Windows Chaos/Apply-Undo hardware QA remain pending
 before General Availability. See [Source setup](SETUP.md#supported-build-machines) and
 [Release status](RELEASE_STATUS.md#what-the-build-guide-was-verified-on).
 
@@ -40,8 +40,8 @@ source builds, unit/integration tests, and read-only JFX `--dry-run` previews.
 Validation, local signatures, and preview output are not certification or
 permission to repair.
 
-Remaining General Availability gates are signed/notarized desktop
-installers (`.dmg`/`.pkg` and Windows `.msi`/`.exe`), hosted verified local GGUF
+Remaining General Availability gates are GA-hardened signed/notarized desktop
+installers (Windows `-setup.exe`, macOS `.dmg`, and Linux `.deb`/`.AppImage`), hosted verified local GGUF
 model artifacts, and live Windows 11 Chaos VM / Apply-Undo hardware QA.
 
 ## Open-source capabilities
