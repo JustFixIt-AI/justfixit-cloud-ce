@@ -83,14 +83,16 @@ const ARCHIVE_NAME = /^outcomes-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a
 
 /** Read a regular file owned by this process's user, never following a symlink. */
 function readRegularFile(targetPath: string): Buffer {
-  assertSafePath(targetPath);
-  if (!lstatSync(targetPath).isFile()) throw new Error("not a regular file");
-  const fd = openSync(targetPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  // Opened first and checked afterwards, so every check covers the file that is read. O_NONBLOCK keeps a FIFO from hanging.
+  const fd = openSync(targetPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const st = fstatSync(fd);
+    const st = fstatSync(fd, { bigint: true });
     if (!st.isFile()) throw new Error("not a regular file");
     const uid = process.getuid?.();
-    if (uid !== undefined && st.uid !== uid) throw new Error("not owned by the service user");
+    if (uid !== undefined && st.uid !== BigInt(uid)) throw new Error("not owned by the service user");
+    // Windows has no O_NOFOLLOW: the path itself must be the opened file, not a link to it.
+    const entry = lstatSync(targetPath, { bigint: true });
+    if (entry.isSymbolicLink() || entry.ino !== st.ino) throw new Error("path is a symlink or was replaced");
     return readFileSync(fd);
   } finally {
     closeSync(fd);

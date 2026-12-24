@@ -16,6 +16,7 @@
  *     (`justfixit-catalog-v2\n`), checks every `.jfx` file's `sha384` hash on
  *     disk, and verifies each package's Ed25519 signature against `--public-key`.
  */
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -27,6 +28,8 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -135,6 +138,18 @@ function assertNotSymlinkPath(filePath: string): void {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       throw err;
     }
+  }
+}
+
+/** Replace a file through a temp file and rename, which never writes through a symlink or hard link at `filePath`. */
+function replaceFileAtomically(filePath: string, text: string): void {
+  const tmp = `${filePath}.tmp-${randomBytes(6).toString("hex")}`;
+  try {
+    writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
+    renameSync(tmp, filePath);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
   }
 }
 
@@ -434,12 +449,18 @@ export function runCatalogCli(
       const jsonText = `${JSON.stringify(descriptor, null, 2)}\n`;
       if (typeof outArg === "string" && outArg.trim()) {
         const outPath = resolve(outArg.trim());
-        assertNotSymlinkPath(outPath);
-        if (existsSync(outPath) && flags.get("force") !== true) {
-          throw new Error(`Refusing to overwrite existing tap descriptor (use --force): ${outPath}`);
-        }
         mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, jsonText, "utf8");
+        if (flags.get("force") === true) {
+          assertNotSymlinkPath(outPath);
+          replaceFileAtomically(outPath, jsonText);
+        } else {
+          try {
+            writeFileSync(outPath, jsonText, { encoding: "utf8", flag: "wx" });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+            throw new Error(`Refusing to overwrite existing tap descriptor (use --force): ${outPath}`, { cause: err });
+          }
+        }
         io.stdout(`Wrote tap descriptor -> ${outPath}`);
       } else {
         io.stdout(jsonText.trimEnd());
