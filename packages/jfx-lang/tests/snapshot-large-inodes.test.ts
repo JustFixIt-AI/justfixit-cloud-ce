@@ -64,7 +64,8 @@ function buildPackage(steps: JfxPackage["execution"]["steps"]): JfxPackage {
 }
 
 it("captures nested directories whose 64-bit file ids round to the same number", async () => {
-  const work = realpathSync(mkdtempSync(join(tmpdir(), "jfx-ino-")));
+  // .native expands 8.3 short names such as RUNNER~1, which the path policy rejects
+  const work = realpathSync.native(mkdtempSync(join(tmpdir(), "jfx-ino-")));
   dirs.push(work);
   const baseDir = join(work, "snapshots");
   const src = join(work, "src");
