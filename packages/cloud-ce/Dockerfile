@@ -33,6 +33,8 @@ COPY --from=builder /app/prod ./
 # checkout). The server verifies it at startup; Docker Compose mounts over the same path.
 COPY --from=builder --chown=node:node /app/packages/cloud-ce/catalog /data/catalog
 ENV CLOUD_CE_CATALOG_DIR=/data/catalog
+# Writable, owner-only state dir so a fresh named volume mounted at /data/state is usable by `node`.
+RUN mkdir -p /data/state && chown node:node /data/state && chmod 0700 /data/state
 USER node
 EXPOSE 8080
 CMD ["node", "dist/index.js"]

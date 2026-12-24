@@ -149,6 +149,14 @@ function assertPublicCatalogHost(tapId: string, hostname: string): void {
   }
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function validateNamespacePrefix(prefix: string): void {
   if (prefix.length < 4 || prefix.length > 64) {
     throw new Error(`Invalid namespace prefix "${prefix}": length must be 4-64 chars`);
@@ -195,11 +203,17 @@ function trimTrailingSlashes(value: string): string {
 
 export function validateCommunityTapDescriptor(
   input: Omit<CommunityTapDescriptor, "schema_version" | "enabled"> & {
-    schema_version?: number;
-    enabled?: boolean;
+    schema_version?: unknown;
+    enabled?: unknown;
   },
   options: { allowDevHttpLoopback?: boolean } = {},
 ): CommunityTapDescriptor {
+  if (input.schema_version !== undefined && input.schema_version !== 1) {
+    throw new Error(`Unsupported tap schema_version ${JSON.stringify(input.schema_version)} (expected 1)`);
+  }
+  if (input.enabled !== undefined && typeof input.enabled !== "boolean") {
+    throw new Error("Invalid tap descriptor: enabled must be a boolean");
+  }
   const tapId = String(input.tap_id ?? "").trim();
   if (!TAP_ID_RE.test(tapId)) {
     throw new Error(
@@ -211,7 +225,7 @@ export function validateCommunityTapDescriptor(
   }
 
   const displayName = String(input.display_name ?? "").trim();
-  if (!displayName || displayName.length > 80 || /[\x00-\x1f\x7f]/.test(displayName)) {
+  if (!displayName || displayName.length > 80 || hasControlChar(displayName)) {
     throw new Error(`Invalid display_name for tap "${tapId}"`);
   }
 
@@ -220,7 +234,7 @@ export function validateCommunityTapDescriptor(
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid catalog_url for tap "${tapId}": ${rawUrl}`);
+    throw new Error(`Invalid catalog_url for tap "${tapId}"`);
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error(
@@ -262,10 +276,11 @@ export function validateCommunityTapDescriptor(
     schema_version: 1,
     tap_id: tapId,
     display_name: displayName,
-    catalog_url: rawUrl,
+    // Canonical form (lowercased host, default port stripped, no trailing slash) for dedup/hashing.
+    catalog_url: `${parsed.origin}${trimTrailingSlashes(parsed.pathname)}`,
     public_key: publicKey,
     allowed_namespace_prefixes: namespaces,
-    enabled: input.enabled ?? true,
+    enabled: input.enabled === undefined ? true : (input.enabled as boolean),
   };
 }
 
@@ -278,6 +293,9 @@ export function verifyTapCatalogCompliance(
   catalogDir: string,
   options: { allowDevHttpLoopback?: boolean; allowExpired?: boolean; now?: () => number } = {},
 ): TapComplianceResult {
+  if ((rawDescriptor as { schema_version?: unknown }).schema_version !== 1) {
+    throw new Error("Tap descriptor must declare schema_version 1");
+  }
   const descriptor = validateCommunityTapDescriptor(rawDescriptor, {
     allowDevHttpLoopback: options.allowDevHttpLoopback,
   });

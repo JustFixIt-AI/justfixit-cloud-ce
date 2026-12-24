@@ -280,4 +280,53 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
       expect(err.join("\n")).toMatch(/Refusing to read tap descriptor/);
     }
   });
+
+  it("rejects unsupported schema_version, non-boolean enabled, and canonicalizes catalog_url", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      catalog_url: "https://Taps.Example.org:443/homelab/",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    expect(() => validateCommunityTapDescriptor({ ...base, schema_version: 2 })).toThrow(/schema_version/);
+    expect(() => validateCommunityTapDescriptor({ ...base, schema_version: "1" })).toThrow(/schema_version/);
+    expect(() => validateCommunityTapDescriptor({ ...base, enabled: "false" })).toThrow(/enabled/);
+    expect(() => validateCommunityTapDescriptor({ ...base, enabled: 0 })).toThrow(/enabled/);
+    expect(validateCommunityTapDescriptor({ ...base, enabled: false }).enabled).toBe(false);
+
+    const a = validateCommunityTapDescriptor(base);
+    const b = validateCommunityTapDescriptor({ ...base, catalog_url: "https://taps.example.org/homelab" });
+    expect(a.catalog_url).toBe("https://taps.example.org/homelab");
+    expect(a.catalog_url).toBe(b.catalog_url);
+
+    expect(() => validateCommunityTapDescriptor({ ...base, display_name: "bad\u0007name" })).toThrow(/display_name/);
+  });
+
+  it("tap-verify requires schema_version 1 and tap-init refuses to overwrite without --force", () => {
+    const dir = makeTempDir("jfi-tap-cli-");
+    const kp = generateSigningKeypair();
+    const tapPath = join(dir, "justfixit-tap.json");
+    const initArgs = [
+      "tap-init", "--tap-id", "homelab-fixes", "--name", "Homelab", "--url", "https://taps.example.org/x",
+      "--public-key", kp.publicKeyHex, "--namespace", "org.homelab.", "--out", tapPath,
+    ];
+    const err: string[] = [];
+    expect(runCatalogCli(initArgs, { stdout: () => {}, stderr: (l) => err.push(l) }), err.join("\n")).toBe(0);
+    const first = readFileSync(tapPath, "utf8");
+    expect(runCatalogCli(initArgs, { stdout: () => {}, stderr: (l) => err.push(l) })).not.toBe(0);
+    expect(err.join("\n")).toMatch(/--force/);
+    expect(readFileSync(tapPath, "utf8")).toBe(first);
+    expect(runCatalogCli([...initArgs, "--force"], { stdout: () => {}, stderr: () => {} })).toBe(0);
+
+    const bad = JSON.parse(first) as Record<string, unknown>;
+    delete bad.schema_version;
+    writeFileSync(tapPath, JSON.stringify(bad), "utf8");
+    const err2: string[] = [];
+    expect(
+      runCatalogCli(["tap-verify", "--tap", tapPath, "--catalog", dir], { stdout: () => {}, stderr: (l) => err2.push(l) }),
+    ).not.toBe(0);
+    expect(err2.join("\n")).toMatch(/schema_version/);
+  });
 });

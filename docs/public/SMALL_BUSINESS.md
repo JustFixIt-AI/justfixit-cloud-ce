@@ -62,7 +62,7 @@ cd packages/cloud-ce
 docker compose up -d
 ```
 
-Outcome audit logs persist across container restarts in the `cloud_ce_state` Docker volume (`outcomes.jsonl`, mode `0600`, controlled by `CLOUD_CE_DATA_DIR`).
+Outcome audit logs persist across container restarts in the `cloud_ce_state` Docker volume (`outcomes.jsonl`, mode `0600`, controlled by `CLOUD_CE_DATA_DIR`). When the file grows past twice the in-memory window or 32 MiB, it is archived as `outcomes-<timestamp>-<id>.jsonl`. Archives are never deleted automatically, so prune them under your own retention policy.
 
 ## 4. Pin Employee Endpoints via Intune, GPO, Jamf, or Ansible
 
@@ -117,4 +117,4 @@ Apache License 2.0.
 
 ## Audit access (per-actor keys)
 
-When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only actors listed in `adminActors` can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. `outcomes.jsonl` rotates at 32 MiB into timestamped files that are never deleted automatically; apply your own retention policy.
+When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only keys whose actor is listed in `adminActors` can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. Anonymous mode cannot export audit records.

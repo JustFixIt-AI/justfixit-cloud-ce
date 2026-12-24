@@ -37,12 +37,12 @@ import {
   verifyCatalogDirectory,
   type CatalogRolloutPolicy,
 } from "./catalog-tools.js";
+import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 import {
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
   type CommunityTapDescriptor,
 } from "./tap.js";
-import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 
 export interface CatalogCliIo {
   stdout: (line: string) => void;
@@ -51,9 +51,9 @@ export interface CatalogCliIo {
 
 const USAGE = `Usage:
   cloud-ce-catalog keygen --out-dir <dir> [--force]
-  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>] [--ring <canary|early|general>] [--rollout-pct <0..100>] [--revoke <id@ver>]...
+  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>] [--ring <canary|early_access|production>] [--rollout-pct <0..100>] [--revoke <id@ver>]...
   cloud-ce-catalog verify --catalog <dir> --public-key <64-hex-or-file>
-  cloud-ce-catalog tap-init --tap-id <id> --name <label> --url <https://...> --public-key <64-hex-or-file> --namespace <prefix.> [--namespace ...] [--out <file>]
+  cloud-ce-catalog tap-init --tap-id <id> --name <label> --url <https://...> --public-key <64-hex-or-file> --namespace <prefix.> [--namespace ...] [--out <file>] [--force]
   cloud-ce-catalog tap-verify --tap <justfixit-tap.json> --catalog <dir>   (publisher self-check: trusts the key in the descriptor; NOT consumer trust verification)
   cloud-ce-catalog fleet-policy --url <https://...> --public-key <64-hex-or-file> [--out-dir <dir>] [--org <name>]
   cloud-ce-catalog --help`;
@@ -110,8 +110,8 @@ function parseFlags(args: string[]): {
       token === "--tap-id" ||
       token === "--name" ||
       token === "--url" ||
-      token === "--tap" ||
-      token === "--org"
+      token === "--org" ||
+      token === "--tap"
     ) {
       const value = args[i + 1];
       if (!value || value.startsWith("--")) {
@@ -294,10 +294,18 @@ export function runCatalogCli(
       let rollout: CatalogRolloutPolicy | undefined;
       const rawRing = flags.get("ring");
       if (rawRing !== undefined) {
-        if (typeof rawRing !== "string" || !["canary", "early", "general"].includes(rawRing.trim())) {
-          throw new Error("--ring must be one of: canary, early, general");
+        const ringAliases: Record<string, CatalogRolloutPolicy["ring"]> = {
+          canary: "canary",
+          early_access: "early_access",
+          early: "early_access",
+          production: "production",
+          general: "production",
+        };
+        const ring = typeof rawRing === "string" ? ringAliases[rawRing.trim()] : undefined;
+        if (!ring) {
+          throw new Error("--ring must be one of: canary, early_access (alias early), production (alias general)");
         }
-        rollout = { ...(rollout ?? {}), ring: rawRing.trim() as CatalogRolloutPolicy["ring"] };
+        rollout = { ...(rollout ?? {}), ring };
       }
       const rawPct = flags.get("rollout-pct");
       if (rawPct !== undefined) {
@@ -308,7 +316,7 @@ export function runCatalogCli(
         if (!Number.isSafeInteger(pct) || pct < 0 || pct > 100) {
           throw new Error("--rollout-pct must be an integer between 0 and 100");
         }
-        rollout = { ...(rollout ?? {}), rollout_pct: pct };
+        rollout = { ...(rollout ?? {}), percentage: pct };
       }
 
       const result = buildSignedCatalog(
@@ -427,6 +435,9 @@ export function runCatalogCli(
       if (typeof outArg === "string" && outArg.trim()) {
         const outPath = resolve(outArg.trim());
         assertNotSymlinkPath(outPath);
+        if (existsSync(outPath) && flags.get("force") !== true) {
+          throw new Error(`Refusing to overwrite existing tap descriptor (use --force): ${outPath}`);
+        }
         mkdirSync(dirname(outPath), { recursive: true });
         writeFileSync(outPath, jsonText, "utf8");
         io.stdout(`Wrote tap descriptor -> ${outPath}`);

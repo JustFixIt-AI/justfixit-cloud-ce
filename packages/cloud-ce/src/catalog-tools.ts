@@ -176,13 +176,60 @@ export interface CatalogPackageEntry {
   versions: Record<string, CatalogVersionEntry>;
 }
 
-export interface CatalogKillSwitch {
-  revoked_packages: string[];
+/** Mirrors the agent's Rust `RevokedPackage` (`cache/catalog.rs`). Empty `versions` revokes all versions. */
+export interface CatalogRevokedPackage {
+  package_id: string;
+  versions: string[];
+  reason: string;
 }
 
+export interface CatalogKillSwitch {
+  revoked_packages: CatalogRevokedPackage[];
+}
+
+/** Mirrors the agent's Rust `RolloutPolicy` / `RolloutRing` (`snake_case`; `percentage` 0..=100). */
 export interface CatalogRolloutPolicy {
-  ring?: "canary" | "early" | "general";
-  rollout_pct?: number;
+  ring?: "canary" | "early_access" | "production";
+  percentage?: number;
+}
+
+const ROLLOUT_RINGS: ReadonlySet<string> = new Set(["canary", "early_access", "production"]);
+const REVOKE_RE = /^([A-Za-z0-9][A-Za-z0-9._-]{2,127})@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
+const DEFAULT_REVOCATION_REASON = "revoked by catalog operator";
+
+/** Parse `<package_id>@<version>` strings into Rust-compatible kill-switch entries (fail-closed). */
+export function buildRevokedPackages(specs: readonly string[]): CatalogRevokedPackage[] {
+  const byId = new Map<string, Set<string>>();
+  for (const raw of specs) {
+    const m = REVOKE_RE.exec(raw.trim());
+    if (!m) {
+      throw new Error(`Invalid revoke spec "${raw}": expected <package_id>@<semver>`);
+    }
+    const versions = byId.get(m[1]) ?? new Set<string>();
+    versions.add(m[2]);
+    byId.set(m[1], versions);
+  }
+  return [...byId.entries()].map(([package_id, versions]) => ({
+    package_id,
+    versions: [...versions].sort(),
+    reason: DEFAULT_REVOCATION_REASON,
+  }));
+}
+
+export function validateRolloutPolicy(rollout: CatalogRolloutPolicy): CatalogRolloutPolicy {
+  if (rollout.ring !== undefined && !ROLLOUT_RINGS.has(rollout.ring)) {
+    throw new Error(`Invalid rollout ring "${String(rollout.ring)}": expected canary, early_access, or production`);
+  }
+  if (
+    rollout.percentage !== undefined &&
+    (!Number.isSafeInteger(rollout.percentage) || rollout.percentage < 0 || rollout.percentage > 100)
+  ) {
+    throw new Error("Invalid rollout percentage: expected an integer between 0 and 100");
+  }
+  return {
+    ...(rollout.ring !== undefined ? { ring: rollout.ring } : {}),
+    ...(rollout.percentage !== undefined ? { percentage: rollout.percentage } : {}),
+  };
 }
 
 export interface StaticCatalog {
@@ -233,7 +280,7 @@ export interface BuildCatalogOptions {
   now?: () => number;
   /** Optional list of revoked `<package_id>@<version>` strings for `kill_switch.revoked_packages`. */
   revokedPackages?: string[];
-  /** Optional staged rollout policy (`ring` and/or `rollout_pct` 0..100). */
+  /** Optional staged rollout policy (`ring` and/or `percentage` 0..100). */
   rollout?: CatalogRolloutPolicy;
 }
 
@@ -901,22 +948,11 @@ export function buildSignedCatalog(
     updated_at: updatedAt,
     expires_at: expiresAt,
     ...(options.revokedPackages && options.revokedPackages.length > 0
-      ? {
-          kill_switch: {
-            revoked_packages: [...new Set(options.revokedPackages.map((s) => s.trim()).filter(Boolean))],
-          },
-        }
+      ? { kill_switch: { revoked_packages: buildRevokedPackages(options.revokedPackages) } }
       : {}),
     ...(options.rollout &&
-    (options.rollout.ring !== undefined || options.rollout.rollout_pct !== undefined)
-      ? {
-          rollout: {
-            ...(options.rollout.ring !== undefined ? { ring: options.rollout.ring } : {}),
-            ...(options.rollout.rollout_pct !== undefined
-              ? { rollout_pct: options.rollout.rollout_pct }
-              : {}),
-          },
-        }
+    (options.rollout.ring !== undefined || options.rollout.percentage !== undefined)
+      ? { rollout: validateRolloutPolicy(options.rollout) }
       : {}),
     packages,
   };

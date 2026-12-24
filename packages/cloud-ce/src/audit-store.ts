@@ -11,17 +11,23 @@
 import {
   chmodSync,
   closeSync,
-  constants as fsConstants,
+  constants,
+  copyFileSync,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
-  writeSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
 
 export type AuditOutcomeValue =
   | "success"
@@ -72,27 +78,80 @@ function assertSafePath(targetPath: string): void {
   }
 }
 
+/** Exact name `rotate()` generates: `outcomes-<ISO stamp with dashes>-<8 hex>.jsonl`. */
+const ARCHIVE_NAME = /^outcomes-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}\.jsonl$/;
+
+/** Read a regular file owned by this process's user, never following a symlink. */
+function readRegularFile(targetPath: string): Buffer {
+  assertSafePath(targetPath);
+  if (!lstatSync(targetPath).isFile()) throw new Error("not a regular file");
+  const fd = openSync(targetPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error("not a regular file");
+    const uid = process.getuid?.();
+    if (uid !== undefined && st.uid !== uid) throw new Error("not owned by the service user");
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Neutralize spreadsheet formula injection (CWE-1236) and format as RFC 4180 CSV field.
  */
 function csvCell(value: unknown): string {
   const raw = value === undefined || value === null ? "" : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const safe = /^\s*[=+\-@]|^[\t\r]/.test(raw) ? `'${raw}` : raw;
   if (/[",\r\n]/.test(safe)) {
     return `"${safe.replaceAll('"', '""')}"`;
   }
   return safe;
 }
 
+function isValidStoredRecord(obj: Partial<StoredOutcomeRecord>): obj is StoredOutcomeRecord {
+  return (
+    typeof obj.execution_id === "string" &&
+    typeof obj.fix_id === "string" &&
+    typeof obj.outcome === "string" &&
+    VALID_OUTCOMES.has(obj.outcome) &&
+    typeof obj.health_delta === "number" &&
+    Number.isFinite(obj.health_delta) &&
+    typeof obj.recorded_at === "string" &&
+    (obj.actor === undefined || typeof obj.actor === "string") &&
+    (obj.problem_id === undefined || typeof obj.problem_id === "string") &&
+    (obj.execution_time_seconds === undefined ||
+      (typeof obj.execution_time_seconds === "number" && Number.isFinite(obj.execution_time_seconds)))
+  );
+}
+
+export function isAuditOutcomeValue(value: string): value is AuditOutcomeValue {
+  return VALID_OUTCOMES.has(value);
+}
+
 export class OutcomeAuditStore {
+  private diskLines = 0;
+  private readonly perActorMax: number;
   private readonly records: StoredOutcomeRecord[] = [];
   private readonly maxRecords: number;
   private readonly maxFileBytes: number;
   private readonly filePath: string | null;
+  private readonly rotateStepHook: ((step: "tmp-written" | "archived") => void) | undefined;
 
-  constructor(options: { dataDir?: string; maxRecords?: number; maxFileBytes?: number } = {}) {
+  constructor(
+    options: {
+      dataDir?: string;
+      maxRecords?: number;
+      maxFileBytes?: number;
+      perActorMaxRecords?: number;
+      /** Test seam: invoked between rotation steps; throwing simulates a crash/failure at that point. */
+      rotateStepHook?: (step: "tmp-written" | "archived") => void;
+    } = {},
+  ) {
+    this.rotateStepHook = options.rotateStepHook;
     this.maxRecords = options.maxRecords ?? 1000;
     this.maxFileBytes = options.maxFileBytes ?? 32 * 1024 * 1024;
+    this.perActorMax = Math.max(1, options.perActorMaxRecords ?? Math.ceil(this.maxRecords / 2));
     const rawDir = options.dataDir?.trim();
     if (!rawDir) {
       this.filePath = null;
@@ -105,36 +164,148 @@ export class OutcomeAuditStore {
     const filePath = join(dir, "outcomes.jsonl");
     assertSafePath(filePath);
     this.filePath = filePath;
+    this.recoverLiveFile(dir, filePath);
 
     if (existsSync(filePath)) {
+      try {
+        chmodSync(filePath, 0o600);
+      } catch {
+        // Best-effort on filesystems without POSIX mode bits
+      }
       const text = readFileSync(filePath, "utf8");
-      const lines = text.split(/\r?\n/);
-      for (const line of lines) {
+      for (const line of text.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
+        this.diskLines += 1;
         try {
           const obj = JSON.parse(trimmed) as Partial<StoredOutcomeRecord>;
-          if (
-            typeof obj.execution_id === "string" &&
-            typeof obj.fix_id === "string" &&
-            typeof obj.outcome === "string" &&
-            VALID_OUTCOMES.has(obj.outcome) &&
-            typeof obj.health_delta === "number" &&
-            Number.isFinite(obj.health_delta) &&
-            typeof obj.recorded_at === "string"
-          ) {
-            this.pushMemory(obj as StoredOutcomeRecord);
-          }
+          if (isValidStoredRecord(obj)) this.pushMemory(obj);
         } catch {
           // Skip malformed historical lines safely without crashing startup
         }
       }
+      // A crash can leave a partial last line; end it so the next record starts on its own line
+      if (text && !text.endsWith("\n")) this.writeLive("\n");
+      if (this.diskLines > this.maxRecords) this.safeRotate();
     }
   }
 
+  /**
+   * Crash recovery: drop stale rotation temp files; if the live file is missing or empty and an
+   * archive exists, restore the live file from the newest archive (archives hold full history).
+   */
+  private recoverLiveFile(dir: string, filePath: string): void {
+    const names = readdirSync(dir);
+    for (const name of names) {
+      if (/^outcomes\.jsonl\.tmp-[0-9a-f]+$/.test(name)) {
+        try {
+          unlinkSync(join(dir, name));
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    }
+    const liveMissingOrEmpty = !existsSync(filePath) || statSync(filePath).size === 0;
+    if (!liveMissingOrEmpty) return;
+    const archives = names.filter((n) => ARCHIVE_NAME.test(n)).sort().reverse();
+    let body: Buffer | undefined;
+    for (const name of archives) {
+      try {
+        body = readRegularFile(join(dir, name));
+        break;
+      } catch (err) {
+        console.error(`audit recovery skipped ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (!body) return;
+    const tmp = `${filePath}.tmp-${randomBytes(4).toString("hex")}`;
+    writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, filePath);
+  }
+
+  private safeRotate(): void {
+    try {
+      this.rotate();
+    } catch (err) {
+      console.error(`audit rotation failed (will retry): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Crash-safe rotation: (1) write the bounded window to a temp file, (2) keep the old live file as
+   * the full archive via hard link (copy fallback), (3) atomically rename the temp file over
+   * `outcomes.jsonl`. At every step the live file or a complete archive exists, so no record is lost.
+   */
+  private rotate(): void {
+    if (!this.filePath) return;
+    assertSafePath(this.filePath);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const suffix = randomBytes(4).toString("hex");
+    const archive = join(dirname(this.filePath), `outcomes-${stamp}-${suffix}.jsonl`);
+    const tmp = `${this.filePath}.tmp-${suffix}`;
+    const lines = this.windowLines();
+    const body = lines.join("\n");
+    let archived = false;
+    try {
+      writeFileSync(tmp, body ? `${body}\n` : "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+      this.rotateStepHook?.("tmp-written");
+      if (existsSync(this.filePath)) {
+        try {
+          linkSync(this.filePath, archive);
+        } catch {
+          copyFileSync(this.filePath, archive);
+        }
+        archived = true;
+        try {
+          chmodSync(archive, 0o600);
+        } catch {
+          // Best-effort on filesystems without POSIX mode bits
+        }
+      }
+      this.rotateStepHook?.("archived");
+      renameSync(tmp, this.filePath);
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // tmp may not exist
+      }
+      if (archived) {
+        try {
+          unlinkSync(archive);
+        } catch {
+          // Duplicate archive is harmless; the live file is untouched
+        }
+      }
+      throw err;
+    }
+    this.diskLines = lines.length;
+  }
+
+  private evictOldestOf(predicate: (r: StoredOutcomeRecord) => boolean): void {
+    const idx = this.records.findIndex(predicate);
+    if (idx >= 0) this.records.splice(idx, 1);
+  }
+
+  /** Bounded window with a per-actor quota so one actor cannot evict another actor's records. */
   private pushMemory(record: StoredOutcomeRecord): void {
+    const key = record.actor ?? "";
+    const countOf = (k: string) => this.records.reduce((n, r) => n + ((r.actor ?? "") === k ? 1 : 0), 0);
+    if (countOf(key) >= this.perActorMax) {
+      this.evictOldestOf((r) => (r.actor ?? "") === key);
+    }
     if (this.records.length >= this.maxRecords) {
-      this.records.shift();
+      const counts = new Map<string, number>();
+      for (const r of this.records) counts.set(r.actor ?? "", (counts.get(r.actor ?? "") ?? 0) + 1);
+      let heaviest = key;
+      let heaviestCount = -1;
+      for (const [k, c] of counts) {
+        if (c > heaviestCount) {
+          heaviest = k;
+          heaviestCount = c;
+        }
+      }
+      this.evictOldestOf((r) => (r.actor ?? "") === heaviest);
     }
     this.records.push(record);
   }
@@ -148,32 +319,51 @@ export class OutcomeAuditStore {
   }
 
   append(record: StoredOutcomeRecord): void {
-    this.pushMemory(record);
-    if (!this.filePath) return;
-    assertSafePath(this.filePath);
-    const line = `${JSON.stringify(record)}\n`;
-    const open = (): number =>
-      openSync(
-        this.filePath as string,
-        fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0),
-        0o600,
-      );
-    let fd = open();
-    try {
-      if (fstatSync(fd).size + Buffer.byteLength(line) > this.maxFileBytes) {
-        closeSync(fd);
-        renameSync(this.filePath, `${this.filePath}.${Date.now()}`);
-        fd = open();
+    if (this.filePath) {
+      assertSafePath(this.filePath);
+      const line = `${JSON.stringify(record)}\n`;
+      if (this.liveFileBytes() + Buffer.byteLength(line) > this.maxFileBytes) this.safeRotate();
+      this.writeLive(line);
+      try {
+        chmodSync(this.filePath, 0o600);
+      } catch {
+        // Best-effort on filesystems without POSIX mode bits
       }
-      writeSync(fd, line);
+      this.diskLines += 1;
+    }
+    this.pushMemory(record);
+    if (this.filePath && this.diskLines > this.maxRecords * 2) this.safeRotate();
+  }
+
+  /** Append to the live file without ever following a symlink. */
+  private writeLive(text: string): void {
+    const fd = openSync(
+      this.filePath as string,
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      writeFileSync(fd, text);
     } finally {
       closeSync(fd);
     }
-    try {
-      chmodSync(this.filePath, 0o600);
-    } catch {
-      // Best-effort on filesystems without POSIX mode bits
+  }
+
+  private liveFileBytes(): number {
+    return this.filePath && existsSync(this.filePath) ? statSync(this.filePath).size : 0;
+  }
+
+  /** Newest records that fit in half the byte cap, so a rotation always leaves room to append. */
+  private windowLines(): string[] {
+    const lines: string[] = [];
+    let bytes = 0;
+    for (let i = this.records.length - 1; i >= 0; i -= 1) {
+      const line = JSON.stringify(this.records[i]);
+      bytes += Buffer.byteLength(line) + 1;
+      if (bytes > this.maxFileBytes / 2) break;
+      lines.unshift(line);
     }
+    return lines;
   }
 
   all(): readonly StoredOutcomeRecord[] {
