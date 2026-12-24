@@ -155,7 +155,7 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     }
   });
 
-  it("refuses symlink outcomes.jsonl in OutcomeAuditStore", () => {
+  it.skipIf(process.platform === "win32")("refuses symlink outcomes.jsonl in OutcomeAuditStore", () => {
     const dir = makeTempDir("jfi-smb-sym-");
     const outside = join(makeTempDir("jfi-smb-out-"), "secret.jsonl");
     writeFileSync(outside, "", "utf8");
