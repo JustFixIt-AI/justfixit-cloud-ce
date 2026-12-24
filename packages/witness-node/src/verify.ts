@@ -204,6 +204,45 @@ function extractMappedIpv4(normalizedIpv6: string): string | null {
   return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
+function expandIpv6(ip: string): number[] | null {
+  let text = ip.toLowerCase();
+  const lastColon = text.lastIndexOf(":");
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (isIP(tail) !== 4) return null;
+    const o = tail.split(".").map((n) => Number.parseInt(n, 10));
+    text = `${text.slice(0, lastColon + 1)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - head.length - rest.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...rest].map((g) =>
+    Number.parseInt(g, 16),
+  );
+  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) return null;
+  return groups;
+}
+
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+/** Tunnel/translation IPv6 forms that embed or reach an IPv4 address (NAT64, 6to4, Teredo, IPv4-compatible). */
+function isDisallowedTransitionIpv6(groups: number[], allowLoopback: boolean): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // ::/96 IPv4-compatible
+  if (g0 === 0x64 && g1 === 0xff9b) {
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return isDisallowedIpv4(groupsToIpv4(g6, g7), allowLoopback);
+    if (g2 === 1) return true; // 64:ff9b:1::/48 local-use NAT64
+  }
+  if (g0 === 0x2002) return isDisallowedIpv4(groupsToIpv4(g1, g2), allowLoopback); // 6to4
+  if (g0 === 0x2001 && g1 === 0) return true; // Teredo
+  return false;
+}
+
 export function isDisallowedIpAddress(rawIp: string, allowLoopback: boolean = false): boolean {
   const ip = stripIpv6Brackets(rawIp.trim()).split("%")[0];
   const family = isIP(ip);
@@ -216,6 +255,9 @@ export function isDisallowedIpAddress(rawIp: string, allowLoopback: boolean = fa
     if (lower === "::1") return !allowLoopback;
     const mapped = extractMappedIpv4(lower);
     if (mapped) return isDisallowedIpv4(mapped, allowLoopback);
+    const groups = expandIpv6(lower);
+    if (!groups) return true;
+    if (isDisallowedTransitionIpv6(groups, allowLoopback)) return true;
     if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // fc00::/7 ULA
     if (
       lower.startsWith("fe8") ||
@@ -224,6 +266,9 @@ export function isDisallowedIpAddress(rawIp: string, allowLoopback: boolean = fa
       lower.startsWith("feb")
     ) {
       return true; // fe80::/10 link-local
+    }
+    if (lower.startsWith("fec") || lower.startsWith("fed") || lower.startsWith("fee") || lower.startsWith("fef")) {
+      return true; // fec0::/10 deprecated site-local
     }
     if (lower.startsWith("ff")) return true; // ff00::/8 multicast
     return false;
@@ -281,7 +326,7 @@ export async function validateWebhookUrl(
     records = await lookupFn(host, { all: true });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Webhook DNS resolution failed for ${host}: ${msg}`);
+    throw new Error(`Webhook DNS resolution failed for ${host}: ${msg}`, { cause: err });
   }
   if (!records || records.length === 0) {
     throw new Error(`Webhook hostname resolved to zero addresses: ${host}`);

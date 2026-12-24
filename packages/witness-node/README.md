@@ -59,10 +59,12 @@ node dist/cli.js watch --interval-seconds 3600 --log ./witness-log.jsonl
 | `INVALID_REVOCATIONS_SIGNATURE` | critical | `revocations.json` present without valid Ed25519 signature |
 | `INVALID_POINTER_SIGNATURE` | critical | `pointer.json` missing `.sig`, invalid, expired, or rolled back |
 | `MANIFEST_SHA256_MISMATCH` | critical | `manifest.json` catalog SHA-256 disagrees with fetched `catalog.json` |
-| `MANIFEST_ALIAS_PARITY_DRIFT` | critical | Alias manifest disagrees with primary on catalog directory or SHA-256 |
+| `MANIFEST_ALIAS_PARITY_DRIFT` | critical | Alias manifest disagrees with primary on catalog directory or SHA-256, or its SHA-256 is missing or malformed |
+| `REVOCATIONS_WITHHELD` | critical | `revocations.json` returns 404 although an earlier verified log entry recorded it (repeats until it is served again) |
+| `POINTER_WITHHELD` | warning | `pointer.json` returns 404 although the last recorded check verified it (reported once) |
 | `MIRROR_DIVERGENCE` | critical | Mirror serves a different `catalog.json` SHA-256 at the same `sequence` |
 | `CATALOG_EXPIRED` | critical | `expires_at` is missing, invalid, or in the past |
-| `ENDPOINT_UNREACHABLE` | critical / warning | Primary (critical) or mirror/revocations (warning) failed |
+| `ENDPOINT_UNREACHABLE` | critical / warning | Primary (critical) or mirror/revocations/pointer (warning) failed |
 | `CATALOG_EXPIRING_SOON` | warning | `expires_at` is within `--expiry-warn-days` (default `30`) |
 | `MIRROR_STALE` | warning | Mirror serves an older valid `sequence` than primary |
 

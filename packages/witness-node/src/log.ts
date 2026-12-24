@@ -13,10 +13,17 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  linkSync,
   readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
   writeSync,
   constants as fsConstants,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { dirname, resolve } from "node:path";
 import { canonicalJson, isHex64, sha256Hex, timingSafeHexEqual } from "./verify.js";
 
@@ -37,6 +44,10 @@ export type WitnessAlertCode =
   | "MIRROR_STALE"
   | "CATALOG_EXPIRED"
   | "CATALOG_EXPIRING_SOON"
+  | "POINTER_MISMATCH"
+  | "POINTER_WITHHELD"
+  | "REVOCATIONS_WITHHELD"
+  | "LOG_INTEGRITY_FAILURE"
   | "ENDPOINT_UNREACHABLE";
 
 export interface WitnessAlert {
@@ -54,6 +65,7 @@ export interface MirrorObservation {
   catalog_sequence?: number;
   catalog_sha256?: string;
   signature_valid?: boolean;
+  revocations_sha256?: string;
   error?: string;
 }
 
@@ -68,10 +80,15 @@ export interface WitnessLogEntryBody {
   catalog_dir?: string;
   catalog_sequence?: number;
   catalog_sha256?: string;
+  catalog_signature_valid?: boolean;
+  revocations_sha256?: string;
   catalog_expires_at?: string;
   package_count?: number;
   has_revocations?: boolean;
+  /** Written by earlier releases of this package; superseded by `catalog_signature_valid`. */
   signature_valid?: boolean;
+  /** True only when the signature verified; absent when the pointer was unreachable or invalid, and in older entries. */
+  has_pointer?: boolean;
   alias_manifest_sha256?: string;
   alias_catalog_dir?: string;
   alias_catalog_sha256?: string;
@@ -92,6 +109,23 @@ export interface LogVerificationResult {
   lastEntryHash: string;
 }
 
+/**
+ * Sticky: once a verified catalog came with verified revocations, they may never disappear.
+ * `revocations_sha256` is only written after the list's signature verified.
+ */
+export function hadVerifiedRevocations(entries: readonly WitnessLogEntry[]): boolean {
+  return entries.some(
+    (e) =>
+      primarySignatureVerified(e) &&
+      typeof e.revocations_sha256 === "string",
+  );
+}
+
+/** The pointer is optional, so only its latest recorded state matters. */
+export function lastRecordedPointerState(entries: readonly WitnessLogEntry[]): boolean | undefined {
+  return entries.filter((e) => typeof e.has_pointer === "boolean").at(-1)?.has_pointer;
+}
+
 function assertNotSymlink(filePath: string): void {
   if (!existsSync(filePath)) return;
   const st = lstatSync(filePath);
@@ -101,6 +135,22 @@ function assertNotSymlink(filePath: string): void {
   if (!st.isFile()) {
     throw new Error(`Witness log path is not a regular file: ${filePath}`);
   }
+}
+
+export class WitnessLogIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WitnessLogIntegrityError";
+  }
+}
+
+/** Legacy entries (written before `catalog_signature_valid`) are verified only if no primary signature alert was recorded. */
+function primarySignatureVerified(e: WitnessLogEntry): boolean {
+  if (typeof e.catalog_signature_valid === "boolean") return e.catalog_signature_valid;
+  if (typeof e.catalog_sha256 !== "string") return false;
+  return !(e.alerts ?? []).some(
+    (a) => a.code === "INVALID_CATALOG_SIGNATURE" && a.endpoint === e.primary_url,
+  );
 }
 
 export function computeEntryHash(body: WitnessLogEntryBody): string {
@@ -115,27 +165,33 @@ function indexEntries(entries: WitnessLogEntry[]): {
   let maxSequence = 0;
   const seenBySequence = new Map<number, Set<string>>();
   for (const e of entries) {
-    if (typeof e.catalog_sequence === "number" && e.catalog_sequence > 0) {
-      if (e.catalog_sequence > maxSequence) {
-        maxSequence = e.catalog_sequence;
+    if (
+      primarySignatureVerified(e) &&
+      Number.isSafeInteger(e.catalog_sequence) &&
+      (e.catalog_sequence as number) > 0
+    ) {
+      const seq = e.catalog_sequence as number;
+      if (seq > maxSequence) {
+        maxSequence = seq;
       }
       if (typeof e.catalog_sha256 === "string" && isHex64(e.catalog_sha256)) {
-        const set = seenBySequence.get(e.catalog_sequence) ?? new Set<string>();
+        const set = seenBySequence.get(seq) ?? new Set<string>();
         set.add(e.catalog_sha256.toLowerCase());
-        seenBySequence.set(e.catalog_sequence, set);
+        seenBySequence.set(seq, set);
       }
     }
     for (const m of e.mirrors ?? []) {
       if (
         m.signature_valid === true &&
-        typeof m.catalog_sequence === "number" &&
-        m.catalog_sequence > 0 &&
+        Number.isSafeInteger(m.catalog_sequence) &&
+        (m.catalog_sequence as number) > 0 &&
         typeof m.catalog_sha256 === "string" &&
         isHex64(m.catalog_sha256)
       ) {
-        const set = seenBySequence.get(m.catalog_sequence) ?? new Set<string>();
+        const mseq = m.catalog_sequence as number;
+        const set = seenBySequence.get(mseq) ?? new Set<string>();
         set.add(m.catalog_sha256.toLowerCase());
-        seenBySequence.set(m.catalog_sequence, set);
+        seenBySequence.set(mseq, set);
       }
     }
   }
@@ -276,6 +332,17 @@ export function appendWitnessLogEntry(
   mkdirSync(dirname(abs), { recursive: true });
   assertNotSymlink(abs);
 
+  const current = verifyWitnessLogChain(abs);
+  if (
+    !current.valid ||
+    current.entries.length + 1 !== prevState.nextSeq ||
+    !timingSafeHexEqual(current.lastEntryHash, prevState.prevHash)
+  ) {
+    throw new WitnessLogIntegrityError(
+      "Witness log changed since it was verified (concurrent writer or tampering); refusing to append",
+    );
+  }
+
   const body: WitnessLogEntryBody = {
     schema_version: 1,
     seq: prevState.nextSeq,
@@ -301,4 +368,150 @@ export function appendWitnessLogEntry(
     // Best-effort on filesystems without POSIX chmod semantics
   }
   return entry;
+}
+
+const LOCK_GRACE_MS = 5_000;
+/** A pid means nothing on another host or container, so those locks only go stale by age. */
+const FOREIGN_HOST_LOCK_MAX_AGE_MS = 60 * 60_000;
+const heldLockTokens = new Set<string>();
+
+interface LockRecord {
+  pid: number;
+  nonce: string;
+  started_at: string;
+  host?: string;
+}
+
+function parseLock(raw: string): LockRecord | null {
+  try {
+    const v = JSON.parse(raw) as Partial<LockRecord>;
+    if (Number.isInteger(v.pid) && typeof v.nonce === "string" && v.nonce.length > 0) {
+      return v as LockRecord;
+    }
+  } catch {
+    // unparsable
+  }
+  return null;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function lockOlderThan(lockPath: string, maxAgeMs: number): boolean {
+  try {
+    return Date.now() - statSync(lockPath).mtimeMs > maxAgeMs;
+  } catch {
+    return false;
+  }
+}
+
+function lockIsStale(raw: string, lockPath: string): boolean {
+  const rec = parseLock(raw);
+  if (!rec) return lockOlderThan(lockPath, LOCK_GRACE_MS);
+  if (rec.host !== undefined && rec.host !== hostname()) return lockOlderThan(lockPath, FOREIGN_HOST_LOCK_MAX_AGE_MS);
+  if (rec.pid === process.pid) return !heldLockTokens.has(rec.nonce);
+  return !pidAlive(rec.pid);
+}
+
+function tryCreateLock(lockPath: string, token: string): boolean {
+  const tmp = `${lockPath}.${token}.tmp`;
+  writeFileSync(
+    tmp,
+    JSON.stringify({
+      pid: process.pid,
+      nonce: token,
+      started_at: new Date().toISOString(),
+      host: hostname(),
+    } satisfies LockRecord),
+    { mode: 0o600, flag: "wx" },
+  );
+  try {
+    linkSync(tmp, lockPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/** Atomically move a stale lock aside, re-check what was actually moved, and restore it if it turned out live. */
+function reclaimStaleLock(lockPath: string, token: string, seenRaw: string): void {
+  const aside = `${lockPath}.stale.${token}`;
+  try {
+    renameSync(lockPath, aside);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  let movedRaw = "";
+  try {
+    movedRaw = readFileSync(aside, "utf8");
+  } catch {
+    // fall through to restore attempt below
+  }
+  if (movedRaw !== seenRaw && !lockIsStale(movedRaw, aside)) {
+    try {
+      linkSync(aside, lockPath);
+    } catch {
+      // someone else already holds a fresh lock; the displaced live holder will fail its ownership check
+    }
+  }
+  rmSync(aside, { force: true });
+}
+
+function acquireWitnessLogLock(lockPath: string, token: string): void {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (tryCreateLock(lockPath, token)) return;
+    let raw: string;
+    try {
+      raw = readFileSync(lockPath, "utf8");
+    } catch {
+      continue;
+    }
+    if (!lockIsStale(raw, lockPath)) break;
+    reclaimStaleLock(lockPath, token, raw);
+  }
+  throw new WitnessLogIntegrityError(
+    `Witness log is locked by another running check (${lockPath}); refusing to run concurrently`,
+  );
+}
+
+function releaseWitnessLogLock(lockPath: string, token: string): void {
+  try {
+    const rec = parseLock(readFileSync(lockPath, "utf8"));
+    if (rec?.nonce === token) rmSync(lockPath, { force: true });
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * Hold an exclusive `<log>.lock` token file (host, pid + random nonce, created atomically via temp file + link)
+ * for the duration of `fn`. Stale locks (dead pid, our pid with an unknown nonce, empty/unparsable
+ * beyond a short grace period, or from another host and over an hour old) are reclaimed via atomic rename; release only removes our own token.
+ */
+export async function withWitnessLogLock<T>(logPath: string, fn: () => Promise<T>): Promise<T> {
+  const abs = resolve(logPath);
+  mkdirSync(dirname(abs), { recursive: true });
+  const lockPath = `${abs}.lock`;
+  const token = randomBytes(16).toString("hex");
+  heldLockTokens.add(token);
+  try {
+    acquireWitnessLogLock(lockPath, token);
+    try {
+      return await fn();
+    } finally {
+      releaseWitnessLogLock(lockPath, token);
+    }
+  } finally {
+    heldLockTokens.delete(token);
+  }
 }

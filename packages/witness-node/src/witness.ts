@@ -10,7 +10,11 @@
 
 import {
   appendWitnessLogEntry,
+  hadVerifiedRevocations,
+  lastRecordedPointerState,
   verifyWitnessLogChain,
+  withWitnessLogLock,
+  WitnessLogIntegrityError,
   type MirrorObservation,
   type WitnessAlert,
   type WitnessLogEntry,
@@ -204,7 +208,15 @@ interface EndpointSnapshot {
   catalogExpiresAt?: string;
   packageCount?: number;
   hasRevocations?: boolean;
+  hasPointer?: boolean;
   signatureValid?: boolean;
+  pointerSequence?: number;
+  pointerCatalogDir?: string;
+  revocationsSha256?: string;
+}
+
+function isPositiveSafeInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 }
 
 async function inspectPrimaryEndpoint(
@@ -244,11 +256,23 @@ async function inspectPrimaryEndpoint(
           message: "pointer.json Ed25519 signature verification failed",
         });
       } else {
+        snapshot.hasPointer = true;
         const ptr = JSON.parse(ptrRes.body.toString("utf8")) as PointerDocument;
         if (typeof ptr.catalog_base_url === "string") {
-          snapshot.catalogDir = extractCatalogDirFromUrl(
+          snapshot.pointerCatalogDir = extractCatalogDirFromUrl(
             `${ptr.catalog_base_url.replace(/\/+$/, "")}/catalog.json`,
           );
+          snapshot.catalogDir = snapshot.pointerCatalogDir;
+        }
+        if (isPositiveSafeInt(ptr.sequence)) {
+          snapshot.pointerSequence = ptr.sequence;
+        } else {
+          alerts.push({
+            code: "INVALID_POINTER_SIGNATURE",
+            severity: "critical",
+            endpoint: baseUrl,
+            message: "pointer.json has a missing or invalid sequence",
+          });
         }
         if (typeof ptr.sequence === "number" && ptr.sequence < seenMaxSeq) {
           alerts.push({
@@ -259,20 +283,36 @@ async function inspectPrimaryEndpoint(
             details: { observed: ptr.sequence, previous_max: seenMaxSeq },
           });
         }
-        if (ptr.expires_at && Date.parse(ptr.expires_at) <= nowMs) {
+        const ptrExpMs = typeof ptr.expires_at === "string" ? Date.parse(ptr.expires_at) : Number.NaN;
+        if (!Number.isFinite(ptrExpMs)) {
           alerts.push({
             code: "INVALID_POINTER_SIGNATURE",
             severity: "critical",
             endpoint: baseUrl,
-            message: `pointer.json expired at ${ptr.expires_at}`,
+            message: "pointer.json has a missing or invalid expires_at",
+          });
+        } else if (ptrExpMs <= nowMs) {
+          alerts.push({
+            code: "INVALID_POINTER_SIGNATURE",
+            severity: "critical",
+            endpoint: baseUrl,
+            message: `pointer.json expired at ${String(ptr.expires_at)}`,
           });
         }
       }
+    } else {
+      snapshot.hasPointer = false;
     }
   } catch (err) {
-    // Missing/unreachable optional pointer only alerts if it was a parse/validation failure.
     const msg = err instanceof Error ? err.message : String(err);
-    if (!/HTTP 404|fetch failed|abort/i.test(msg)) {
+    if (/fetch failed|abort|terminated/i.test(msg)) {
+      alerts.push({
+        code: "ENDPOINT_UNREACHABLE",
+        severity: "warning",
+        endpoint: baseUrl,
+        message: `Could not verify pointer.json: ${msg}`,
+      });
+    } else {
       alerts.push({
         code: "INVALID_POINTER_SIGNATURE",
         severity: "critical",
@@ -307,11 +347,28 @@ async function inspectPrimaryEndpoint(
     return snapshot;
   }
   const catInfo = manifest.components?.catalog;
-  if (!snapshot.catalogDir && catInfo?.url) {
-    snapshot.catalogDir = extractCatalogDirFromUrl(catInfo.url);
+  const manifestCatalogDir = catInfo?.url ? extractCatalogDirFromUrl(catInfo.url) : undefined;
+  if (!snapshot.catalogDir && manifestCatalogDir) {
+    snapshot.catalogDir = manifestCatalogDir;
+  }
+  if (snapshot.pointerCatalogDir && manifestCatalogDir && snapshot.pointerCatalogDir !== manifestCatalogDir) {
+    alerts.push({
+      code: "POINTER_MISMATCH",
+      severity: "critical",
+      endpoint: baseUrl,
+      message: `pointer.json catalog dir ${snapshot.pointerCatalogDir} differs from manifest.json catalog dir ${manifestCatalogDir}`,
+      details: { pointer_catalog_dir: snapshot.pointerCatalogDir, manifest_catalog_dir: manifestCatalogDir },
+    });
   }
   if (typeof catInfo?.sha256 === "string" && isHex64(catInfo.sha256)) {
     snapshot.expectedCatalogSha256 = catInfo.sha256.toLowerCase();
+  } else {
+    alerts.push({
+      code: "MANIFEST_SHA256_MISMATCH",
+      severity: "critical",
+      endpoint: baseUrl,
+      message: "manifest.json components.catalog.sha256 is missing or not 64 hex characters",
+    });
   }
   if (!snapshot.catalogDir) {
     alerts.push({
@@ -377,8 +434,24 @@ async function inspectPrimaryEndpoint(
 
   try {
     const catalog = JSON.parse(catRes.body.toString("utf8")) as CatalogDocument;
-    if (typeof catalog.sequence === "number" && Number.isSafeInteger(catalog.sequence)) {
+    if (isPositiveSafeInt(catalog.sequence)) {
       snapshot.catalogSequence = catalog.sequence;
+      if (snapshot.pointerSequence !== undefined && snapshot.pointerSequence !== catalog.sequence) {
+        alerts.push({
+          code: "POINTER_MISMATCH",
+          severity: "critical",
+          endpoint: baseUrl,
+          message: `pointer.json sequence ${snapshot.pointerSequence} differs from catalog sequence ${catalog.sequence}`,
+          details: { pointer_sequence: snapshot.pointerSequence, catalog_sequence: catalog.sequence },
+        });
+      }
+    } else {
+      alerts.push({
+        code: "INVALID_CATALOG_SEQUENCE",
+        severity: "critical",
+        endpoint: baseUrl,
+        message: "catalog.json has a missing, non-positive or non-integer sequence",
+      });
     }
     if (typeof catalog.expires_at === "string") {
       snapshot.catalogExpiresAt = catalog.expires_at;
@@ -414,6 +487,8 @@ async function inspectPrimaryEndpoint(
           endpoint: baseUrl,
           message: `revocations.json Ed25519 signature verification failed for ${snapshot.catalogDir}`,
         });
+      } else {
+        snapshot.revocationsSha256 = sha256Hex(revRes.body);
       }
     } else {
       snapshot.hasRevocations = false;
@@ -458,6 +533,14 @@ async function inspectManifestAlias(
         ? catInfo.sha256.toLowerCase()
         : undefined;
 
+    if (!aliasCatalogSha) {
+      alerts.push({
+        code: "MANIFEST_ALIAS_PARITY_DRIFT",
+        severity: "critical",
+        endpoint: aliasUrl,
+        message: "Alias manifest components.catalog.sha256 is missing or not 64 hex characters",
+      });
+    }
     if (primary.catalogDir && aliasCatalogDir !== primary.catalogDir) {
       alerts.push({
         code: "MANIFEST_ALIAS_PARITY_DRIFT",
@@ -503,6 +586,9 @@ async function inspectMirror(
   primary: EndpointSnapshot,
   fetchFn: typeof fetch,
   timeoutMs: number,
+  nowMs: number,
+  expiryWarnDays: number,
+  seenMaxSeq: number,
   seenBySequence: Map<number, Set<string>>,
   alerts: WitnessAlert[],
 ): Promise<MirrorObservation> {
@@ -561,10 +647,103 @@ async function inspectMirror(
       };
     }
 
-    const catalog = JSON.parse(catRes.body.toString("utf8")) as CatalogDocument;
-    const seq = typeof catalog.sequence === "number" ? catalog.sequence : undefined;
+    if (typeof catInfo.sha256 !== "string" || !isHex64(catInfo.sha256) || !timingSafeHexEqual(catSha, catInfo.sha256)) {
+      alerts.push({
+        code: "MIRROR_DIVERGENCE",
+        severity: "critical",
+        endpoint: mirrorUrl,
+        message: "Mirror manifest.json catalog sha256 is missing, malformed, or does not match the served catalog.json",
+        details: { served_sha256: catSha },
+      });
+    }
 
-    if (seq !== undefined) {
+    const catalog = JSON.parse(catRes.body.toString("utf8")) as CatalogDocument;
+    checkExpiry(mirrorUrl, catalog.expires_at, nowMs, expiryWarnDays, alerts);
+    if (!isPositiveSafeInt(catalog.sequence)) {
+      alerts.push({
+        code: "INVALID_CATALOG_SEQUENCE",
+        severity: "critical",
+        endpoint: mirrorUrl,
+        message: "Mirror catalog.json has a missing, non-positive or non-integer sequence",
+      });
+      return {
+        url: mirrorUrl,
+        reachable: true,
+        catalog_dir: catDir,
+        catalog_sha256: catSha,
+        signature_valid: true,
+      };
+    }
+    const seq = catalog.sequence;
+
+    let mirrorRevocationsSha: string | undefined;
+    try {
+      const revRes = await fetchBounded(`${releaseBase}/revocations.json`, fetchFn, timeoutMs);
+      if (revRes.status === 200) {
+        const revSigRes = await fetchBounded(`${releaseBase}/revocations.json.sig`, fetchFn, timeoutMs, 1024);
+        if (
+          revSigRes.status !== 200 ||
+          !verifyRevocationsSignature(revRes.body, revSigRes.body.toString("utf8"), pubKeyHex)
+        ) {
+          alerts.push({
+            code: "INVALID_REVOCATIONS_SIGNATURE",
+            severity: "critical",
+            endpoint: mirrorUrl,
+            message: `Mirror revocations.json for ${catDir} is unsigned or has an invalid signature`,
+          });
+        } else {
+          mirrorRevocationsSha = sha256Hex(revRes.body);
+          if (primary.catalogDir === catDir) {
+            if (!primary.revocationsSha256) {
+              alerts.push({
+                code: "MIRROR_DIVERGENCE",
+                severity: "critical",
+                endpoint: mirrorUrl,
+                message: `Mirror serves a verified revocations.json for ${catDir} that the primary did not verifiably serve`,
+                details: { mirror_revocations_sha256: mirrorRevocationsSha },
+              });
+            } else if (!timingSafeHexEqual(primary.revocationsSha256, mirrorRevocationsSha)) {
+              alerts.push({
+                code: "MIRROR_DIVERGENCE",
+                severity: "critical",
+                endpoint: mirrorUrl,
+                message: `Mirror revocations.json differs from primary for ${catDir}`,
+                details: {
+                  mirror_revocations_sha256: mirrorRevocationsSha,
+                  primary_revocations_sha256: primary.revocationsSha256,
+                },
+              });
+            }
+          }
+        }
+      } else if (primary.hasRevocations === true && primary.catalogDir === catDir) {
+        alerts.push({
+          code: "MIRROR_DIVERGENCE",
+          severity: "warning",
+          endpoint: mirrorUrl,
+          message: `Mirror is missing revocations.json that the primary serves for ${catDir}`,
+        });
+      }
+    } catch (err) {
+      alerts.push({
+        code: "ENDPOINT_UNREACHABLE",
+        severity: "warning",
+        endpoint: mirrorUrl,
+        message: `Could not verify mirror revocations.json: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+
+    if (primary.catalogSequence === undefined && seq < seenMaxSeq) {
+      alerts.push({
+        code: "ROLLBACK_DETECTED",
+        severity: "critical",
+        endpoint: mirrorUrl,
+        message: `Primary unavailable and mirror sequence ${seq} is below previously verified max ${seenMaxSeq}`,
+        details: { observed: seq, previous_max: seenMaxSeq },
+      });
+    }
+
+    {
       if (
         primary.catalogSequence !== undefined &&
         seq === primary.catalogSequence &&
@@ -586,6 +765,14 @@ async function inspectMirror(
           message: `Mirror served unseen hash ${catSha} for previously recorded sequence ${seq}`,
           details: { sequence: seq, mirror_sha256: catSha },
         });
+      } else if (primary.catalogSequence !== undefined && seq > primary.catalogSequence) {
+        alerts.push({
+          code: "MIRROR_DIVERGENCE",
+          severity: "warning",
+          endpoint: mirrorUrl,
+          message: `Mirror is ahead of primary (mirror seq=${seq}, primary seq=${primary.catalogSequence}); primary may be withholding or rolled back`,
+          details: { mirror_sequence: seq, primary_sequence: primary.catalogSequence },
+        });
       } else if (primary.catalogSequence !== undefined && seq < primary.catalogSequence) {
         alerts.push({
           code: "MIRROR_STALE",
@@ -604,6 +791,7 @@ async function inspectMirror(
       catalog_sequence: seq,
       catalog_sha256: catSha,
       signature_valid: true,
+      ...(mirrorRevocationsSha ? { revocations_sha256: mirrorRevocationsSha } : {}),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -622,9 +810,82 @@ async function inspectMirror(
  * observation to `witness-log.jsonl`, and optionally dispatch SSRF-guarded
  * webhook alerts.
  */
+async function dispatchWebhook(
+  validatedWebhook: URL,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+  payload: Record<string, unknown>,
+): Promise<{ dispatched: boolean; error?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetchFn(validatedWebhook.toString(), {
+      method: "POST",
+      redirect: "error",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "justfixit-witness-node/0.1",
+      },
+      body: JSON.stringify(payload),
+    });
+    return resp.ok ? { dispatched: true } : { dispatched: false, error: `Webhook returned HTTP ${resp.status}` };
+  } catch (err) {
+    return { dispatched: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function runWitnessCheck(options: WitnessCheckOptions): Promise<WitnessCheckResult> {
   const allowInsecure = options.allowInsecureLocalhost === true;
   const primaryUrl = validateSafeUrl(options.primaryUrl, allowInsecure).toString().replace(/\/+$/, "");
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const nowMs = options.nowMs ?? Date.now();
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  // Validate webhook URL up front (SSRF guard) if configured.
+  let validatedWebhook: URL | null = null;
+  if (options.webhookUrl) {
+    validatedWebhook = await validateWebhookUrl(options.webhookUrl, {
+      allowInsecureLocalhost: allowInsecure,
+      lookupFn: options.lookupFn,
+    });
+  }
+
+  const failClosed = async (err: unknown, prefix: string): Promise<never> => {
+    const message = `${prefix}: ${err instanceof Error ? err.message : String(err)}`;
+    if (validatedWebhook) {
+      await dispatchWebhook(validatedWebhook, fetchFn, timeoutMs, {
+        schema_version: 1,
+        source: "@justfixit/witness-node",
+        checked_at: new Date(nowMs).toISOString(),
+        primary_url: primaryUrl,
+        alerts: [{ code: "LOG_INTEGRITY_FAILURE", severity: "critical", endpoint: options.logPath, message }],
+      });
+    }
+    throw err instanceof Error ? err : new Error(String(err));
+  };
+
+  try {
+    return await withWitnessLogLock(options.logPath, () =>
+      runWitnessCheckLocked(options, primaryUrl, validatedWebhook, failClosed),
+    );
+  } catch (err) {
+    if (err instanceof WitnessLogIntegrityError && /locked by another/.test(err.message)) {
+      return failClosed(err, "Could not acquire witness log lock");
+    }
+    throw err;
+  }
+}
+
+async function runWitnessCheckLocked(
+  options: WitnessCheckOptions,
+  primaryUrl: string,
+  validatedWebhook: URL | null,
+  failClosed: (err: unknown, prefix: string) => Promise<never>,
+): Promise<WitnessCheckResult> {
+  const allowInsecure = options.allowInsecureLocalhost === true;
   const manifestAliasUrl = options.manifestAliasUrl
     ? validateSafeUrl(options.manifestAliasUrl, allowInsecure).toString()
     : undefined;
@@ -638,19 +899,13 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
   const expiryWarnDays = options.expiryWarnDays ?? DEFAULT_EXPIRY_WARN_DAYS;
   const fetchFn = options.fetchImpl ?? fetch;
 
-  // Validate webhook URL up front (SSRF guard) if configured.
-  let validatedWebhook: URL | null = null;
-  if (options.webhookUrl) {
-    validatedWebhook = await validateWebhookUrl(options.webhookUrl, {
-      allowInsecureLocalhost: allowInsecure,
-      lookupFn: options.lookupFn,
-    });
-  }
-
   // Fail closed if existing log chain is tampered.
   const logState = verifyWitnessLogChain(options.logPath);
   if (!logState.valid) {
-    throw new Error(`Existing witness log failed integrity verification: ${logState.error}`);
+    return failClosed(
+      new Error(`Existing witness log failed integrity verification: ${logState.error}`),
+      "Witness log failed integrity verification",
+    );
   }
 
   const alerts: WitnessAlert[] = [];
@@ -677,16 +932,7 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
   }
 
   // Historical rollback & equivocation checks against prior verified chain.
-  const verifiedPrimary = primary.signatureValid === true;
-  if (verifiedPrimary && (primary.catalogSequence === undefined || primary.catalogSequence <= 0)) {
-    alerts.push({
-      code: "INVALID_CATALOG_SEQUENCE",
-      severity: "critical",
-      endpoint: primaryUrl,
-      message: "Signed catalog has a missing or non-positive sequence, so rollback protection cannot be applied",
-    });
-  }
-  if (verifiedPrimary && primary.catalogSequence !== undefined && primary.catalogSequence > 0) {
+  if (primary.signatureValid === true && primary.catalogSequence !== undefined && primary.catalogSequence > 0) {
     if (logState.maxSequence > 0 && primary.catalogSequence < logState.maxSequence) {
       alerts.push({
         code: "ROLLBACK_DETECTED",
@@ -716,6 +962,23 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
     }
   }
 
+  if (primary.hasRevocations === false && hadVerifiedRevocations(logState.entries)) {
+    alerts.push({
+      code: "REVOCATIONS_WITHHELD",
+      severity: "critical",
+      endpoint: primaryUrl,
+      message: `revocations.json is no longer served for ${String(primary.catalogDir)} although an earlier verified entry recorded it`,
+    });
+  }
+  if (primary.hasPointer === false && lastRecordedPointerState(logState.entries) === true) {
+    alerts.push({
+      code: "POINTER_WITHHELD",
+      severity: "warning",
+      endpoint: primaryUrl,
+      message: "pointer.json is no longer served although the previous recorded check verified it",
+    });
+  }
+
   let aliasInfo: { manifestSha256?: string; catalogDir?: string; catalogSha256?: string } = {};
   if (manifestAliasUrl) {
     aliasInfo = await inspectManifestAlias(manifestAliasUrl, primary, fetchFn, timeoutMs, alerts);
@@ -729,13 +992,19 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
       primary,
       fetchFn,
       timeoutMs,
+      nowMs,
+      expiryWarnDays,
+      logState.maxSequence,
       logState.seenBySequence,
       alerts,
     );
     mirrorObservations.push(obs);
   }
 
-  const entry = appendWitnessLogEntry(
+  let entry: WitnessLogEntry | undefined;
+  let appendError: unknown;
+  try {
+    entry = appendWitnessLogEntry(
     options.logPath,
     {
       nextSeq: logState.entries.length + 1,
@@ -747,12 +1016,14 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
       ...(manifestAliasUrl ? { manifest_alias_url: manifestAliasUrl } : {}),
       trusted_public_key_hex: pubKeyHex,
       ...(primary.catalogDir ? { catalog_dir: primary.catalogDir } : {}),
-      ...(verifiedPrimary && primary.catalogSequence !== undefined ? { catalog_sequence: primary.catalogSequence } : {}),
-      ...(verifiedPrimary && primary.catalogSha256 ? { catalog_sha256: primary.catalogSha256 } : {}),
-      signature_valid: verifiedPrimary,
+      ...(primary.catalogSequence !== undefined ? { catalog_sequence: primary.catalogSequence } : {}),
+      ...(primary.catalogSha256 ? { catalog_sha256: primary.catalogSha256 } : {}),
+      ...(primary.signatureValid !== undefined ? { catalog_signature_valid: primary.signatureValid } : {}),
       ...(primary.catalogExpiresAt ? { catalog_expires_at: primary.catalogExpiresAt } : {}),
       ...(primary.packageCount !== undefined ? { package_count: primary.packageCount } : {}),
       ...(primary.hasRevocations !== undefined ? { has_revocations: primary.hasRevocations } : {}),
+      ...(primary.hasPointer !== undefined ? { has_pointer: primary.hasPointer } : {}),
+      ...(primary.revocationsSha256 ? { revocations_sha256: primary.revocationsSha256 } : {}),
       ...(aliasInfo.manifestSha256 ? { alias_manifest_sha256: aliasInfo.manifestSha256 } : {}),
       ...(aliasInfo.catalogDir ? { alias_catalog_dir: aliasInfo.catalogDir } : {}),
       ...(aliasInfo.catalogSha256 ? { alias_catalog_sha256: aliasInfo.catalogSha256 } : {}),
@@ -760,6 +1031,15 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
       alerts,
     },
   );
+  } catch (err) {
+    appendError = err;
+    alerts.push({
+      code: "LOG_INTEGRITY_FAILURE",
+      severity: "critical",
+      endpoint: options.logPath,
+      message: `Could not append to witness log: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
 
   const hasCriticalAlert = alerts.some((a) => a.severity === "critical");
   const shouldDispatchWebhook =
@@ -769,41 +1049,24 @@ export async function runWitnessCheck(options: WitnessCheckOptions): Promise<Wit
   let webhookDispatched = false;
   let webhookError: string | undefined;
   if (shouldDispatchWebhook && validatedWebhook) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const payload = {
-        schema_version: 1,
-        source: "@justfixit/witness-node",
-        checked_at: entry.checked_at,
-        log_seq: entry.seq,
-        entry_hash: entry.entry_hash,
-        primary_url: primaryUrl,
-        catalog_dir: entry.catalog_dir,
-        catalog_sequence: entry.catalog_sequence,
-        catalog_sha256: entry.catalog_sha256,
-        alerts,
-      };
-      const resp = await fetchFn(validatedWebhook.toString(), {
-        method: "POST",
-        redirect: "error",
-        signal: controller.signal,
-        headers: {
-          "content-type": "application/json",
-          "user-agent": "justfixit-witness-node/0.1",
-        },
-        body: JSON.stringify(payload),
-      });
-      if (!resp.ok) {
-        webhookError = `Webhook returned HTTP ${resp.status}`;
-      } else {
-        webhookDispatched = true;
-      }
-    } catch (err) {
-      webhookError = err instanceof Error ? err.message : String(err);
-    } finally {
-      clearTimeout(timer);
-    }
+    const res = await dispatchWebhook(validatedWebhook, fetchFn, timeoutMs, {
+      schema_version: 1,
+      source: "@justfixit/witness-node",
+      checked_at: entry?.checked_at ?? new Date(nowMs).toISOString(),
+      log_seq: entry?.seq,
+      entry_hash: entry?.entry_hash,
+      primary_url: primaryUrl,
+      catalog_dir: primary.catalogDir,
+      catalog_sequence: primary.catalogSequence,
+      catalog_sha256: primary.catalogSha256,
+      alerts,
+    });
+    webhookDispatched = res.dispatched;
+    webhookError = res.error;
+  }
+
+  if (appendError || !entry) {
+    throw appendError instanceof Error ? appendError : new Error(String(appendError));
   }
 
   return {
