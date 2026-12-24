@@ -57,6 +57,9 @@ export interface MirrorStatus {
   package_count: number;
   signature_pack_count: number;
   has_revocations: boolean;
+  /** Anti-rollback watermark of the last verified revocations.json; survives generation loss. */
+  revocations_sequence?: number;
+  revocations_sha256?: string;
   has_pointer?: boolean;
   /** Set only when the served manifest.json was signature-verified; the server refuses any other manifest. */
   manifest_sha256?: string;
@@ -209,6 +212,22 @@ function readPreviousStatus(dataDir: string): MirrorStatus | null {
       "mirror-status.json has no catalog_sequence; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
     );
   }
+  if (
+    parsed.revocations_sequence !== undefined &&
+    (!Number.isSafeInteger(parsed.revocations_sequence) || parsed.revocations_sequence < 1)
+  ) {
+    throw new Error(
+      "mirror-status.json has an invalid revocations_sequence; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
+    );
+  }
+  if (
+    parsed.revocations_sha256 !== undefined &&
+    (typeof parsed.revocations_sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(parsed.revocations_sha256))
+  ) {
+    throw new Error(
+      "mirror-status.json has an invalid revocations_sha256; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
+    );
+  }
   return parsed;
 }
 
@@ -272,17 +291,40 @@ function revocationsSequence(bytes: Buffer, label: string): number {
 }
 
 /** Same rule as the agent: a lower sequence is a rollback; an equal sequence must be byte-identical. */
-function assertRevocationsNotRolledBack(next: Buffer, servedPath: string): void {
+function assertRevocationsNotRolledBack(
+  next: Buffer,
+  servedPath: string,
+  previous: MirrorStatus | null,
+): { sequence: number; sha256: string } {
   const nextSeq = revocationsSequence(next, "upstream revocations.json");
-  if (!existsSync(servedPath)) return;
-  const served = readFileSync(servedPath);
-  const servedSeq = revocationsSequence(served, "the served revocations.json");
-  if (nextSeq < servedSeq) {
-    throw new Error(`Revocations rollback rejected: received sequence ${nextSeq} < served ${servedSeq}`);
+  const nextSha = sha256Hex(next);
+  if (previous?.revocations_sequence !== undefined) {
+    if (nextSeq < previous.revocations_sequence) {
+      throw new Error(
+        `Revocations rollback rejected: received sequence ${nextSeq} < previous ${previous.revocations_sequence}`,
+      );
+    }
+    if (
+      nextSeq === previous.revocations_sequence &&
+      previous.revocations_sha256 &&
+      nextSha !== previous.revocations_sha256.toLowerCase()
+    ) {
+      throw new Error(
+        `Revocations changed without a new sequence (${nextSeq}); refusing to replace the previously verified list`,
+      );
+    }
   }
-  if (nextSeq === servedSeq && !next.equals(served)) {
-    throw new Error(`Revocations changed without a new sequence (${nextSeq}); refusing to replace the served list`);
+  if (existsSync(servedPath)) {
+    const served = readFileSync(servedPath);
+    const servedSeq = revocationsSequence(served, "the served revocations.json");
+    if (nextSeq < servedSeq) {
+      throw new Error(`Revocations rollback rejected: received sequence ${nextSeq} < served ${servedSeq}`);
+    }
+    if (nextSeq === servedSeq && !next.equals(served)) {
+      throw new Error(`Revocations changed without a new sequence (${nextSeq}); refusing to replace the served list`);
+    }
   }
+  return { sequence: nextSeq, sha256: nextSha };
 }
 
 /**
@@ -344,10 +386,14 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
           `Catalog pointer rollback rejected: sequence ${ptr.sequence} < ${previousSeq}`,
         );
       }
-      pointerSequence = ptr.sequence;
-      if (typeof ptr.catalog_base_url === "string") {
-        activeCatalogDir = extractCatalogDirFromUrl(`${ptr.catalog_base_url.replace(/\/+$/, "")}/catalog.json`);
+      if (typeof ptr.catalog_base_url !== "string" || !ptr.catalog_base_url.trim()) {
+        throw new Error("Catalog pointer is missing a valid catalog_base_url (fail-closed)");
       }
+      activeCatalogDir = extractCatalogDirFromUrl(`${ptr.catalog_base_url.trim().replace(/\/+$/, "")}/catalog.json`);
+      if (!activeCatalogDir) {
+        throw new Error(`Catalog pointer has an invalid catalog_base_url: ${ptr.catalog_base_url} (fail-closed)`);
+      }
+      pointerSequence = ptr.sequence;
       pointerBytes = ptrRes.body;
       pointerSigBytes = ptrSigRes.body;
       bytesDownloaded += ptrRes.body.length + ptrSigRes.body.length;
@@ -430,9 +476,9 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
       `Catalog equivocation rejected: Catalog changed without a new sequence (${sequence}): received sha256 ${actualCatSha256}, previously verified ${previous.catalog_sha256}`,
     );
   }
-  if (pointerSequence !== null && sequence < pointerSequence) {
+  if (pointerSequence !== null && sequence !== pointerSequence) {
     throw new Error(
-      `Catalog sequence ${sequence} is lower than the verified pointer sequence ${pointerSequence} (pointer sequence binding)`,
+      `Catalog sequence ${sequence} does not match the verified pointer sequence ${pointerSequence} (pointer sequence binding)`,
     );
   }
   if (!isNotExpired(catalog.expires_at, nowMs)) {
@@ -459,6 +505,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   // 3. Optional revocations.json (if present, signature MUST verify).
   let revBytes: Buffer | null = null;
   let revSigBytes: Buffer | null = null;
+  let revocationsMeta: { sequence: number; sha256: string } | null = null;
   const revRes = await fetchBounded(`${releaseUpstream}/revocations.json`, fetchFn, timeoutMs);
   if (revRes.status === 200) {
     const revSigRes = await fetchBounded(`${releaseUpstream}/revocations.json.sig`, fetchFn, timeoutMs, 1024);
@@ -468,14 +515,21 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     if (!verifyRevocationsSignature(revRes.body, revSigRes.body.toString("utf8"), pubKeyHex)) {
       throw new Error("revocations.json Ed25519 signature verification FAILED");
     }
-    assertRevocationsNotRolledBack(revRes.body, join(dataDir, "catalog", "current", "revocations.json"));
+    revocationsMeta = assertRevocationsNotRolledBack(
+      revRes.body,
+      join(dataDir, "catalog", "current", "revocations.json"),
+      previous,
+    );
     revBytes = revRes.body;
     revSigBytes = revSigRes.body;
     bytesDownloaded += revRes.body.length + revSigRes.body.length;
   } else if (revRes.status !== 404) {
     throw new Error(`revocations.json fetch returned HTTP ${revRes.status} (fail-closed)`);
   }
-  const hadRevocations = Boolean(previous?.has_revocations) || existsSync(join(dataDir, "catalog", "current", "revocations.json"));
+  const hadRevocations =
+    Boolean(previous?.has_revocations) ||
+    previous?.revocations_sequence !== undefined ||
+    existsSync(join(dataDir, "catalog", "current", "revocations.json"));
   if (!revBytes && hadRevocations) {
     throw new Error("revocations.json disappeared upstream after a previous sync had one (fail-closed)");
   }
@@ -600,6 +654,14 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     package_count: packageTasks.length,
     signature_pack_count: packTasks.length,
     has_revocations: Boolean(revBytes && revSigBytes),
+    ...(revocationsMeta
+      ? { revocations_sequence: revocationsMeta.sequence, revocations_sha256: revocationsMeta.sha256 }
+      : previous?.revocations_sequence !== undefined
+        ? {
+            revocations_sequence: previous.revocations_sequence,
+            ...(previous.revocations_sha256 ? { revocations_sha256: previous.revocations_sha256 } : {}),
+          }
+        : {}),
     has_pointer: Boolean(pointerBytes && pointerSigBytes),
     ...(manifestBytes ? { manifest_sha256: sha256Hex(manifestBytes) } : {}),
     ...(manifestSequence > 0 ? { manifest_sequence: manifestSequence } : {}),

@@ -52,6 +52,7 @@ interface UpstreamState {
   withSigV2: boolean;
   pointer: "none" | "http500" | "malformed" | "signed";
   pointerSeq: unknown;
+  pointerBaseUrl?: unknown;
   packages: boolean;
   manifestSig: "none" | "valid" | "invalid";
   manifestCatalog: Record<string, unknown>;
@@ -77,13 +78,16 @@ function startUpstream(kp: ReturnType<typeof keypair>, st: UpstreamState): Promi
       res.writeHead(code);
       res.end(body);
     };
-    const pointerBody = Buffer.from(
-      JSON.stringify({
-        catalog_base_url: `https://updates.justfixit.ai/releases/${dir}`,
-        sequence: st.pointerSeq,
-        expires_at: "2099-01-01T00:00:00Z",
-      }),
-    );
+    const pointerObj: Record<string, unknown> = {
+      sequence: st.pointerSeq,
+      expires_at: "2099-01-01T00:00:00Z",
+    };
+    if (st.pointerBaseUrl === undefined) {
+      pointerObj.catalog_base_url = `https://updates.justfixit.ai/releases/${dir}`;
+    } else if (st.pointerBaseUrl !== null) {
+      pointerObj.catalog_base_url = st.pointerBaseUrl;
+    }
+    const pointerBody = Buffer.from(JSON.stringify(pointerObj));
     if (path === "/catalog/current/pointer.json") {
       if (st.pointer === "signed") return send(200, pointerBody);
       if (st.pointer === "http500") return send(500);
@@ -351,6 +355,8 @@ test("catalog sequence is bound to the verified pointer sequence", async () => {
   try {
     st.pointerSeq = 5;
     await assert.rejects(() => syncMirrorOnce(opts), /pointer sequence/i);
+    st.pointerSeq = 1;
+    await assert.rejects(() => syncMirrorOnce(opts), /does not match the verified pointer sequence/i);
     st.pointerSeq = "7";
     await assert.rejects(() => syncMirrorOnce(opts), /invalid sequence/i);
     st.pointerSeq = 2;
@@ -676,5 +682,66 @@ test("checkMirrorHealth rejects a mirror that serves an unverified or mismatched
     }
   } finally {
     await close(mirror);
+  }
+});
+
+test("revocations rollback and equivocation are rejected via mirror-status watermark even if served file is missing", async () => {
+  const kp = keypair();
+  const st = baseState();
+  st.revocations = { sequence: 5, revoked_content_hashes: ["sha256:aa", "sha256:bb"] };
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-revwatermark-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  try {
+    const first = await syncMirrorOnce(opts);
+    assert.equal(first.revocations_sequence, 5);
+    assert.match(first.revocations_sha256 ?? "", /^[0-9a-f]{64}$/);
+
+    // Simulate losing catalog/current (symlink + generation) while mirror-status.json survives.
+    rmSync(join(dataDir, "catalog"), { recursive: true, force: true });
+    assert.equal(existsSync(join(dataDir, "catalog", "current", "revocations.json")), false);
+
+    st.seq = 2;
+    st.revocations = { sequence: 4, revoked_content_hashes: [] };
+    await assert.rejects(() => syncMirrorOnce(opts), /Revocations rollback rejected.*< previous 5/);
+
+    st.revocations = { sequence: 5, revoked_content_hashes: [] };
+    await assert.rejects(() => syncMirrorOnce(opts), /Revocations changed without a new sequence \(5\)/);
+
+    st.revocations = { sequence: 6, revoked_content_hashes: ["sha256:aa", "sha256:bb", "sha256:cc"] };
+    const updated = await syncMirrorOnce(opts);
+    assert.equal(updated.revocations_sequence, 6);
+    assert.notEqual(updated.revocations_sha256, first.revocations_sha256);
+  } finally {
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("signed pointer missing or invalid catalog_base_url fails closed without falling back to manifest discovery", async () => {
+  const kp = keypair();
+  const st = baseState();
+  st.pointer = "signed";
+  st.seq = 2;
+  st.pointerSeq = 2;
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-ptrurl-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  try {
+    for (const bad of [null, "", "   ", 123, "https://updates.justfixit.ai/invalid"]) {
+      st.pointerBaseUrl = bad;
+      await assert.rejects(
+        () => syncMirrorOnce(opts),
+        /catalog_base_url|immutable catalog directory/i,
+        `bad=${JSON.stringify(bad)}`,
+      );
+    }
+    assert.equal(existsSync(join(dataDir, "mirror-status.json")), false);
+
+    st.pointerBaseUrl = undefined;
+    assert.equal((await syncMirrorOnce(opts)).catalog_sequence, 2);
+  } finally {
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });
