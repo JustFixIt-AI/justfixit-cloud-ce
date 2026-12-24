@@ -38,7 +38,7 @@ node dist/cli.js once \
 # 3. Verify the hash chain independently
 node dist/cli.js verify-log --log ./witness-log.jsonl
 
-# 4. Run continuously every hour
+# 4. Run continuously every hour (the interval must be at least 1 second)
 node dist/cli.js watch --interval-seconds 3600 --log ./witness-log.jsonl
 ```
 
@@ -60,13 +60,21 @@ node dist/cli.js watch --interval-seconds 3600 --log ./witness-log.jsonl
 | `INVALID_POINTER_SIGNATURE` | critical | `pointer.json` missing `.sig`, invalid, expired, or rolled back |
 | `MANIFEST_SHA256_MISMATCH` | critical | `manifest.json` catalog SHA-256 disagrees with fetched `catalog.json` |
 | `MANIFEST_ALIAS_PARITY_DRIFT` | critical | Alias manifest disagrees with primary on catalog directory or SHA-256, or its SHA-256 is missing or malformed |
-| `REVOCATIONS_WITHHELD` | critical | `revocations.json` returns 404 although an earlier verified log entry recorded it (repeats until it is served again) |
+| `REVOCATIONS_WITHHELD` | critical | The primary serves its catalog but not `revocations.json` or its `.sig` (404, other HTTP status, network error or timeout) although the log holds an earlier verified list, from the primary or (for entries written by this version) a mirror (repeats until both are served again) |
+| `REVOCATIONS_ROLLBACK` | critical | Validly signed `revocations.json` has a lower `sequence` than the highest verified one in the log or, for the primary, on a mirror in the same check; the log includes lists seen on mirrors (repeats until corrected; a mirror that lags on the catalog too only gets `MIRROR_STALE`) |
+| `REVOCATIONS_EQUIVOCATION` | critical | Validly signed `revocations.json` differs from the first one recorded at the same `sequence` (repeats until corrected) |
+| `INVALID_REVOCATIONS_SEQUENCE` | critical / warning | Validly signed `revocations.json` has no positive integer `sequence`: critical once a sequenced list is in the log, otherwise a warning |
 | `POINTER_WITHHELD` | warning | `pointer.json` returns 404 although the last recorded check verified it (reported once) |
 | `MIRROR_DIVERGENCE` | critical | Mirror serves a different `catalog.json` SHA-256 at the same `sequence` |
+| `POINTER_MISMATCH` | critical | Signed `pointer.json` sequence or catalog directory disagrees with the manifest/catalog it points to |
+| `INVALID_CATALOG_SEQUENCE` | critical | A signed primary or mirror catalog has a missing, non-positive or non-integer `sequence` (defeats rollback detection) |
+| `LOG_INTEGRITY_FAILURE` | critical | The log could not be appended (changed since verification / locked) |
 | `CATALOG_EXPIRED` | critical | `expires_at` is missing, invalid, or in the past |
-| `ENDPOINT_UNREACHABLE` | critical / warning | Primary (critical) or mirror/revocations/pointer (warning) failed |
+| `ENDPOINT_UNREACHABLE` | critical / warning | Primary (critical) or mirror/pointer (warning) failed, or revocations failed with no verified list in the log yet (warning) |
 | `CATALOG_EXPIRING_SOON` | warning | `expires_at` is within `--expiry-warn-days` (default `30`) |
 | `MIRROR_STALE` | warning | Mirror serves an older valid `sequence` than primary |
+
+Log entries written before `revocations_sequence` was added still verify, but they hold no sequence to compare with. After an upgrade, the rollback and equivocation checks on `revocations.json` start from the next verified list, so compare the `revocations_sequence` of the first new entry with the published list once.
 
 ## License
 

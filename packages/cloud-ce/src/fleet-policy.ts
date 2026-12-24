@@ -7,6 +7,12 @@ import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const ED25519_HEX_RE = /^[0-9a-f]{64}$/i;
+const REPEATED_CHAR_RE = /^(.)\1*$/;
+const AGENT_HOST_RE = /^(\[[0-9a-f:.]+\]|[a-z0-9-]+(\.[a-z0-9-]+)*)$/;
+const MAX_CATALOG_URL_LENGTH = 2048;
+
+const ED25519_P = 2n ** 255n - 19n;
+const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
 
 export interface FleetPolicyInput {
   catalogUrl: string;
@@ -25,6 +31,7 @@ export interface FleetPolicyBundle {
  * Validate a self-hosted fleet catalog URL strictly:
  *   - Must use `https://`
  *   - Must not contain embedded credentials, query string, or fragment
+ *   - Must be accepted by the agent (`validate_self_hosted_catalog_url`)
  */
 export function validateFleetCatalogUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -46,7 +53,31 @@ export function validateFleetCatalogUrl(rawUrl: string): string {
   if (!parsed.hostname) {
     throw new Error(`Fleet catalog URL is missing a hostname: ${trimmed}`);
   }
-  return trimTrailingSlashes(trimmed);
+  if (!AGENT_HOST_RE.test(parsed.hostname) || parsed.port === "0") {
+    throw new Error(`Invalid host or port in fleet catalog URL: ${trimmed}`);
+  }
+  if (/%2e|%5c|%00/i.test(parsed.pathname)) {
+    throw new Error(`Fleet catalog URL must not contain encoded dots, backslashes, or NUL: ${trimmed}`);
+  }
+  const canonical = `${parsed.origin}${trimTrailingSlashes(parsed.pathname)}`;
+  if (canonical.length > MAX_CATALOG_URL_LENGTH) {
+    throw new Error(`Fleet catalog URL exceeds ${MAX_CATALOG_URL_LENGTH} characters.`);
+  }
+  return canonical;
+}
+
+/** Whether the key decodes to a curve point; the agent refuses a policy whose key does not. */
+function isEd25519Point(hex: string): boolean {
+  const y = BigInt(`0x${Buffer.from(hex, "hex").reverse().toString("hex")}`) & (2n ** 255n - 1n);
+  const y2 = (y * y) % ED25519_P;
+  // x^2 = u/v is a square exactly when u*v is (Euler's criterion)
+  let base = ((y2 - 1n + ED25519_P) * (ED25519_D * y2 + 1n)) % ED25519_P;
+  let result = 1n;
+  for (let exp = (ED25519_P - 1n) / 2n; exp > 0n; exp >>= 1n) {
+    if (exp & 1n) result = (result * base) % ED25519_P;
+    base = (base * base) % ED25519_P;
+  }
+  return result === 1n || base === 0n;
 }
 
 function trimTrailingSlashes(value: string): string {
@@ -73,10 +104,13 @@ export function buildFleetPolicyBundle(input: FleetPolicyInput): FleetPolicyBund
   if (!ED25519_HEX_RE.test(pubKeyHex)) {
     throw new Error("publicKeyHex must be a 64-character hex Ed25519 public key.");
   }
+  if (REPEATED_CHAR_RE.test(pubKeyHex) || !isEd25519Point(pubKeyHex)) {
+    throw new Error("publicKeyHex is a placeholder or not a valid Ed25519 public key.");
+  }
   const orgLabel = (input.orgName?.trim() || "Organization").replace(/[\r\n`"']/g, "");
 
+  // The agent's CatalogPolicyConfig refuses unknown fields: emit only fields it declares.
   const policyObj = {
-    schema_version: 1,
     self_hosted_catalog_url: catalogUrl,
     self_hosted_public_key: pubKeyHex,
   };

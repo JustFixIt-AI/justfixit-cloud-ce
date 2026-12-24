@@ -7,12 +7,16 @@
 
 import {
   OFFICIAL_PUBLIC_KEY_HEX,
+  assertManifestFresh,
+  assertManifestMatchesCatalog,
   isNotExpired,
+  isSafeCatalogDirName,
   isSafePackageId,
   isSafeVersion,
   isValidBaseUrl,
   sha256Hex,
   verifyCatalogSignature,
+  verifyManifestSignature,
   verifyPackageDigest,
 } from "./verify.js";
 
@@ -145,11 +149,49 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
     }
 
     // Optional status consistency check
+    let catalogDir: string | undefined;
     const statusRes = await get("/mirror-status.json");
     if (statusRes.status === 200) {
-      const st = JSON.parse(statusRes.body.toString("utf8")) as { catalog_sha256?: string };
+      const st = JSON.parse(statusRes.body.toString("utf8")) as {
+        active_catalog_dir?: string;
+        catalog_sha256?: string;
+      };
+      catalogDir = st.active_catalog_dir;
       if (st.catalog_sha256 && st.catalog_sha256 !== report.catalog_sha256) {
         errors.push(`mirror-status.json catalog_sha256 does not match served catalog.json`);
+      }
+    }
+
+    // A manifest is optional, but a mirror must never serve one that is unverified, on any path.
+    const manifestPaths = ["/manifest.json", "/catalog/current/manifest.json"];
+    if (catalogDir !== undefined && isSafeCatalogDirName(catalogDir)) {
+      manifestPaths.push(`/releases/${catalogDir}/manifest.json`);
+    }
+    for (const path of manifestPaths) {
+      const manifestRes = await get(path);
+      if (manifestRes.status === 404) continue;
+      if (manifestRes.status !== 200) {
+        errors.push(`${path} returned HTTP ${manifestRes.status}`);
+        continue;
+      }
+      const manifestSigRes = await get(`${path}.sig`);
+      if (manifestSigRes.status !== 200) {
+        errors.push(`Mirror serves ${path} without a signature`);
+        continue;
+      }
+      if (!verifyManifestSignature(manifestRes.body, manifestSigRes.body.toString("utf8"), pubKeyHex)) {
+        errors.push(`${path} Ed25519 signature verification FAILED`);
+        continue;
+      }
+      assertManifestFresh(manifestRes.body, 0, nowMs);
+      const manifestDir = assertManifestMatchesCatalog(
+        manifestRes.body,
+        { catalogDir, sequence: catalog.sequence, sha256: report.catalog_sha256 },
+        allowInsecure,
+      );
+      const dirCatalogRes = await get(`/releases/${manifestDir}/catalog.json`);
+      if (dirCatalogRes.status !== 200 || !dirCatalogRes.body.equals(catRes.body)) {
+        errors.push(`${path} names ${manifestDir}, which does not hold the verified catalog`);
       }
     }
   } catch (err) {

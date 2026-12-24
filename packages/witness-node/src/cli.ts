@@ -174,8 +174,8 @@ async function runWatchCommand(parsed: ParsedArgs): Promise<number> {
     getString(parsed.flags, "interval-seconds", "WITNESS_INTERVAL_SECONDS", String(DEFAULT_INTERVAL_SECONDS)),
     "interval-seconds",
   );
-  if (intervalSeconds > MAX_INTERVAL_SECONDS) {
-    throw new Error(`Invalid interval-seconds: ${intervalSeconds} (must be <= ${MAX_INTERVAL_SECONDS})`);
+  if (intervalSeconds < 1 || intervalSeconds > MAX_INTERVAL_SECONDS) {
+    throw new Error(`Invalid interval-seconds: ${intervalSeconds} (must be between 1 and ${MAX_INTERVAL_SECONDS})`);
   }
   let stopping = false;
   let timer: NodeJS.Timeout | undefined;

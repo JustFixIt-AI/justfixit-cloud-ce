@@ -223,6 +223,16 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     expect(bundle.macosShell).toContain("/Library/Application Support/JustFixItPolicy");
     expect(bundle.linuxShell).toContain("/etc/justfixit");
 
+    // The agent's CatalogPolicyConfig refuses unknown fields, so these are the only ones allowed
+    expect(JSON.parse(bundle.catalogPolicyJson)).toEqual({
+      self_hosted_catalog_url: "https://fixes.corp.com",
+      self_hosted_public_key: kp.publicKeyHex,
+    });
+    for (const script of [bundle.windowsPowerShell, bundle.macosShell, bundle.linuxShell]) {
+      expect(script).toContain(bundle.catalogPolicyJson.trimEnd());
+      expect(script).not.toContain("schema_version");
+    }
+
     const polErr: string[] = [];
     const polCode = runCatalogCli(
       [
@@ -498,10 +508,35 @@ describe("OSS-3 Small Business / Team Private Repair Hub", () => {
     expect(csv).toContain("' =cmd|x");
   });
 
+  it("fleet-policy refuses catalog URLs and keys the agent would refuse", () => {
+    for (const bad of [
+      "https://fixes.corp.com/a%2eb",
+      "https://fixes.corp.com/a%5Cb",
+      "https://fixes.corp.com/a%00b",
+      "https://my_host.corp.com",
+      "https://fixes.corp.com./x",
+      "https://fixes.corp.com:0",
+      `https://fixes.corp.com/${"a".repeat(2048)}`,
+    ]) {
+      expect(() => validateFleetCatalogUrl(bad), bad).toThrow(/fleet catalog URL/i);
+    }
+    expect(validateFleetCatalogUrl("https://Fixes.Corp.com:443/x/?")).toBe("https://fixes.corp.com/x");
+    expect(validateFleetCatalogUrl("https://fixes.corp.com\\x")).toBe("https://fixes.corp.com/x");
+
+    const catalogUrl = "https://fixes.corp.com";
+    expect(() => buildFleetPolicyBundle({ catalogUrl, publicKeyHex: "a".repeat(64) })).toThrow(/publicKeyHex/);
+    // y = 2 is not on the Ed25519 curve
+    expect(() => buildFleetPolicyBundle({ catalogUrl, publicKeyHex: `02${"0".repeat(62)}` })).toThrow(/publicKeyHex/);
+    for (let i = 0; i < 20; i += 1) {
+      const { publicKeyHex } = generateSigningKeypair();
+      expect(() => buildFleetPolicyBundle({ catalogUrl, publicKeyHex })).not.toThrow();
+    }
+  });
+
   it("fleet installers write atomically via temp file, refuse symlinks, and do not corrupt quotes", () => {
     const bundle = buildFleetPolicyBundle({
       catalogUrl: "https://fixes.corp.com/o'brien",
-      publicKeyHex: "a".repeat(64),
+      publicKeyHex: generateSigningKeypair().publicKeyHex,
     });
     expect(bundle.windowsPowerShell).toContain("o'brien");
     expect(bundle.windowsPowerShell).not.toContain("o''brien");
@@ -546,7 +581,7 @@ describe("audit store file cap", () => {
   it("trims trailing slashes in linear time on hostile URLs", () => {
     const hostile = `https://fixes.corp.com/${"/".repeat(200_000)}x`;
     const started = Date.now();
-    validateFleetCatalogUrl(hostile);
+    expect(() => validateFleetCatalogUrl(hostile)).toThrow(/exceeds 2048 characters/);
     expect(Date.now() - started).toBeLessThan(500);
   });
 

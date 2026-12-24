@@ -8,6 +8,7 @@ import {
   RESERVED_VENDOR_LABELS,
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
+  type CommunityTapDescriptor,
 } from "../src/index.js";
 import { runCatalogCli } from "../src/catalog-cli.js";
 
@@ -302,6 +303,86 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
     expect(a.catalog_url).toBe(b.catalog_url);
 
     expect(() => validateCommunityTapDescriptor({ ...base, display_name: "bad\u0007name" })).toThrow(/display_name/);
+  });
+
+  it("refuses descriptors the agent would refuse: unknown fields, wrong types, bare '?' and '#', C1 controls", () => {
+    const base: Record<string, unknown> = {
+      schema_version: 1,
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      catalog_url: "https://taps.example.org/homelab",
+      public_key: generateSigningKeypair().publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    const validate = (over: Record<string, unknown>) =>
+      validateCommunityTapDescriptor({ ...base, ...over } as unknown as CommunityTapDescriptor);
+
+    expect(validate({}).enabled).toBe(true);
+    expect(() => validate({ enable: false })).toThrow(/unknown field "enable"/);
+    expect(() => validate({ enabled: null })).toThrow(/enabled/);
+    expect(() => validate({ tap_id: 12345 })).toThrow(/tap_id must be a string/);
+    expect(() => validate({ display_name: 5 })).toThrow(/display_name must be a string/);
+    expect(() => validate({ allowed_namespace_prefixes: [["org.homelab."]] })).toThrow(/allowed_namespace_prefixes/);
+    expect(() => validate({ catalog_url: "https://taps.example.org/x?" })).toThrow(/query strings/);
+    expect(() => validate({ catalog_url: "https://taps.example.org/x#" })).toThrow(/query strings/);
+    expect(() => validate({ display_name: "bad\u0085name" })).toThrow(/display_name/);
+    expect(validate({ display_name: "\u{1F527}".repeat(80) }).display_name).toHaveLength(160);
+    expect(() => validate({ display_name: "\u{1F527}".repeat(81) })).toThrow(/display_name/);
+  });
+
+  it("trims and lowercases like the agent: BOM, Kelvin sign, lone surrogates", () => {
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      catalog_url: "https://taps.example.org/homelab",
+      public_key: generateSigningKeypair().publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    expect(() => validateCommunityTapDescriptor({ ...base, tap_id: "\uFEFFhomelab-fixes" })).toThrow(/tap_id/);
+    expect(() => validateCommunityTapDescriptor({ ...base, public_key: `\uFEFF${base.public_key}` })).toThrow(/public_key/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["org.\u212Aube."] }),
+    ).toThrow(/namespace prefix/);
+    expect(() => validateCommunityTapDescriptor({ ...base, display_name: "bad\uD800name" })).toThrow(/surrogate/);
+    const ok = validateCommunityTapDescriptor({
+      ...base,
+      tap_id: "\u3000homelab-fixes\n",
+      allowed_namespace_prefixes: [" ORG.Homelab. "],
+    });
+    expect(ok.tap_id).toBe("homelab-fixes");
+    expect(ok.allowed_namespace_prefixes).toEqual(["org.homelab."]);
+  });
+
+  it("tap-verify refuses JSON the agent refuses: duplicate keys and non-integer schema_version", () => {
+    const kp = generateSigningKeypair();
+    const src = makeTempDir("jfi-tap-src-");
+    const cat = makeTempDir("jfi-tap-cat-");
+    writeSamplePkg(src, "org.homelab.nas-check");
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+    const tapPath = join(makeTempDir("jfi-tap-cli-"), "justfixit-tap.json");
+    const good = JSON.stringify(
+      validateCommunityTapDescriptor({
+        tap_id: "homelab-fixes",
+        display_name: "Homelab",
+        catalog_url: "https://taps.example.org/homelab",
+        public_key: kp.publicKeyHex,
+        allowed_namespace_prefixes: ["org.homelab."],
+      }),
+    );
+    const verify = (text: string): string => {
+      writeFileSync(tapPath, text, "utf8");
+      const err: string[] = [];
+      const code = runCatalogCli(["tap-verify", "--tap", tapPath, "--catalog", cat], {
+        stdout: () => {},
+        stderr: (l) => err.push(l),
+      });
+      return code === 0 ? "ok" : err.join("\n");
+    };
+    expect(verify(good)).toBe("ok");
+    expect(verify(good.replace("{", '{"schema_version":999,'))).toMatch(/duplicate/);
+    expect(verify(good.replace('"schema_version":1', '"schema_version":1.0'))).toMatch(/schema_version/);
+    expect(verify(good.replace('"schema_version":1', '"schema_version":1e0'))).toMatch(/schema_version/);
+    expect(verify(good.replace('"Homelab"', '"Home\\ud800lab"'))).toMatch(/surrogate/);
   });
 
   it("tap-verify requires schema_version 1 and tap-init refuses to overwrite without --force", () => {

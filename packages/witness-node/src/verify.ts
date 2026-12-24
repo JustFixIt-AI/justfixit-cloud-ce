@@ -189,21 +189,6 @@ function isDisallowedIpv4(ip: string, allowLoopback: boolean): boolean {
   return false;
 }
 
-function extractMappedIpv4(normalizedIpv6: string): string | null {
-  const lower = normalizedIpv6.toLowerCase();
-  if (!lower.startsWith("::ffff:")) return null;
-  const tail = lower.slice("::ffff:".length);
-  if (isIP(tail) === 4) return tail;
-  const parts = tail.split(":");
-  if (parts.length !== 2) return null;
-  const hi = Number.parseInt(parts[0], 16);
-  const lo = Number.parseInt(parts[1], 16);
-  if (!Number.isInteger(hi) || !Number.isInteger(lo) || hi < 0 || hi > 0xffff || lo < 0 || lo > 0xffff) {
-    return null;
-  }
-  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-}
-
 function expandIpv6(ip: string): number[] | null {
   let text = ip.toLowerCase();
   const lastColon = text.lastIndexOf(":");
@@ -230,10 +215,13 @@ function groupsToIpv4(hi: number, lo: number): string {
   return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
-/** Tunnel/translation IPv6 forms that embed or reach an IPv4 address (NAT64, 6to4, Teredo, IPv4-compatible). */
+/** Tunnel/translation IPv6 forms that embed or reach an IPv4 address (NAT64, 6to4, Teredo, IPv4-compatible, IPv4-translated). */
 function isDisallowedTransitionIpv6(groups: number[], allowLoopback: boolean): boolean {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // ::/96 IPv4-compatible
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return isDisallowedIpv4(groupsToIpv4(g6, g7), allowLoopback); // ::ffff:0:0:0/96 IPv4-translated
+  }
   if (g0 === 0x64 && g1 === 0xff9b) {
     if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return isDisallowedIpv4(groupsToIpv4(g6, g7), allowLoopback);
     if (g2 === 1) return true; // 64:ff9b:1::/48 local-use NAT64
@@ -253,10 +241,11 @@ export function isDisallowedIpAddress(rawIp: string, allowLoopback: boolean = fa
     const lower = ip.toLowerCase();
     if (lower === "::") return true;
     if (lower === "::1") return !allowLoopback;
-    const mapped = extractMappedIpv4(lower);
-    if (mapped) return isDisallowedIpv4(mapped, allowLoopback);
     const groups = expandIpv6(lower);
     if (!groups) return true;
+    if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+      return isDisallowedIpv4(groupsToIpv4(groups[6], groups[7]), allowLoopback); // ::ffff:0:0/96 IPv4-mapped
+    }
     if (isDisallowedTransitionIpv6(groups, allowLoopback)) return true;
     if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // fc00::/7 ULA
     if (

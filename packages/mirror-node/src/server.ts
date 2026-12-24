@@ -138,6 +138,14 @@ function readActiveStatus(rootReal: string): MirrorStatus | null {
   }
 }
 
+/** Data written by older versions may hold an unverified manifest; only one recorded by a verified sync is served. */
+function hasVerifiedManifest(rootReal: string): boolean {
+  const expected = readActiveStatus(rootReal)?.manifest_sha256;
+  if (!expected) return false;
+  const bytes = readContainedFile(rootReal, join(rootReal, "catalog", "current", "manifest.json"));
+  return bytes !== null && sha256Hex(bytes) === expected;
+}
+
 function hasUnsafeRawPath(rawUrl: string): boolean {
   const lower = rawUrl.toLowerCase();
   return (
@@ -220,6 +228,10 @@ export function createMirrorServer(options: MirrorServerOptions): Server {
     }
 
     // 2. Manifest
+    if ((pathname === "/manifest.json" || pathname === "/manifest.json.sig") && !hasVerifiedManifest(rootReal)) {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
     if (pathname === "/manifest.json") {
       serveFile(req, res, rootReal, join(rootReal, "catalog", "current", "manifest.json"), "application/json; charset=utf-8", MUTABLE_CACHE);
       return;

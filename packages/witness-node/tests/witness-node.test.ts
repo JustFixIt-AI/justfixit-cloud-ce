@@ -61,6 +61,73 @@ function makeCatalog(seq: number, expiresAt: string, pkgCount = 2) {
   return { body, sha256: sha256Hex(body) };
 }
 
+function makeRevocations(sequence: number | undefined, revoked: string[] = []) {
+  return Buffer.from(
+    JSON.stringify({
+      schema_version: 1,
+      sequence,
+      issued_at: "2026-12-13T00:00:00Z",
+      expires_at: FUTURE_EXP,
+      revoked_content_hashes: [],
+      revoked_packages: revoked.map((package_id) => ({ package_id })),
+    }),
+    "utf8",
+  );
+}
+
+type Served = { status?: number; body: Buffer | string } | Error;
+
+/** One log, one primary with a valid catalog, and a revocation list and signature that each test varies. */
+function revocationHarness(dir: string) {
+  const kp = makeKeypair();
+  const primary = "https://updates.example.org";
+  const mirror = "https://mirror.example.org";
+  const logPath = join(dir, "witness-log.jsonl");
+  const cat = makeCatalog(100, FUTURE_EXP, 1);
+  const site = (base: string, list?: Served, sig?: Served, seq = 100): Record<string, Served> => {
+    const served = makeCatalog(seq, FUTURE_EXP, 1);
+    const release = `${base}/releases/catalog-v${seq}`;
+    return {
+      [`${base}/manifest.json`]: { body: makeManifest(base, `catalog-v${seq}`, served.sha256) },
+      [`${release}/catalog.json`]: { body: served.body },
+      [`${release}/catalog.json.sig`]: { body: kp.signV1(served.body) },
+      ...(list ? { [`${release}/revocations.json`]: list } : {}),
+      ...(sig ? { [`${release}/revocations.json.sig`]: sig } : {}),
+    };
+  };
+  const check = async (routes: Record<string, Served>, mirrorUrls: string[] = []) => {
+    const ok = Object.fromEntries(Object.entries(routes).filter(([, r]) => !(r instanceof Error))) as Record<
+      string,
+      { status?: number; body: Buffer | string }
+    >;
+    const inner = createMockFetch(ok);
+    const r = await runWitnessCheck({
+      primaryUrl: primary,
+      mirrorUrls,
+      logPath,
+      trustedPublicKeyHex: kp.pubHex,
+      nowMs: NOW_MS,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const route = routes[String(input)];
+        if (route instanceof Error) throw route;
+        return inner(input, init);
+      }) as typeof fetch,
+    });
+    return { entry: r.entry, alerts: r.alerts.map((a) => `${a.severity}:${a.code}:${a.endpoint}`) };
+  };
+  return {
+    kp,
+    primary,
+    mirror,
+    logPath,
+    cat,
+    site,
+    check,
+    serve: (list?: Served, sig?: Served) => check(site(primary, list, sig)),
+    serveSigned: (list: Buffer) => check(site(primary, { body: list }, { body: kp.signRev(list) })),
+  };
+}
+
 function makeManifest(baseUrl: string, dir: string, catalogSha256: string) {
   return Buffer.from(
     JSON.stringify({
@@ -118,7 +185,7 @@ describe("@justfixit/witness-node", () => {
     await withTempDir(async (dir) => {
       const kp = makeKeypair();
       const cat = makeCatalog(100, FUTURE_EXP, 3);
-      const rev = Buffer.from(JSON.stringify({ revoked: [] }), "utf8");
+      const rev = makeRevocations(1);
       const primary = "https://updates.example.org";
       const alias = "https://site.example.org/downloads/manifest.json";
       const mirror = "https://mirror.example.org";
@@ -388,6 +455,7 @@ describe("@justfixit/witness-node", () => {
         /integrity verification/i,
       );
 
+      if (process.platform === "win32") return; // creating symlinks needs elevation there
       // Symlink refusal
       const realTarget = join(dir, "target.jsonl");
       const linkPath = join(dir, "link.jsonl");
@@ -508,11 +576,14 @@ describe("@justfixit/witness-node", () => {
   });
 
   it("rejects NAT64, 6to4, Teredo and IPv4-compatible IPv6 forms of private addresses", () => {
-    for (const ip of ["64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:c0a8:101::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "::7f00:1", "::a00:1", "fec0::1"]) {
+    for (const ip of ["64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:c0a8:101::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "::7f00:1", "::a00:1", "fec0::1", "0:0:0:0:0:ffff:7f00:1", "0:0:0:0:0:ffff:10.0.0.1", "0::ffff:c0a8:101", "::ffff:127.0.0.1", "::ffff:0:7f00:1", "::ffff:0:10.0.0.1"]) {
       assert.equal(isDisallowedIpAddress(ip), true, ip);
     }
     assert.equal(isDisallowedIpAddress("2606:4700:4700::1111"), false);
     assert.equal(isDisallowedIpAddress("64:ff9b::808:808"), false);
+    assert.equal(isDisallowedIpAddress("0:0:0:0:0:ffff:808:808"), false);
+    assert.equal(isDisallowedIpAddress("::ffff:0:808:808"), false);
+    assert.equal(isDisallowedIpAddress("::ffff:127.0.0.1", true), false);
   });
   it("still detects rollback against legacy log entries that lack catalog_signature_valid", async () => {
     await withTempDir(async (dir) => {
@@ -847,6 +918,181 @@ describe("@justfixit/witness-node", () => {
     });
   });
 
+  it("alerts on every check while a validly signed older revocation list is replayed", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const rollback = [`critical:REVOCATIONS_ROLLBACK:${h.primary}`];
+      const current = makeRevocations(10, ["bad-pkg"]);
+      const older = makeRevocations(2);
+
+      const first = await h.serveSigned(current);
+      assert.deepEqual(first.alerts, []);
+      assert.equal(first.entry.revocations_sequence, 10);
+      assert.deepEqual((await h.serveSigned(older)).alerts, rollback);
+      assert.deepEqual((await h.serveSigned(older)).alerts, rollback);
+      assert.deepEqual((await h.serveSigned(current)).alerts, []);
+      assert.deepEqual((await h.serveSigned(makeRevocations(11))).alerts, []);
+      assert.deepEqual((await h.serveSigned(current)).alerts, rollback);
+      assert.equal(verifyWitnessLogChain(h.logPath).valid, true);
+    });
+  });
+
+  it("alerts on every check while the revocation list has different bytes at a recorded sequence", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const equivocation = [`critical:REVOCATIONS_EQUIVOCATION:${h.primary}`];
+      const recorded = makeRevocations(10, ["bad-pkg"]);
+      const changed = makeRevocations(10);
+      await h.serveSigned(recorded);
+      assert.deepEqual((await h.serveSigned(changed)).alerts, equivocation);
+      assert.deepEqual((await h.serveSigned(changed)).alerts, equivocation);
+      assert.deepEqual((await h.serveSigned(recorded)).alerts, []);
+    });
+  });
+
+  it("never lets an unverified revocation list move the sequence baseline", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const forged = await h.serve({ body: makeRevocations(999) }, { body: "00".repeat(64) });
+      assert.deepEqual(forged.alerts, [`critical:INVALID_REVOCATIONS_SIGNATURE:${h.primary}`]);
+      assert.equal(forged.entry.revocations_sequence, undefined);
+      assert.deepEqual((await h.serveSigned(makeRevocations(3))).alerts, []);
+    });
+  });
+
+  it("warns on a signed revocation list without a usable sequence, critically once a sequence is recorded", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const unusable = [makeRevocations(undefined), makeRevocations(0), makeRevocations(1.5), Buffer.from("null"), Buffer.from("{")];
+      for (const list of unusable) {
+        assert.deepEqual((await h.serveSigned(list)).alerts, [`warning:INVALID_REVOCATIONS_SEQUENCE:${h.primary}`]);
+      }
+      assert.deepEqual((await h.serveSigned(makeRevocations(3))).alerts, []);
+      for (const list of unusable) {
+        assert.deepEqual((await h.serveSigned(list)).alerts, [`critical:INVALID_REVOCATIONS_SEQUENCE:${h.primary}`]);
+      }
+      assert.deepEqual((await h.serveSigned(makeRevocations(2))).alerts, [`critical:REVOCATIONS_ROLLBACK:${h.primary}`]);
+    });
+  });
+
+  it("loads logs written before revocations_sequence and starts the baseline at the next verified list", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const list = makeRevocations(10);
+      appendWitnessLogEntry(h.logPath, { nextSeq: 1, prevHash: "0".repeat(64) }, {
+        checked_at: "2026-12-23T11:00:00.000Z",
+        primary_url: h.primary,
+        trusted_public_key_hex: h.kp.pubHex,
+        catalog_sequence: 100,
+        catalog_sha256: h.cat.sha256,
+        catalog_signature_valid: true,
+        has_revocations: true,
+        revocations_sha256: sha256Hex(list),
+        mirrors: [],
+        alerts: [],
+      });
+      assert.equal(verifyWitnessLogChain(h.logPath).valid, true);
+      assert.deepEqual((await h.serve()).alerts, [`critical:REVOCATIONS_WITHHELD:${h.primary}`]);
+      assert.deepEqual((await h.serveSigned(list)).alerts, []);
+      assert.deepEqual((await h.serveSigned(makeRevocations(9))).alerts, [`critical:REVOCATIONS_ROLLBACK:${h.primary}`]);
+      assert.equal(verifyWitnessLogChain(h.logPath).valid, true);
+    });
+  });
+
+  it("checks mirror revocation lists against the recorded sequence", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const signed = (base: string, list: Buffer) => h.site(base, { body: list }, { body: h.kp.signRev(list) });
+      await h.serveSigned(makeRevocations(10, ["bad-pkg"]));
+      const down = { [`${h.primary}/manifest.json`]: new TypeError("fetch failed") };
+      const replayed = await h.check({ ...down, ...signed(h.mirror, makeRevocations(2)) }, [h.mirror]);
+      assert.ok(replayed.alerts.includes(`critical:REVOCATIONS_ROLLBACK:${h.mirror}`));
+      assert.equal(replayed.entry.mirrors[0].revocations_sequence, 2);
+      const changed = await h.check({ ...down, ...signed(h.mirror, makeRevocations(10)) }, [h.mirror]);
+      assert.ok(changed.alerts.includes(`critical:REVOCATIONS_EQUIVOCATION:${h.mirror}`));
+
+      // A newer signed list seen on a mirror proves that the primary's list is old.
+      await h.check({ ...down, ...signed(h.mirror, makeRevocations(12)) }, [h.mirror]);
+      assert.deepEqual((await h.serveSigned(makeRevocations(10, ["bad-pkg"]))).alerts, [
+        `critical:REVOCATIONS_ROLLBACK:${h.primary}`,
+      ]);
+    });
+  });
+
+  it("compares the primary's revocation list with a newer one on a mirror within the same check", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const signed = (base: string, list: Buffer, seq: number) => h.site(base, { body: list }, { body: h.kp.signRev(list) }, seq);
+      const run = (primarySeq: number, mirrorSeq: number) =>
+        h.check(
+          { ...signed(h.primary, makeRevocations(primarySeq), 101), ...signed(h.mirror, makeRevocations(mirrorSeq), 100) },
+          [h.mirror],
+        );
+      const stale = `warning:MIRROR_STALE:${h.mirror}`;
+      const rollback = `critical:REVOCATIONS_ROLLBACK:${h.primary}`;
+      assert.deepEqual((await run(2, 1)).alerts, [stale]);
+      assert.deepEqual((await run(2, 10)).alerts, [stale, rollback]);
+      assert.deepEqual((await run(2, 10)).alerts, [rollback, stale]);
+      assert.deepEqual((await run(10, 10)).alerts, [stale]);
+    });
+  });
+
+  it("treats a list verified beside a forged catalog or only on a mirror as recorded when the primary withholds it", async () => {
+    const list = makeRevocations(10);
+    for (const source of ["forged catalog", "mirror"]) {
+      await withTempDir(async (dir) => {
+        const h = revocationHarness(dir);
+        const sig = { body: h.kp.signRev(list) };
+        if (source === "mirror") {
+          await h.check({ ...h.site(h.primary), ...h.site(h.mirror, { body: list }, sig) }, [h.mirror]);
+        } else {
+          await h.check({
+            ...h.site(h.primary, { body: list }, sig),
+            [`${h.primary}/releases/catalog-v100/catalog.json.sig`]: { body: "00".repeat(64) },
+          });
+        }
+        const withheld = [`critical:REVOCATIONS_WITHHELD:${h.primary}`];
+        const failed = { status: 500, body: "" };
+        assert.deepEqual((await h.serve()).alerts, withheld, `${source}, list 404`);
+        assert.deepEqual((await h.serve(failed, sig)).alerts, withheld, `${source}, list 500`);
+        assert.deepEqual((await h.serve({ body: list }, failed)).alerts, withheld, `${source}, signature 500`);
+        assert.deepEqual((await h.serve({ body: list }, sig)).alerts, [], `${source}, served again`);
+      });
+    }
+  });
+
+  it("treats any failure to serve previously verified revocations or their signature as withholding", async () => {
+    await withTempDir(async (dir) => {
+      const h = revocationHarness(dir);
+      const list = makeRevocations(10);
+      const good = { body: list };
+      const sig = { body: h.kp.signRev(list) };
+      const failures: Array<[string, Served | undefined]> = [
+        ["404", undefined],
+        ["500", { status: 500, body: "" }],
+        ["403", { status: 403, body: "" }],
+        ["network", new TypeError("fetch failed")],
+        ["timeout", new Error("This operation was aborted")],
+      ];
+      const unreachable = `warning:ENDPOINT_UNREACHABLE:${h.primary}`;
+      const unsigned = `critical:INVALID_REVOCATIONS_SIGNATURE:${h.primary}`;
+      const withheld = `critical:REVOCATIONS_WITHHELD:${h.primary}`;
+
+      for (const [name, failure] of failures) {
+        assert.deepEqual((await h.serve(failure, sig)).alerts, failure ? [unreachable] : [], `list ${name}, no baseline`);
+        assert.deepEqual((await h.serve(good, failure)).alerts, [failure ? unreachable : unsigned], `sig ${name}, no baseline`);
+      }
+      assert.deepEqual((await h.serve(good, sig)).alerts, []);
+      for (const [name, failure] of failures) {
+        assert.deepEqual((await h.serve(failure, sig)).alerts, [withheld], `list ${name}`);
+        assert.deepEqual((await h.serve(good, failure)).alerts, failure ? [withheld] : [unsigned, withheld], `sig ${name}`);
+      }
+      const down = await h.check({ [`${h.primary}/manifest.json`]: new TypeError("fetch failed") });
+      assert.deepEqual(down.alerts, [`critical:ENDPOINT_UNREACHABLE:${h.primary}`]);
+      assert.deepEqual((await h.serve(good, sig)).alerts, []);
+    });
+  });
+
   it("warns once when pointer.json disappears and warns when it is unreachable, accepting older log entries", async () => {
     await withTempDir(async (dir) => {
       const kp = makeKeypair();
@@ -896,13 +1142,13 @@ describe("@justfixit/witness-node", () => {
     });
   });
 
-  it("watch rejects intervals that are non-numeric or overflow the timer", async () => {
+  it("watch rejects intervals that are non-numeric, below one second or overflow the timer", async () => {
     await withTempDir(async (dir) => {
       const args = (interval: string) => [
         CLI, "watch", "--primary", "http://127.0.0.1:1", "--allow-insecure-localhost",
         "--log", join(dir, "witness-log.jsonl"), "--interval-seconds", interval,
       ];
-      for (const bad of ["2147484", "Infinity", "abc", "60s", "0"]) {
+      for (const bad of ["2147484", "Infinity", "abc", "60s", "0", "0.0001", "0.5"]) {
         const res = spawnSync(process.execPath, args(bad), { encoding: "utf8", timeout: 5_000 });
         assert.equal(res.status, 1, `interval ${bad}`);
         assert.match(res.stderr, /Invalid interval-seconds/);

@@ -2,17 +2,31 @@
 
 > **TL;DR:** **Community Catalog Taps** work like **Homebrew taps** for JustFixIt.AI. Any community group, gaming guild, homelab collective, vendor, or MSP can publish a signed niche JFX 1.0 fix catalog on any static HTTPS host — **without sharing JustFixIt's official signing key**.
 
+> **Status: taps are not active yet.** You can create, sign, and check a tap today, and the agent validates the `community_taps` entries in `catalog-policy.json`. The agent does **not** fetch, verify, or install anything from a tap. Adding a tap to the policy has no effect on which fixes a device can use.
+
 *Part of the [OSS Volunteer & Operator Guides](OSS_ECOSYSTEM_GUIDES.md). Phase 1 PR: [`justfixit-cloud-ce#23`](https://github.com/JustFixIt-AI/justfixit-cloud-ce/pull/23).*
 
 ---
 
-## Trust & Safety Rules (Always Enforced)
+## Trust & Safety Rules
 
-- **Explicit opt-in only:** Taps are never enabled by default.
-- **Own signing key:** Every tap signs with its own Ed25519 key (never JustFixIt's official key).
-- **Namespace isolation & anti-shadowing:** Every tap declares allowed reverse-DNS prefixes (e.g., `org.homelab.`). The official `com.justfixit.` prefix is **blocked**, and taps **cannot shadow** official `package_id`s.
-- **No silent auto-fix:** Community tap fixes are badged *Not audited by JustFixIt* and always require interactive user approval (`allow_auto_fix: false`).
-- **Bounded & isolated:** Up to `8` taps per device; each tap uses its own isolated cache directory under `<base_dir>/taps/<tap_id>-<hash>` so untapping removes only that tap's data.
+### Checked today
+
+`tap-init`, `tap-verify`, and the agent's policy loader apply the same descriptor rules. If any tap in `catalog-policy.json` breaks one, the agent refuses the **whole policy file** and fails closed.
+
+- **Known schema only:** `schema_version` is required and must be `1`. Unknown or misspelled fields are refused. `enabled` defaults to `true` when omitted.
+- **Own signing key:** Every tap declares a 64-hex Ed25519 public key. Only the format is checked, so make sure it is the key you generated for this tap.
+- **HTTPS only:** `catalog_url` must use `https://`, with no credentials, query string, or fragment.
+- **Declared namespaces:** Every tap declares allowed reverse-DNS prefixes (e.g., `org.homelab.`). The official `com.justfixit.` prefix is **blocked**. `tap-verify` also checks that every package in the catalog stays inside those prefixes.
+- **Bounded:** Up to `8` taps per policy, with unique `tap_id`s and catalog URLs.
+
+### Planned for when tap sync ships (Phase 2)
+
+These are design requirements, not current behavior:
+
+- **No shadowing:** a tap package cannot replace an official `package_id`.
+- **No silent auto-fix:** tap fixes are badged *Not audited by JustFixIt* and always require interactive user approval.
+- **Isolated storage:** each tap gets its own cache directory, so removing a tap removes only its data.
 
 ---
 
@@ -73,12 +87,13 @@ Descriptor validation also rejects `catalog_url` hosts that are loopback, privat
 
 ## Opting In (`catalog-policy.json`)
 
-Administrators can declare up to `8` opt-in taps in `catalog-policy.json`:
+Administrators can declare up to `8` taps in `catalog-policy.json`. Each entry is the content of a `justfixit-tap.json` file. The agent validates these entries but does nothing else with them yet:
 
 ```json
 {
   "community_taps": [
     {
+      "schema_version": 1,
       "tap_id": "homelab-fixes",
       "display_name": "Homelab Community Fixes",
       "catalog_url": "https://homelab-fixes.example.org",
@@ -90,9 +105,11 @@ Administrators can declare up to `8` opt-in taps in `catalog-policy.json`:
 }
 ```
 
+**Upgrading:** earlier versions of this page showed a tap without `schema_version`. The agent now refuses that entry together with the rest of `catalog-policy.json`, and no certified fixes verify until the file is corrected. Add `"schema_version": 1` to each tap, or remove the taps, before you update the agent.
+
 ## 3-Phase Roadmap
 
-- **Phase 1 (PR open):** Rust tap validation, isolation, anti-shadowing & clean-untap engine + `CatalogPolicyConfig.community_taps` + `tap-init` / `tap-verify` CLI.
+- **Phase 1 (PR open):** `tap-init` / `tap-verify` CLI and agent-side validation of `community_taps` in `catalog-policy.json`. The namespace, anti-shadowing, and cache-isolation helpers exist in the agent source but nothing calls them yet.
 - **Phase 2 (Planned):** Multi-tap background sync in `SyncService` + desktop **Community Taps** Settings UI & visible *"Not audited by JustFixIt"* trust badges.
 - **Phase 3 (Planned):** DNS TXT / `.well-known/justfixit-tap.json` vendor verification proofs (Flathub pattern), TUF delegated target roles, and an optional curated tap directory.
 

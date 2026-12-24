@@ -12,10 +12,12 @@ import {
   appendWitnessLogEntry,
   hadVerifiedRevocations,
   lastRecordedPointerState,
+  revocationsBaseline,
   verifyWitnessLogChain,
   withWitnessLogLock,
   WitnessLogIntegrityError,
   type MirrorObservation,
+  type RevocationsBaseline,
   type WitnessAlert,
   type WitnessLogEntry,
 } from "./log.js";
@@ -213,10 +215,62 @@ interface EndpointSnapshot {
   pointerSequence?: number;
   pointerCatalogDir?: string;
   revocationsSha256?: string;
+  revocationsSequence?: number;
+  /** Why the list or its signature was not served although the catalog was. */
+  revocationsFailure?: string;
 }
 
 function isPositiveSafeInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+}
+
+function parseRevocationsSequence(body: Buffer): number | undefined {
+  try {
+    const seq = (JSON.parse(body.toString("utf8")) as { sequence?: unknown } | null)?.sequence;
+    return isPositiveSafeInt(seq) ? seq : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Compare a list whose signature verified with the lists recorded in the log. */
+function checkRevocationsHistory(
+  endpoint: string,
+  sequence: number | undefined,
+  sha256: string,
+  baseline: RevocationsBaseline,
+  expectCurrent: boolean,
+  alerts: WitnessAlert[],
+): void {
+  if (sequence === undefined) {
+    alerts.push({
+      code: "INVALID_REVOCATIONS_SEQUENCE",
+      severity: baseline.maxSequence > 0 ? "critical" : "warning",
+      endpoint,
+      message: "Signed revocations.json has a missing, non-positive or non-integer sequence",
+    });
+    return;
+  }
+  if (expectCurrent && sequence < baseline.maxSequence) {
+    alerts.push({
+      code: "REVOCATIONS_ROLLBACK",
+      severity: "critical",
+      endpoint,
+      message: `revocations.json sequence rollback: observed ${sequence} < previous max ${baseline.maxSequence}`,
+      details: { observed: sequence, previous_max: baseline.maxSequence },
+    });
+    return;
+  }
+  const recorded = baseline.firstShaBySequence.get(sequence);
+  if (recorded !== undefined && !timingSafeHexEqual(recorded, sha256)) {
+    alerts.push({
+      code: "REVOCATIONS_EQUIVOCATION",
+      severity: "critical",
+      endpoint,
+      message: `revocations.json at sequence ${sequence} has hash ${sha256}, but ${recorded} was recorded first`,
+      details: { sequence, observed_sha256: sha256, recorded_sha256: recorded },
+    });
+  }
 }
 
 async function inspectPrimaryEndpoint(
@@ -227,6 +281,7 @@ async function inspectPrimaryEndpoint(
   nowMs: number,
   expiryWarnDays: number,
   seenMaxSeq: number,
+  revocationsRecorded: boolean,
   alerts: WitnessAlert[],
 ): Promise<EndpointSnapshot> {
   const snapshot: EndpointSnapshot = {};
@@ -474,6 +529,7 @@ async function inspectPrimaryEndpoint(
       snapshot.hasRevocations = true;
       const revSigRes = await fetchBounded(`${releaseBase}/revocations.json.sig`, fetchFn, timeoutMs, 1024);
       if (revSigRes.status !== 200) {
+        snapshot.revocationsFailure = `revocations.json.sig returned HTTP ${revSigRes.status}`;
         alerts.push({
           code: "INVALID_REVOCATIONS_SIGNATURE",
           severity: "critical",
@@ -489,18 +545,23 @@ async function inspectPrimaryEndpoint(
         });
       } else {
         snapshot.revocationsSha256 = sha256Hex(revRes.body);
+        snapshot.revocationsSequence = parseRevocationsSequence(revRes.body);
       }
     } else {
       snapshot.hasRevocations = false;
+      snapshot.revocationsFailure = `revocations.json returned HTTP ${revRes.status}`;
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    alerts.push({
-      code: "ENDPOINT_UNREACHABLE",
-      severity: "warning",
-      endpoint: baseUrl,
-      message: `Could not verify revocations.json: ${msg}`,
-    });
+    snapshot.revocationsFailure = `Could not verify revocations.json: ${msg}`;
+    if (!revocationsRecorded) {
+      alerts.push({
+        code: "ENDPOINT_UNREACHABLE",
+        severity: "warning",
+        endpoint: baseUrl,
+        message: snapshot.revocationsFailure,
+      });
+    }
   }
 
   return snapshot;
@@ -590,6 +651,7 @@ async function inspectMirror(
   expiryWarnDays: number,
   seenMaxSeq: number,
   seenBySequence: Map<number, Set<string>>,
+  baseline: RevocationsBaseline,
   alerts: WitnessAlert[],
 ): Promise<MirrorObservation> {
   const mirrorUrl = rawUrl.replace(/\/+$/, "");
@@ -677,6 +739,7 @@ async function inspectMirror(
     const seq = catalog.sequence;
 
     let mirrorRevocationsSha: string | undefined;
+    let mirrorRevocationsSequence: number | undefined;
     try {
       const revRes = await fetchBounded(`${releaseBase}/revocations.json`, fetchFn, timeoutMs);
       if (revRes.status === 200) {
@@ -693,6 +756,17 @@ async function inspectMirror(
           });
         } else {
           mirrorRevocationsSha = sha256Hex(revRes.body);
+          mirrorRevocationsSequence = parseRevocationsSequence(revRes.body);
+          // A mirror that lags behind on the catalog may also lag on revocations; MIRROR_STALE covers that.
+          const expectCurrent = seq >= (primary.catalogSequence ?? seenMaxSeq);
+          checkRevocationsHistory(
+            mirrorUrl,
+            mirrorRevocationsSequence,
+            mirrorRevocationsSha,
+            baseline,
+            expectCurrent,
+            alerts,
+          );
           if (primary.catalogDir === catDir) {
             if (!primary.revocationsSha256) {
               alerts.push({
@@ -792,6 +866,7 @@ async function inspectMirror(
       catalog_sha256: catSha,
       signature_valid: true,
       ...(mirrorRevocationsSha ? { revocations_sha256: mirrorRevocationsSha } : {}),
+      ...(mirrorRevocationsSequence !== undefined ? { revocations_sequence: mirrorRevocationsSequence } : {}),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -909,6 +984,8 @@ async function runWitnessCheckLocked(
   }
 
   const alerts: WitnessAlert[] = [];
+  const baseline = revocationsBaseline(logState.entries);
+  const revocationsRecorded = baseline.maxSequence > 0 || hadVerifiedRevocations(logState.entries);
   let primary: EndpointSnapshot = {};
   try {
     primary = await inspectPrimaryEndpoint(
@@ -919,6 +996,7 @@ async function runWitnessCheckLocked(
       nowMs,
       expiryWarnDays,
       logState.maxSequence,
+      revocationsRecorded,
       alerts,
     );
   } catch (err) {
@@ -962,12 +1040,22 @@ async function runWitnessCheckLocked(
     }
   }
 
-  if (primary.hasRevocations === false && hadVerifiedRevocations(logState.entries)) {
+  if (primary.revocationsSha256) {
+    checkRevocationsHistory(
+      primaryUrl,
+      primary.revocationsSequence,
+      primary.revocationsSha256,
+      baseline,
+      true,
+      alerts,
+    );
+  }
+  if (primary.revocationsFailure && revocationsRecorded) {
     alerts.push({
       code: "REVOCATIONS_WITHHELD",
       severity: "critical",
       endpoint: primaryUrl,
-      message: `revocations.json is no longer served for ${String(primary.catalogDir)} although an earlier verified entry recorded it`,
+      message: `Signed revocations are no longer served for ${String(primary.catalogDir)} although an earlier verified entry recorded them: ${primary.revocationsFailure}`,
     });
   }
   if (primary.hasPointer === false && lastRecordedPointerState(logState.entries) === true) {
@@ -996,9 +1084,26 @@ async function runWitnessCheckLocked(
       expiryWarnDays,
       logState.maxSequence,
       logState.seenBySequence,
+      baseline,
       alerts,
     );
     mirrorObservations.push(obs);
+  }
+
+  // Lists already below the logged baseline were reported above.
+  const newestMirrorList = Math.max(0, ...mirrorObservations.map((m) => m.revocations_sequence ?? 0));
+  if (
+    primary.revocationsSequence !== undefined &&
+    primary.revocationsSequence >= baseline.maxSequence &&
+    primary.revocationsSequence < newestMirrorList
+  ) {
+    alerts.push({
+      code: "REVOCATIONS_ROLLBACK",
+      severity: "critical",
+      endpoint: primaryUrl,
+      message: `revocations.json sequence ${primary.revocationsSequence} is older than the verified list ${newestMirrorList} served by a mirror`,
+      details: { observed: primary.revocationsSequence, mirror_max: newestMirrorList },
+    });
   }
 
   let entry: WitnessLogEntry | undefined;
@@ -1024,6 +1129,7 @@ async function runWitnessCheckLocked(
       ...(primary.hasRevocations !== undefined ? { has_revocations: primary.hasRevocations } : {}),
       ...(primary.hasPointer !== undefined ? { has_pointer: primary.hasPointer } : {}),
       ...(primary.revocationsSha256 ? { revocations_sha256: primary.revocationsSha256 } : {}),
+      ...(primary.revocationsSequence !== undefined ? { revocations_sequence: primary.revocationsSequence } : {}),
       ...(aliasInfo.manifestSha256 ? { alias_manifest_sha256: aliasInfo.manifestSha256 } : {}),
       ...(aliasInfo.catalogDir ? { alias_catalog_dir: aliasInfo.catalogDir } : {}),
       ...(aliasInfo.catalogSha256 ? { alias_catalog_sha256: aliasInfo.catalogSha256 } : {}),

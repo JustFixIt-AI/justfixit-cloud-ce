@@ -42,9 +42,9 @@ import {
 } from "./catalog-tools.js";
 import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 import {
+  parseCommunityTapJson,
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
-  type CommunityTapDescriptor,
 } from "./tap.js";
 
 export interface CatalogCliIo {
@@ -475,7 +475,7 @@ export function runCatalogCli(
         throw new Error("tap-verify requires --tap <justfixit-tap.json> and --catalog <dir>");
       }
       const tapPath = resolve(tapArg.trim());
-      const descriptor = JSON.parse(readTapDescriptorFile(tapPath)) as CommunityTapDescriptor;
+      const descriptor = parseCommunityTapJson(readTapDescriptorFile(tapPath));
       const result = verifyTapCatalogCompliance(descriptor, catalogArg.trim());
       io.stdout(
         `Verified community tap '${result.descriptor.tap_id}' (${result.packageCount} package(s), namespaces: ${result.descriptor.allowed_namespace_prefixes.join(", ")})`,

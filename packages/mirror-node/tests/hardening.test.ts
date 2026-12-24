@@ -4,12 +4,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CATALOG_SIG_DOMAIN_V1,
+  MANIFEST_SIG_DOMAIN_V1,
   POINTER_SIG_DOMAIN_V1,
   REVOCATIONS_SIG_DOMAIN_V1,
   checkMirrorHealth,
@@ -52,6 +53,10 @@ interface UpstreamState {
   pointer: "none" | "http500" | "malformed" | "signed";
   pointerSeq: unknown;
   packages: boolean;
+  manifestSig: "none" | "valid" | "invalid";
+  manifestCatalog: Record<string, unknown>;
+  manifestTop?: Record<string, unknown>;
+  manifestRaw?: string;
 }
 
 function startUpstream(kp: ReturnType<typeof keypair>, st: UpstreamState): Promise<{ server: Server; url: string }> {
@@ -89,18 +94,22 @@ function startUpstream(kp: ReturnType<typeof keypair>, st: UpstreamState): Promi
       if (st.pointer === "signed") return send(200, kp.sig(POINTER_SIG_DOMAIN_V1, pointerBody));
       return st.pointer === "malformed" ? send(200, kp.sig(POINTER_SIG_DOMAIN_V1, Buffer.from("{not json"))) : send(404);
     }
-    if (path === "/manifest.json") {
-      return send(
-        200,
+    const manifest = Buffer.from(
+      st.manifestRaw ??
         JSON.stringify({
+          ...st.manifestTop,
           components: {
             catalog: {
               url: `https://updates.justfixit.ai/releases/${dir}/catalog.json`,
               sha256: sha256Hex(catalog),
+              ...st.manifestCatalog,
             },
           },
         }),
-      );
+    );
+    if (path === "/manifest.json") return send(200, manifest);
+    if (path === "/manifest.json.sig" && st.manifestSig !== "none") {
+      return send(200, st.manifestSig === "valid" ? kp.sig(MANIFEST_SIG_DOMAIN_V1, manifest) : "0".repeat(128));
     }
     if (path === `/releases/${dir}/catalog.json`) return send(200, catalog);
     if (path === `/releases/${dir}/catalog.json.sig`) return send(200, kp.sig(CATALOG_SIG_DOMAIN_V1, catalog));
@@ -124,7 +133,28 @@ const baseState = (): UpstreamState => ({
   pointer: "none",
   pointerSeq: 1,
   packages: true,
+  manifestSig: "none",
+  manifestCatalog: {},
 });
+
+const MANIFEST_PATHS = ["/manifest.json", "/manifest.json.sig"];
+const NEVER_MANIFEST_PATHS = [
+  "/catalog/current/manifest.json",
+  "/catalog/current/manifest.json.sig",
+  "/releases/catalog-v2026.12.23.1/manifest.json",
+  "/releases/catalog-v2026.12.23.1/manifest.json.sig",
+];
+
+async function assertStatuses(url: string, paths: string[], expected: number): Promise<void> {
+  for (const path of paths) {
+    for (const method of ["GET", "HEAD"]) {
+      assert.equal((await fetch(`${url}${path}`, { method })).status, expected, `${method} ${path}`);
+    }
+  }
+}
+
+/** Promotion swaps a directory symlink, which the README documents as POSIX-only. */
+const posixOnly = { skip: process.platform === "win32" };
 
 test("pointer errors other than 404 fail closed and keep the previous snapshot", async () => {
   const kp = keypair();
@@ -391,5 +421,260 @@ test("a validly signed but older pointer is rejected even when the catalog seque
   } finally {
     await close(server);
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("an unsigned manifest is never served but a signed pointer and catalog still sync", posixOnly, async (t) => {
+  const kp = keypair();
+  const st = baseState();
+  st.pointer = "signed";
+  st.manifestSig = "valid";
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-unsigned-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  const warn = t.mock.method(console, "warn", () => {});
+  const mirror = createMirrorServer({ dataDir });
+  try {
+    await syncMirrorOnce(opts);
+    const mirrorUrl = await listen(mirror);
+    await assertStatuses(mirrorUrl, MANIFEST_PATHS, 200);
+    await assertStatuses(mirrorUrl, NEVER_MANIFEST_PATHS, 404);
+    assert.equal(warn.mock.callCount(), 0);
+
+    st.seq = 5;
+    st.pointerSeq = 5;
+    st.manifestSig = "none";
+    st.manifestCatalog = { url: "https://evil.example/releases/catalog-v9/catalog.json", sha256: "f".repeat(64) };
+    const status = await syncMirrorOnce(opts);
+    assert.equal(status.catalog_sequence, 5);
+    assert.equal(status.active_catalog_dir, "catalog-v2026.12.23.5");
+    assert.match(String(warn.mock.calls[0]?.arguments[0]), /manifest\.json.*will not be served/);
+    assert.equal(existsSync(join(dataDir, "catalog", "current", "manifest.json")), false);
+    await assertStatuses(mirrorUrl, [...MANIFEST_PATHS, ...NEVER_MANIFEST_PATHS], 404);
+
+    st.manifestRaw = "{not json";
+    assert.equal((await syncMirrorOnce(opts)).catalog_sequence, 5);
+    const report = await checkMirrorHealth({ url: mirrorUrl, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true });
+    assert.equal(report.ok, true, report.errors.join("; "));
+  } finally {
+    await close(mirror);
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("an unsigned manifest may only be a discovery hint", posixOnly, async (t) => {
+  const kp = keypair();
+  const st = baseState();
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-hint-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  const warn = t.mock.method(console, "warn", () => {});
+  try {
+    assert.equal((await syncMirrorOnce(opts)).catalog_sequence, 1);
+    assert.equal(warn.mock.callCount(), 1);
+    assert.equal(existsSync(join(dataDir, "catalog", "current", "manifest.json")), false);
+    st.manifestCatalog = { sha256: "f".repeat(64) };
+    await assert.rejects(() => syncMirrorOnce(opts), /SHA-256 mismatch vs manifest/);
+  } finally {
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a badly signed manifest, or a signed one that disagrees with the catalog, fails closed", posixOnly, async () => {
+  const kp = keypair();
+  const st = baseState();
+  st.manifestSig = "valid";
+  st.manifestCatalog = { sequence: 1 };
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-disagree-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  const manifestPath = join(dataDir, "catalog", "current", "manifest.json");
+  try {
+    await syncMirrorOnce(opts);
+    const kept = readFileSync(manifestPath);
+    st.seq = 2;
+    st.pointerSeq = 2;
+    for (const pointer of ["signed", "none"] as const) {
+      st.pointer = pointer;
+      st.manifestSig = "invalid";
+      st.manifestCatalog = {};
+      await assert.rejects(() => syncMirrorOnce(opts), /manifest\.json Ed25519 signature verification FAILED/);
+
+      st.manifestSig = "valid";
+      const cases: Array<[Record<string, unknown>, RegExp]> = [
+        [{ sha256: undefined }, /sha256/],
+        [{ sha256: "placeholder-dev-mode" }, /sha256/],
+        [{ sha256: "f".repeat(64) }, /sha-?256/i],
+        [{ sequence: 1 }, /sequence/],
+        [{ sequence: "2" }, /sequence/],
+        [{ url: undefined }, /url|discover/],
+        [{ url: "http://updates.justfixit.ai/releases/catalog-v2026.12.23.2/catalog.json" }, /url/],
+        [{ url: "https://updates.justfixit.ai/releases/catalog-v2026.12.23.2/packages/evil" }, /url/],
+      ];
+      if (pointer === "signed") {
+        cases.push([{ url: "https://updates.justfixit.ai/releases/catalog-v9/catalog.json" }, /directory/]);
+      }
+      for (const [override, message] of cases) {
+        st.manifestCatalog = override;
+        await assert.rejects(() => syncMirrorOnce(opts), message, `${pointer} ${JSON.stringify(override)}`);
+      }
+    }
+    assert.deepEqual(readFileSync(manifestPath), kept);
+    assert.equal(JSON.parse(readFileSync(join(dataDir, "mirror-status.json"), "utf8")).catalog_sequence, 1);
+
+    st.manifestCatalog = { sequence: 2 };
+    assert.equal((await syncMirrorOnce(opts)).catalog_sequence, 2);
+  } finally {
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("an expired or rolled back signed manifest fails closed, and the watermark survives an unsigned one", posixOnly, async (t) => {
+  const kp = keypair();
+  const st = baseState();
+  st.pointer = "signed";
+  st.manifestSig = "valid";
+  st.manifestTop = { sequence: 7, expires_at: "2099-01-01T00:00:00Z" };
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-replay-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  t.mock.method(console, "warn", () => {});
+  const assertRejected = async () => {
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ sequence: 8, expires_at: "2020-01-01T00:00:00Z" }, /manifest\.json expired/],
+      [{ sequence: 8, expires_at: null }, /manifest\.json expired/],
+      [{ sequence: 6 }, /manifest\.json rollback/],
+      [{}, /manifest\.json rollback/],
+      [{ sequence: 0 }, /manifest\.json has an invalid sequence/],
+      [{ sequence: "8" }, /manifest\.json has an invalid sequence/],
+    ];
+    for (const [top, message] of cases) {
+      st.manifestTop = top;
+      await assert.rejects(() => syncMirrorOnce(opts), message, JSON.stringify(top));
+    }
+  };
+  try {
+    assert.equal((await syncMirrorOnce(opts)).manifest_sequence, 7);
+    await assertRejected();
+
+    st.manifestSig = "none";
+    const unsigned = await syncMirrorOnce(opts);
+    assert.equal(unsigned.manifest_sha256, undefined);
+    assert.equal(unsigned.manifest_sequence, 7);
+    st.manifestSig = "valid";
+    await assertRejected();
+
+    st.manifestTop = { sequence: 8, expires_at: "2099-01-01T00:00:00Z" };
+    assert.equal((await syncMirrorOnce(opts)).manifest_sequence, 8);
+  } finally {
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a manifest stored by an older mirror version is not served after a restart", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-legacy-"));
+  const current = join(dataDir, "catalog", "current");
+  const manifest = Buffer.from('{"components":{}}');
+  mkdirSync(current, { recursive: true });
+  writeFileSync(join(current, "manifest.json"), manifest);
+  writeFileSync(join(current, "manifest.json.sig"), "opaque");
+  const writeStatus = (extra: object) =>
+    writeFileSync(
+      join(dataDir, "mirror-status.json"),
+      JSON.stringify({ active_catalog_dir: "catalog-v2026.12.23.1", catalog_sequence: 1, ...extra }),
+    );
+  writeStatus({});
+  const mirror = createMirrorServer({ dataDir });
+  try {
+    const mirrorUrl = await listen(mirror);
+    await assertStatuses(mirrorUrl, [...MANIFEST_PATHS, ...NEVER_MANIFEST_PATHS], 404);
+    writeStatus({ manifest_sha256: "f".repeat(64) });
+    await assertStatuses(mirrorUrl, MANIFEST_PATHS, 404);
+    writeStatus({ manifest_sha256: sha256Hex(manifest) });
+    await assertStatuses(mirrorUrl, MANIFEST_PATHS, 200);
+  } finally {
+    await close(mirror);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("checkMirrorHealth rejects a mirror that serves an unverified or mismatched manifest", async () => {
+  const kp = keypair();
+  const hash = `sha256:${sha256Hex(pkgBytes)}`;
+  const catalog = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      sequence: 1,
+      expires_at: "2099-01-01T00:00:00Z",
+      packages: { [PKG_ID]: { latest: "1.0.0", versions: { "1.0.0": { hash } } } },
+    }),
+  );
+  const manifestFor = (sha256: string, top: object = {}) =>
+    Buffer.from(
+      JSON.stringify({
+        ...top,
+        components: { catalog: { url: "https://updates.justfixit.ai/releases/catalog-v1/catalog.json", sha256 } },
+      }),
+    );
+  const files: Record<string, Buffer | string | undefined> = {
+    "/catalog/current/catalog.json": catalog,
+    "/catalog/current/catalog.json.sig": kp.sig(CATALOG_SIG_DOMAIN_V1, catalog),
+    "/releases/catalog-v1/catalog.json": catalog,
+    [`/packages/${PKG_ID}/1.0.0.jfx`]: pkgBytes,
+    "/mirror-status.json": JSON.stringify({ active_catalog_dir: "catalog-v1" }),
+  };
+  const mirror = createServer((req, res) => {
+    const body = files[req.url ?? "/"];
+    res.writeHead(body === undefined ? 404 : 200);
+    res.end(body);
+  });
+  const url = await listen(mirror);
+  const check = () => checkMirrorHealth({ url, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true });
+  const setManifest = (body: Buffer, sig?: string) => {
+    files["/manifest.json"] = body;
+    files["/manifest.json.sig"] = sig;
+  };
+  try {
+    assert.equal((await check()).ok, true);
+
+    const good = manifestFor(sha256Hex(catalog));
+    setManifest(good);
+    assert.match((await check()).errors.join(";"), /manifest\.json without a signature/);
+    setManifest(good, "0".repeat(128));
+    assert.match((await check()).errors.join(";"), /manifest\.json Ed25519/);
+    const bad = manifestFor("f".repeat(64));
+    setManifest(bad, kp.sig(MANIFEST_SIG_DOMAIN_V1, bad));
+    assert.match((await check()).errors.join(";"), /sha256/);
+
+    setManifest(good, kp.sig(MANIFEST_SIG_DOMAIN_V1, good));
+    assert.equal((await check()).ok, true);
+    files["/mirror-status.json"] = JSON.stringify({ active_catalog_dir: "catalog-v2" });
+    assert.match((await check()).errors.join(";"), /directory/);
+
+    files["/mirror-status.json"] = undefined;
+    assert.equal((await check()).ok, true);
+    files["/releases/catalog-v1/catalog.json"] = undefined;
+    assert.match((await check()).errors.join(";"), /catalog-v1.*verified catalog/);
+    files["/releases/catalog-v1/catalog.json"] = catalog;
+    files["/mirror-status.json"] = JSON.stringify({ active_catalog_dir: "catalog-v1" });
+
+    const expired = manifestFor(sha256Hex(catalog), { expires_at: "2020-01-01T00:00:00Z" });
+    setManifest(expired, kp.sig(MANIFEST_SIG_DOMAIN_V1, expired));
+    assert.match((await check()).errors.join(";"), /manifest\.json expired/);
+
+    files["/manifest.json"] = undefined;
+    files["/manifest.json.sig"] = undefined;
+    for (const path of ["/catalog/current/manifest.json", "/releases/catalog-v1/manifest.json"]) {
+      assert.equal((await check()).ok, true);
+      files[path] = good;
+      assert.ok((await check()).errors.includes(`Mirror serves ${path} without a signature`), path);
+      files[path] = undefined;
+    }
+  } finally {
+    await close(mirror);
   }
 });

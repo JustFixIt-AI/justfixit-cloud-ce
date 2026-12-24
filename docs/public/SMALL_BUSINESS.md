@@ -80,10 +80,12 @@ Generated artifacts:
 
 | File | Target | Notes |
 | :--- | :--- | :--- |
-| `catalog-policy.json` | Cross-platform | Standard admin-owned policy pinning your HTTPS hub & public key |
+| `catalog-policy.json` | Cross-platform | Standard admin-owned policy pinning your HTTPS hub & public key (`self_hosted_catalog_url`, `self_hosted_public_key`) |
 | `install-policy-windows.ps1` | Intune / GPO | Writes `%ProgramData%\JustFixItPolicy\catalog-policy.json` with locked `icacls` |
 | `install-policy-macos.sh` | Jamf / MDM | Writes `/Library/Application Support/JustFixItPolicy/catalog-policy.json` (`root:wheel`, `0644`) |
 | `install-policy-linux.sh` | Ansible / MDM | Writes `/etc/justfixit/catalog-policy.json` (`root:root`, `0644`) |
+
+The agent refuses a `catalog-policy.json` that contains any field it does not know, and fails closed. If you generated the bundle with an earlier preview that wrote a top-level `schema_version`, generate and deploy it again.
 
 ## 5. Export Audit Logs (JSON or Spreadsheet-Safe CSV)
 
@@ -108,7 +110,7 @@ curl -H "Authorization: Bearer $CLOUD_CE_API_KEY" \
 ## See Also
 
 - [Self-Hosting Guide](SELF_HOSTING.md) — full environment variable reference & BYO-GCP Cloud Run Free Tier
-- [Community Catalog Taps](COMMUNITY_TAPS.md) — publish read-only niche catalogs for specific teams
+- [Community Catalog Taps](COMMUNITY_TAPS.md) — publish signed niche catalogs (the agent does not install from taps yet)
 - [Volunteer Signed Read-Only Mirrors](VOLUNTEER_MIRROR.md) — cache your catalog closer to branch offices
 
 ## License

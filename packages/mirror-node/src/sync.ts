@@ -24,14 +24,19 @@ import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import {
   OFFICIAL_PUBLIC_KEY_HEX,
+  assertManifestFresh,
+  assertManifestMatchesCatalog,
+  extractCatalogDirFromUrl,
   isNotExpired,
   isSafeCatalogDirName,
   isSafePackSegment,
   isSafePackageId,
   isSafeVersion,
   isValidBaseUrl,
+  parseManifestCatalog,
   sha256Hex,
   verifyCatalogSignature,
+  verifyManifestSignature,
   verifyPackageDigest,
   verifyPointerSignature,
   verifyRevocationsSignature,
@@ -53,6 +58,10 @@ export interface MirrorStatus {
   signature_pack_count: number;
   has_revocations: boolean;
   has_pointer?: boolean;
+  /** Set only when the served manifest.json was signature-verified; the server refuses any other manifest. */
+  manifest_sha256?: string;
+  /** Anti-rollback watermark of the last signed manifest; kept while upstream serves an unsigned one. */
+  manifest_sequence?: number;
   last_sync_at: string;
   packages_downloaded: number;
   packages_reused: number;
@@ -92,16 +101,6 @@ interface CatalogDocument {
   expires_at?: string;
   packages?: Record<string, CatalogEntry>;
   signature_packs?: Record<string, SignaturePackEntry>;
-}
-
-interface ManifestDocument {
-  components?: {
-    catalog?: {
-      version?: string;
-      url?: string;
-      sha256?: string;
-    };
-  };
 }
 
 interface PointerDocument {
@@ -178,25 +177,19 @@ async function fetchBounded(
 }
 
 /**
- * Hybrid PQC v2 and manifest signatures cannot be cryptographically verified by this
- * zero-dependency node; they are relayed opaquely (clients verify them) after a
- * structural sanity check so a malformed upstream sidecar is never persisted.
+ * Hybrid PQC v2 signatures cannot be cryptographically verified by this zero-dependency
+ * node; they are relayed opaquely (clients verify them) after a structural sanity check
+ * so a malformed upstream sidecar is never persisted.
  */
-function assertOpaqueSidecar(name: string, body: Buffer, mustBeJsonObject: boolean): void {
-  const text = body.toString("utf8");
-  if (!text.trim() || text.includes("\0")) {
-    throw new Error(`${name} is empty or malformed (fail-closed)`);
+function assertOpaqueJsonSidecar(name: string, body: Buffer): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    throw new Error(`${name} is not valid JSON (fail-closed)`);
   }
-  if (mustBeJsonObject) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error(`${name} is not valid JSON (fail-closed)`);
-    }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`${name} must be a JSON object (fail-closed)`);
-    }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${name} must be a JSON object (fail-closed)`);
   }
 }
 
@@ -251,20 +244,6 @@ function pruneOldGenerations(dataDir: string, keep: ReadonlySet<string>, keepRel
   } catch {
     // pruning is best-effort; never fail a verified sync
   }
-}
-
-function extractCatalogDirFromUrl(catalogUrl: string): string {
-  const parsed = new URL(catalogUrl);
-  const parts = parsed.pathname.split("/").filter(Boolean);
-  const idx = parts.indexOf("releases");
-  if (idx === -1 || idx + 1 >= parts.length) {
-    throw new Error(`Cannot determine immutable catalog directory from URL: ${catalogUrl}`);
-  }
-  const dirName = parts[idx + 1];
-  if (!isSafeCatalogDirName(dirName)) {
-    throw new Error(`Unsafe or invalid catalog directory name: ${dirName}`);
-  }
-  return dirName;
 }
 
 async function runPool<T>(
@@ -331,6 +310,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   // 1. Discover active immutable catalog dir from optional signed pointer or manifest.json.
   let manifestBytes: Buffer | null = null;
   let manifestSigBytes: Buffer | null = null;
+  let manifestSequence = previous?.manifest_sequence ?? 0;
   let expectedCatalogSha256: string | null = null;
   let activeCatalogDir: string | null = null;
 
@@ -382,23 +362,29 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
 
   const manifestRes = await fetchBounded(`${upstream}/manifest.json`, fetchFn, timeoutMs, 1024 * 1024);
   if (manifestRes.status === 200) {
-    manifestBytes = manifestRes.body;
     bytesDownloaded += manifestRes.body.length;
-    const manifest = JSON.parse(manifestRes.body.toString("utf8")) as ManifestDocument;
-    const catInfo = manifest.components?.catalog;
-    if (!activeCatalogDir && catInfo?.url) {
-      activeCatalogDir = extractCatalogDirFromUrl(catInfo.url);
-    }
-    if (typeof catInfo?.sha256 === "string" && /^[0-9a-f]{64}$/i.test(catInfo.sha256)) {
-      if (!activeCatalogDir || (catInfo.url && extractCatalogDirFromUrl(catInfo.url) === activeCatalogDir)) {
-        expectedCatalogSha256 = catInfo.sha256.toLowerCase();
-      }
-    }
     const mSigRes = await fetchBounded(`${upstream}/manifest.json.sig`, fetchFn, timeoutMs, 1024);
     if (mSigRes.status === 200) {
-      assertOpaqueSidecar("manifest.json.sig", mSigRes.body, false);
+      if (!verifyManifestSignature(manifestRes.body, mSigRes.body.toString("utf8"), pubKeyHex)) {
+        throw new Error("manifest.json Ed25519 signature verification FAILED");
+      }
+      manifestBytes = manifestRes.body;
       manifestSigBytes = mSigRes.body;
       bytesDownloaded += mSigRes.body.length;
+    } else {
+      console.warn(
+        `[mirror-sync] WARNING: ${upstream}/manifest.json has no manifest.json.sig; it is unverified and will not be served by this mirror`,
+      );
+    }
+    // Without a pointer the manifest, even an unsigned one, is a discovery hint; the catalog it names is still verified below.
+    if (!activeCatalogDir) {
+      const catInfo = parseManifestCatalog(manifestRes.body);
+      if (catInfo?.url) {
+        activeCatalogDir = extractCatalogDirFromUrl(catInfo.url);
+      }
+      if (typeof catInfo?.sha256 === "string" && /^[0-9a-f]{64}$/i.test(catInfo.sha256)) {
+        expectedCatalogSha256 = catInfo.sha256.toLowerCase();
+      }
     }
   }
 
@@ -452,12 +438,20 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   if (!isNotExpired(catalog.expires_at, nowMs)) {
     throw new Error(`Catalog expired at ${String(catalog.expires_at)}`);
   }
+  if (manifestBytes) {
+    manifestSequence = assertManifestFresh(manifestBytes, manifestSequence, nowMs);
+    assertManifestMatchesCatalog(
+      manifestBytes,
+      { catalogDir: activeCatalogDir, sequence, sha256: actualCatSha256 },
+      allowInsecure,
+    );
+  }
 
   // Optional Hybrid PQC v2 catalog signature sidecar.
   let catSigV2Bytes: Buffer | null = null;
   const catSigV2Res = await fetchBounded(`${releaseUpstream}/catalog.json.sig.v2`, fetchFn, timeoutMs, 32 * 1024);
   if (catSigV2Res.status === 200) {
-    assertOpaqueSidecar("catalog.json.sig.v2", catSigV2Res.body, true);
+    assertOpaqueJsonSidecar("catalog.json.sig.v2", catSigV2Res.body);
     catSigV2Bytes = catSigV2Res.body;
     bytesDownloaded += catSigV2Res.body.length;
   }
@@ -587,8 +581,10 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     writeAtomic(join(genDir, "pointer.json"), pointerBytes);
     writeAtomic(join(genDir, "pointer.json.sig"), pointerSigBytes);
   }
-  if (manifestBytes) writeAtomic(join(genDir, "manifest.json"), manifestBytes);
-  if (manifestSigBytes) writeAtomic(join(genDir, "manifest.json.sig"), manifestSigBytes);
+  if (manifestBytes && manifestSigBytes) {
+    writeAtomic(join(genDir, "manifest.json"), manifestBytes);
+    writeAtomic(join(genDir, "manifest.json.sig"), manifestSigBytes);
+  }
 
   // Single atomic rename of the `current` symlink: readers see the old or the new generation, never a mix.
   swapCurrentSymlink(dataDir, generationName);
@@ -605,6 +601,8 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     signature_pack_count: packTasks.length,
     has_revocations: Boolean(revBytes && revSigBytes),
     has_pointer: Boolean(pointerBytes && pointerSigBytes),
+    ...(manifestBytes ? { manifest_sha256: sha256Hex(manifestBytes) } : {}),
+    ...(manifestSequence > 0 ? { manifest_sequence: manifestSequence } : {}),
     last_sync_at: new Date(nowMs).toISOString(),
     packages_downloaded: packagesDownloaded,
     packages_reused: packagesReused,

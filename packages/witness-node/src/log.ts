@@ -47,6 +47,9 @@ export type WitnessAlertCode =
   | "POINTER_MISMATCH"
   | "POINTER_WITHHELD"
   | "REVOCATIONS_WITHHELD"
+  | "REVOCATIONS_ROLLBACK"
+  | "REVOCATIONS_EQUIVOCATION"
+  | "INVALID_REVOCATIONS_SEQUENCE"
   | "LOG_INTEGRITY_FAILURE"
   | "ENDPOINT_UNREACHABLE";
 
@@ -66,6 +69,7 @@ export interface MirrorObservation {
   catalog_sha256?: string;
   signature_valid?: boolean;
   revocations_sha256?: string;
+  revocations_sequence?: number;
   error?: string;
 }
 
@@ -82,6 +86,8 @@ export interface WitnessLogEntryBody {
   catalog_sha256?: string;
   catalog_signature_valid?: boolean;
   revocations_sha256?: string;
+  /** Written only with a verified `revocations_sha256`; absent in older entries. */
+  revocations_sequence?: number;
   catalog_expires_at?: string;
   package_count?: number;
   has_revocations?: boolean;
@@ -112,6 +118,7 @@ export interface LogVerificationResult {
 /**
  * Sticky: once a verified catalog came with verified revocations, they may never disappear.
  * `revocations_sha256` is only written after the list's signature verified.
+ * Covers lists without a recorded sequence; `revocationsBaseline` covers the rest.
  */
 export function hadVerifiedRevocations(entries: readonly WitnessLogEntry[]): boolean {
   return entries.some(
@@ -119,6 +126,24 @@ export function hadVerifiedRevocations(entries: readonly WitnessLogEntry[]): boo
       primarySignatureVerified(e) &&
       typeof e.revocations_sha256 === "string",
   );
+}
+
+export interface RevocationsBaseline {
+  maxSequence: number;
+  /** First hash recorded per sequence, so a conflicting list keeps alerting after it was logged itself. */
+  firstShaBySequence: Map<number, string>;
+}
+
+/** The list carries its own signature, so verified lists count whatever the state of the catalog beside them. */
+export function revocationsBaseline(entries: readonly WitnessLogEntry[]): RevocationsBaseline {
+  let maxSequence = 0;
+  const firstShaBySequence = new Map<number, string>();
+  for (const { revocations_sequence: seq, revocations_sha256: sha } of entries.flatMap((e) => [e, ...(e.mirrors ?? [])])) {
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1 || typeof sha !== "string") continue;
+    maxSequence = Math.max(maxSequence, seq);
+    if (!firstShaBySequence.has(seq)) firstShaBySequence.set(seq, sha);
+  }
+  return { maxSequence, firstShaBySequence };
 }
 
 /** The pointer is optional, so only its latest recorded state matters. */
