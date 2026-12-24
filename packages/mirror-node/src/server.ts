@@ -15,6 +15,7 @@ import {
   isSafeCatalogDirName,
   isSafePackSegment,
   isSafePackageId,
+  isNotExpired,
   isSafeVersion,
   sha256Hex,
 } from "./verify.js";
@@ -194,6 +195,14 @@ export function createMirrorServer(options: MirrorServerOptions): Server {
         sendJson(res, 503, { ok: false, error: "Initial mirror sync not completed yet" });
         return;
       }
+      if (!isNotExpired(status.catalog_expires_at)) {
+        sendJson(res, 503, {
+          ok: false,
+          error: "Active catalog has expired; mirror is stale",
+          catalog_expires_at: status.catalog_expires_at,
+        });
+        return;
+      }
       sendJson(res, 200, {
         ok: true,
         active_catalog_dir: status.active_catalog_dir,
@@ -212,11 +221,11 @@ export function createMirrorServer(options: MirrorServerOptions): Server {
 
     // 2. Manifest
     if (pathname === "/manifest.json") {
-      serveFile(req, res, rootReal, join(rootReal, "manifest.json"), "application/json; charset=utf-8", MUTABLE_CACHE);
+      serveFile(req, res, rootReal, join(rootReal, "catalog", "current", "manifest.json"), "application/json; charset=utf-8", MUTABLE_CACHE);
       return;
     }
     if (pathname === "/manifest.json.sig") {
-      serveFile(req, res, rootReal, join(rootReal, "manifest.json.sig"), "text/plain; charset=utf-8", MUTABLE_CACHE);
+      serveFile(req, res, rootReal, join(rootReal, "catalog", "current", "manifest.json.sig"), "text/plain; charset=utf-8", MUTABLE_CACHE);
       return;
     }
 

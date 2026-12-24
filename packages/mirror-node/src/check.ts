@@ -16,6 +16,9 @@ import {
   verifyPackageDigest,
 } from "./verify.js";
 
+const MAX_DOC_BYTES = 16 * 1024 * 1024;
+const MAX_PACKAGE_BYTES = 16 * 1024 * 1024;
+
 export interface CheckMirrorOptions {
   url: string;
   trustedPublicKeyHex?: string;
@@ -49,7 +52,7 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
     return { ok: false, url: baseUrl, errors: [`Invalid or insecure mirror URL: ${baseUrl}`] };
   }
 
-  async function get(path: string): Promise<{ status: number; body: Buffer }> {
+  async function get(path: string, maxBytes = MAX_DOC_BYTES): Promise<{ status: number; body: Buffer }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -58,8 +61,26 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
         signal: controller.signal,
         headers: { "user-agent": "justfixit-mirror-check/0.1" },
       });
-      const ab = await resp.arrayBuffer();
-      return { status: resp.status, body: Buffer.from(ab) };
+      const declared = Number(resp.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await resp.body?.cancel();
+        throw new Error(`Mirror response for ${path} exceeds ${maxBytes} byte cap`);
+      }
+      const reader = resp.body?.getReader();
+      if (!reader) return { status: resp.status, body: Buffer.alloc(0) };
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`Mirror response for ${path} exceeds ${maxBytes} byte cap`);
+        }
+        chunks.push(value);
+      }
+      return { status: resp.status, body: Buffer.concat(chunks, total) };
     } finally {
       clearTimeout(timer);
     }
@@ -102,13 +123,15 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
 
     const pkgIds = Object.keys(catalog.packages ?? {});
     report.package_count = pkgIds.length;
-    if (pkgIds.length > 0) {
+    if (pkgIds.length === 0) {
+      errors.push("Catalog contains zero packages; nothing to verify");
+    } else {
       const sampleId = pkgIds[0];
       const entry = catalog.packages?.[sampleId];
       const latestVer = entry?.latest;
       const expectedHash = latestVer ? entry?.versions?.[latestVer]?.hash : undefined;
       if (sampleId && latestVer && expectedHash && isSafePackageId(sampleId) && isSafeVersion(latestVer)) {
-        const pkgRes = await get(`/packages/${encodeURIComponent(sampleId)}/${encodeURIComponent(latestVer)}.jfx`);
+        const pkgRes = await get(`/packages/${encodeURIComponent(sampleId)}/${encodeURIComponent(latestVer)}.jfx`, MAX_PACKAGE_BYTES);
         if (pkgRes.status !== 200) {
           errors.push(`Sample package ${sampleId}@${latestVer} returned HTTP ${pkgRes.status}`);
         } else if (!verifyPackageDigest(pkgRes.body, expectedHash)) {
@@ -116,6 +139,8 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
         } else {
           report.sample_package_checked = `${sampleId}@${latestVer}`;
         }
+      } else {
+        errors.push("Sample package check skipped: first catalog entry lacks a safe id, latest version, or digest");
       }
     }
 

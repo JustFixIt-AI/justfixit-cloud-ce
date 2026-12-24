@@ -137,7 +137,7 @@ export function verifyPackageDigest(bytes: Buffer, expectedHash: string): boolea
 }
 
 export function isSafeCatalogDirName(name: string): boolean {
-  return CATALOG_DIR_RE.test(name);
+  return CATALOG_DIR_RE.test(name) && !name.includes("..") && !name.endsWith(".");
 }
 
 export function isSafePackageId(id: string): boolean {

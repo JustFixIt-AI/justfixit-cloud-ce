@@ -10,13 +10,17 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
   unlinkSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import {
   OFFICIAL_PUBLIC_KEY_HEX,
@@ -173,6 +177,29 @@ async function fetchBounded(
   }
 }
 
+/**
+ * Hybrid PQC v2 and manifest signatures cannot be cryptographically verified by this
+ * zero-dependency node; they are relayed opaquely (clients verify them) after a
+ * structural sanity check so a malformed upstream sidecar is never persisted.
+ */
+function assertOpaqueSidecar(name: string, body: Buffer, mustBeJsonObject: boolean): void {
+  const text = body.toString("utf8");
+  if (!text.trim() || text.includes("\0")) {
+    throw new Error(`${name} is empty or malformed (fail-closed)`);
+  }
+  if (mustBeJsonObject) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`${name} is not valid JSON (fail-closed)`);
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${name} must be a JSON object (fail-closed)`);
+    }
+  }
+}
+
 function readPreviousStatus(dataDir: string): MirrorStatus | null {
   const statusPath = join(dataDir, "mirror-status.json");
   if (!existsSync(statusPath)) return null;
@@ -180,12 +207,50 @@ function readPreviousStatus(dataDir: string): MirrorStatus | null {
   try {
     parsed = JSON.parse(readFileSync(statusPath, "utf8")) as MirrorStatus;
   } catch {
-    throw new Error("mirror-status.json is corrupt; refusing to sync (fail-closed). Remove it to re-bootstrap explicitly.");
+    throw new Error(
+      "mirror-status.json is corrupt; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
+    );
   }
   if (typeof parsed.catalog_sequence !== "number") {
-    throw new Error("mirror-status.json is missing catalog_sequence; refusing to sync (fail-closed).");
+    throw new Error(
+      "mirror-status.json has no catalog_sequence; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
+    );
   }
   return parsed;
+}
+
+function swapCurrentSymlink(dataDir: string, generationName: string): void {
+  const catalogDir = join(dataDir, "catalog");
+  const currentPath = join(catalogDir, "current");
+  const tmpLink = `${currentPath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  symlinkSync(join("generations", generationName), tmpLink, "dir");
+  try {
+    // Windows cannot rename over an existing directory link, so it is removed first there.
+    if (existsSync(currentPath) && (process.platform === "win32" || !lstatSync(currentPath).isSymbolicLink())) {
+      rmSync(currentPath, { recursive: true, force: true });
+    }
+    renameSync(tmpLink, currentPath);
+  } catch (err) {
+    rmSync(tmpLink, { force: true });
+    throw err;
+  }
+}
+
+function pruneOldGenerations(dataDir: string, keep: ReadonlySet<string>, keepReleases: ReadonlySet<string>): void {
+  try {
+    const gensDir = join(dataDir, "catalog", "generations");
+    for (const name of readdirSync(gensDir)) {
+      if (!keep.has(name)) rmSync(join(gensDir, name), { recursive: true, force: true });
+    }
+    const relDir = join(dataDir, "releases");
+    for (const name of readdirSync(relDir)) {
+      if (isSafeCatalogDirName(name) && !keepReleases.has(name)) {
+        rmSync(join(relDir, name), { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // pruning is best-effort; never fail a verified sync
+  }
 }
 
 function extractCatalogDirFromUrl(catalogUrl: string): string {
@@ -219,6 +284,28 @@ async function runPool<T>(
   await Promise.all(runners);
 }
 
+function revocationsSequence(bytes: Buffer, label: string): number {
+  const { sequence } = JSON.parse(bytes.toString("utf8")) as { sequence?: unknown };
+  if (!Number.isSafeInteger(sequence) || (sequence as number) < 1) {
+    throw new Error(`Invalid or missing revocations sequence in ${label}`);
+  }
+  return sequence as number;
+}
+
+/** Same rule as the agent: a lower sequence is a rollback; an equal sequence must be byte-identical. */
+function assertRevocationsNotRolledBack(next: Buffer, servedPath: string): void {
+  const nextSeq = revocationsSequence(next, "upstream revocations.json");
+  if (!existsSync(servedPath)) return;
+  const served = readFileSync(servedPath);
+  const servedSeq = revocationsSequence(served, "the served revocations.json");
+  if (nextSeq < servedSeq) {
+    throw new Error(`Revocations rollback rejected: received sequence ${nextSeq} < served ${servedSeq}`);
+  }
+  if (nextSeq === servedSeq && !next.equals(served)) {
+    throw new Error(`Revocations changed without a new sequence (${nextSeq}); refusing to replace the served list`);
+  }
+}
+
 /**
  * Perform a single fail-closed, verify-before-promote mirror sync.
  */
@@ -249,6 +336,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
 
   let pointerBytes: Buffer | null = null;
   let pointerSigBytes: Buffer | null = null;
+  let pointerSequence: number | null = null;
   {
     const ptrRes = await fetchBounded(`${upstream}/catalog/current/pointer.json`, fetchFn, timeoutMs, 64 * 1024);
     if (ptrRes.status === 200) {
@@ -268,11 +356,15 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
       if (!isNotExpired(ptr.expires_at, nowMs)) {
         throw new Error(`Catalog pointer expired at ${String(ptr.expires_at)}`);
       }
-      if (typeof ptr.sequence === "number" && ptr.sequence < previousSeq) {
+      if (typeof ptr.sequence !== "number" || !Number.isSafeInteger(ptr.sequence) || ptr.sequence <= 0) {
+        throw new Error(`Catalog pointer has an invalid sequence: ${String(ptr.sequence)}`);
+      }
+      if (ptr.sequence < previousSeq) {
         throw new Error(
           `Catalog pointer rollback rejected: sequence ${ptr.sequence} < ${previousSeq}`,
         );
       }
+      pointerSequence = ptr.sequence;
       if (typeof ptr.catalog_base_url === "string") {
         activeCatalogDir = extractCatalogDirFromUrl(`${ptr.catalog_base_url.replace(/\/+$/, "")}/catalog.json`);
       }
@@ -304,6 +396,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     }
     const mSigRes = await fetchBounded(`${upstream}/manifest.json.sig`, fetchFn, timeoutMs, 1024);
     if (mSigRes.status === 200) {
+      assertOpaqueSidecar("manifest.json.sig", mSigRes.body, false);
       manifestSigBytes = mSigRes.body;
       bytesDownloaded += mSigRes.body.length;
     }
@@ -346,8 +439,15 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   if (sequence < previousSeq) {
     throw new Error(`Catalog rollback rejected: received sequence ${sequence} < previous ${previousSeq}`);
   }
-  if (sequence === previousSeq && previous?.catalog_sha256 && previous.catalog_sha256 !== actualCatSha256) {
-    throw new Error(`Catalog equivocation rejected: sequence ${sequence} was previously accepted with a different hash`);
+  if (previous && sequence === previousSeq && actualCatSha256 !== previous.catalog_sha256) {
+    throw new Error(
+      `Catalog equivocation rejected: Catalog changed without a new sequence (${sequence}): received sha256 ${actualCatSha256}, previously verified ${previous.catalog_sha256}`,
+    );
+  }
+  if (pointerSequence !== null && sequence < pointerSequence) {
+    throw new Error(
+      `Catalog sequence ${sequence} is lower than the verified pointer sequence ${pointerSequence} (pointer sequence binding)`,
+    );
   }
   if (!isNotExpired(catalog.expires_at, nowMs)) {
     throw new Error(`Catalog expired at ${String(catalog.expires_at)}`);
@@ -357,6 +457,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
   let catSigV2Bytes: Buffer | null = null;
   const catSigV2Res = await fetchBounded(`${releaseUpstream}/catalog.json.sig.v2`, fetchFn, timeoutMs, 32 * 1024);
   if (catSigV2Res.status === 200) {
+    assertOpaqueSidecar("catalog.json.sig.v2", catSigV2Res.body, true);
     catSigV2Bytes = catSigV2Res.body;
     bytesDownloaded += catSigV2Res.body.length;
   }
@@ -373,6 +474,7 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     if (!verifyRevocationsSignature(revRes.body, revSigRes.body.toString("utf8"), pubKeyHex)) {
       throw new Error("revocations.json Ed25519 signature verification FAILED");
     }
+    assertRevocationsNotRolledBack(revRes.body, join(dataDir, "catalog", "current", "revocations.json"));
     revBytes = revRes.body;
     revSigBytes = revSigRes.body;
     bytesDownloaded += revRes.body.length + revSigRes.body.length;
@@ -472,25 +574,24 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     writeAtomic(join(releaseDiskDir, "revocations.json.sig"), revSigBytes);
   }
 
-  const currentDir = join(dataDir, "catalog", "current");
-  writeAtomic(join(currentDir, "catalog.json"), catRes.body);
-  writeAtomic(join(currentDir, "catalog.json.sig"), catSigRes.body);
-  if (catSigV2Bytes) writeAtomic(join(currentDir, "catalog.json.sig.v2"), catSigV2Bytes);
+  const generationName = `gen-${sequence}-${nowMs}-${randomBytes(4).toString("hex")}`;
+  const genDir = join(dataDir, "catalog", "generations", generationName);
+  writeAtomic(join(genDir, "catalog.json"), catRes.body);
+  writeAtomic(join(genDir, "catalog.json.sig"), catSigRes.body);
+  if (catSigV2Bytes) writeAtomic(join(genDir, "catalog.json.sig.v2"), catSigV2Bytes);
   if (revBytes && revSigBytes) {
-    writeAtomic(join(currentDir, "revocations.json"), revBytes);
-    writeAtomic(join(currentDir, "revocations.json.sig"), revSigBytes);
+    writeAtomic(join(genDir, "revocations.json"), revBytes);
+    writeAtomic(join(genDir, "revocations.json.sig"), revSigBytes);
   }
   if (pointerBytes && pointerSigBytes) {
-    writeAtomic(join(currentDir, "pointer.json"), pointerBytes);
-    writeAtomic(join(currentDir, "pointer.json.sig"), pointerSigBytes);
-  } else {
-    for (const stale of ["pointer.json", "pointer.json.sig"]) {
-      rmSync(join(currentDir, stale), { force: true });
-    }
+    writeAtomic(join(genDir, "pointer.json"), pointerBytes);
+    writeAtomic(join(genDir, "pointer.json.sig"), pointerSigBytes);
   }
+  if (manifestBytes) writeAtomic(join(genDir, "manifest.json"), manifestBytes);
+  if (manifestSigBytes) writeAtomic(join(genDir, "manifest.json.sig"), manifestSigBytes);
 
-  if (manifestBytes) writeAtomic(join(dataDir, "manifest.json"), manifestBytes);
-  if (manifestSigBytes) writeAtomic(join(dataDir, "manifest.json.sig"), manifestSigBytes);
+  // Single atomic rename of the `current` symlink: readers see the old or the new generation, never a mix.
+  swapCurrentSymlink(dataDir, generationName);
 
   const status: MirrorStatus = {
     schema_version: 1,
@@ -510,5 +611,12 @@ export async function syncMirrorOnce(options: SyncMirrorOptions): Promise<Mirror
     bytes_downloaded: bytesDownloaded,
   };
   writeAtomic(join(dataDir, "mirror-status.json"), `${JSON.stringify(status, null, 2)}\n`);
+
+  const keepGenerations = new Set([generationName]);
+  const keepReleases = new Set([activeCatalogDir]);
+  if (previous?.active_catalog_dir && isSafeCatalogDirName(previous.active_catalog_dir)) {
+    keepReleases.add(previous.active_catalog_dir);
+  }
+  pruneOldGenerations(dataDir, keepGenerations, keepReleases);
   return status;
 }

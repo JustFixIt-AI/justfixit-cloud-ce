@@ -59,3 +59,10 @@ export JUSTFIXIT_CATALOG_MIRRORS="https://mirror.your-domain.org"
 ## License
 
 Apache License 2.0
+
+## Operational notes
+
+- `catalog/current` is a symlink to an immutable generation directory under `catalog/generations/`, swapped atomically on each verified sync (POSIX; use the provided Docker image on Windows).
+- `/health` returns `503` when the active catalog has expired.
+- `check` bounds every response (16 MiB) and fails on an empty catalog or a skipped sample-package check.
+- `pointer.json` errors other than `404` abort the sync and keep the previous verified snapshot.
