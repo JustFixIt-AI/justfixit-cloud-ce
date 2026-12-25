@@ -616,7 +616,7 @@ describe("CLOUD_CE_ADMIN_ACTORS & strict Ed25519 torsion rejection", () => {
     expect(() => parseAdminActorsEnv("[123]")).toThrow(/non-empty actor/);
 
     const opts = buildCloudCeOptionsFromEnv({
-      CLOUD_CE_API_KEYS_JSON: JSON.stringify({ alice: "jfx_a_1234567890", bob: "jfx_b_1234567890" }),
+      CLOUD_CE_API_KEYS_JSON: JSON.stringify({ alice: "test_alice_key_1234", bob: "test_bob_key_1234" }),
       CLOUD_CE_ADMIN_ACTORS: "bob",
       CLOUD_CE_CONFIRMATION_SECRET: makeSecret(),
     });
@@ -624,7 +624,7 @@ describe("CLOUD_CE_ADMIN_ACTORS & strict Ed25519 torsion rejection", () => {
     expect(() =>
       createCloudCeServer(
         buildCloudCeOptionsFromEnv({
-          CLOUD_CE_API_KEY: "jfx_primary_1234567890",
+          CLOUD_CE_API_KEY: "test_primary_key_1234",
           CLOUD_CE_ADMIN_ACTORS: "bob",
           CLOUD_CE_CONFIRMATION_SECRET: makeSecret(),
         }),
