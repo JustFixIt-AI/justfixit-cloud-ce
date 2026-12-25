@@ -7,8 +7,10 @@ import {
   OutcomeAuditStore,
   buildFleetPolicyBundle,
   buildRevokedPackages,
+  buildCloudCeOptionsFromEnv,
   createCloudCeServer,
   generateSigningKeypair,
+  parseAdminActorsEnv,
   validateFleetCatalogUrl,
 } from "../src/index.js";
 import { runCatalogCli } from "../src/catalog-cli.js";
@@ -603,5 +605,57 @@ describe("audit store file cap", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("CLOUD_CE_ADMIN_ACTORS & strict Ed25519 torsion rejection", () => {
+  it("parses CLOUD_CE_ADMIN_ACTORS from CSV or JSON and enforces per-actor apiKeys", () => {
+    expect(parseAdminActorsEnv("bob, alice , bob")).toEqual(["bob", "alice"]);
+    expect(parseAdminActorsEnv('["bob","carol"]')).toEqual(["bob", "carol"]);
+    expect(() => parseAdminActorsEnv("bob,")).toThrow(/empty actor/);
+    expect(() => parseAdminActorsEnv("[123]")).toThrow(/non-empty actor/);
+
+    const opts = buildCloudCeOptionsFromEnv({
+      CLOUD_CE_API_KEYS_JSON: JSON.stringify({ alice: "jfx_a_1234567890", bob: "jfx_b_1234567890" }),
+      CLOUD_CE_ADMIN_ACTORS: "bob",
+      CLOUD_CE_CONFIRMATION_SECRET: makeSecret(),
+    });
+    expect(opts.adminActors).toEqual(["bob"]);
+    expect(() =>
+      createCloudCeServer(
+        buildCloudCeOptionsFromEnv({
+          CLOUD_CE_API_KEY: "jfx_primary_1234567890",
+          CLOUD_CE_ADMIN_ACTORS: "bob",
+          CLOUD_CE_CONFIRMATION_SECRET: makeSecret(),
+        }),
+      ),
+    ).toThrow(/adminActors requires per-actor apiKeys/);
+  });
+
+  it("rejects Ed25519 identity, small-order torsion, and non-canonical y>=p keys while accepting valid keys", () => {
+    const weakOrInvalidKeys = [
+      // Identity (0, 1)
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      // Order 2 (0, -1)
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      // Order 4
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0000000000000000000000000000000000000000000000000000000000000080",
+      // Order 8
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+      "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+      // Non-canonical y = p + 5 (y >= p)
+      "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+    for (const key of weakOrInvalidKeys) {
+      expect(
+        () => buildFleetPolicyBundle({ catalogUrl: "https://hub.example.com/cat", publicKeyHex: key }),
+        `expected rejection for ${key}`,
+      ).toThrow(/placeholder or not a valid Ed25519/);
+    }
+    const valid = generateSigningKeypair().publicKeyHex;
+    expect(buildFleetPolicyBundle({ catalogUrl: "https://hub.example.com/cat", publicKeyHex: valid }).catalogPolicyJson).toContain(valid);
   });
 });

@@ -214,6 +214,9 @@ function indexEntries(entries: WitnessLogEntry[]): {
         isHex64(m.catalog_sha256)
       ) {
         const mseq = m.catalog_sequence as number;
+        if (mseq > maxSequence) {
+          maxSequence = mseq;
+        }
         const set = seenBySequence.get(mseq) ?? new Set<string>();
         set.add(m.catalog_sha256.toLowerCase());
         seenBySequence.set(mseq, set);

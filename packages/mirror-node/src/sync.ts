@@ -207,9 +207,9 @@ function readPreviousStatus(dataDir: string): MirrorStatus | null {
       "mirror-status.json is corrupt; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
     );
   }
-  if (typeof parsed.catalog_sequence !== "number") {
+  if (!Number.isSafeInteger(parsed.catalog_sequence) || parsed.catalog_sequence < 1) {
     throw new Error(
-      "mirror-status.json has no catalog_sequence; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
+      "mirror-status.json has an invalid catalog_sequence; refusing to reset the anti-rollback watermark (inspect and remove it manually)",
     );
   }
   if (

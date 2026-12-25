@@ -297,6 +297,18 @@ export function validateCommunityTapDescriptor(
   if (!devLoopbackException) {
     assertPublicCatalogHost(tapId, parsed.hostname);
   }
+  if (!parsed.hostname || !/^(\[[0-9a-f:.]+\]|[a-z0-9-]+(\.[a-z0-9-]+)*)$/.test(hostLower) || parsed.port === "0") {
+    throw new Error(`Invalid catalog_url for tap "${tapId}": invalid host or port`);
+  }
+  if (/%2e|%5c|%00/i.test(parsed.pathname) || /%2e|%5c|%00/i.test(rawUrl)) {
+    throw new Error(
+      `Invalid catalog_url for tap "${tapId}": encoded dots, backslashes, and NUL are forbidden`,
+    );
+  }
+  const canonicalUrl = `${parsed.origin}${trimTrailingSlashes(parsed.pathname)}`;
+  if (canonicalUrl.length > 2048) {
+    throw new Error(`Invalid catalog_url for tap "${tapId}": exceeds 2048 characters`);
+  }
 
   const publicKey = asciiLower(trimLikeAgent(input.public_key));
   if (!ED25519_HEX_RE.test(publicKey)) {
@@ -321,7 +333,7 @@ export function validateCommunityTapDescriptor(
     tap_id: tapId,
     display_name: displayName,
     // Canonical form (lowercased host, default port stripped, no trailing slash) for dedup/hashing.
-    catalog_url: `${parsed.origin}${trimTrailingSlashes(parsed.pathname)}`,
+    catalog_url: canonicalUrl,
     public_key: publicKey,
     allowed_namespace_prefixes: namespaces,
     enabled: input.enabled === undefined ? true : (input.enabled as boolean),

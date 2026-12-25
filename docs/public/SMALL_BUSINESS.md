@@ -119,4 +119,4 @@ Apache License 2.0.
 
 ## Audit access (per-actor keys)
 
-When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only keys whose actor is listed in `adminActors` can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. Anonymous mode cannot export audit records.
+When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only keys whose actor is listed in `adminActors` (set via `CLOUD_CE_ADMIN_ACTORS`, e.g. `bob,alice` or `["bob","alice"]`) can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. Anonymous mode cannot export audit records.

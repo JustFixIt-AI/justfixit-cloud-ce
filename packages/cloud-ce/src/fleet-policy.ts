@@ -13,6 +13,25 @@ const MAX_CATALOG_URL_LENGTH = 2048;
 
 const ED25519_P = 2n ** 255n - 19n;
 const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+// sqrt(-1) mod p = 2^((p-1)/4) mod p (RFC 8032 Section 5.1)
+const ED25519_SQRT_M1 = 19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+
+function modP(a: bigint): bigint {
+  const r = a % ED25519_P;
+  return r >= 0n ? r : r + ED25519_P;
+}
+
+function modPowP(base: bigint, exp: bigint): bigint {
+  let b = modP(base);
+  let e = exp;
+  let res = 1n;
+  while (e > 0n) {
+    if (e & 1n) res = (res * b) % ED25519_P;
+    b = (b * b) % ED25519_P;
+    e >>= 1n;
+  }
+  return res;
+}
 
 export interface FleetPolicyInput {
   catalogUrl: string;
@@ -66,18 +85,48 @@ export function validateFleetCatalogUrl(rawUrl: string): string {
   return canonical;
 }
 
-/** Whether the key decodes to a curve point; the agent refuses a policy whose key does not. */
+/**
+ * Decode an RFC 8032 compressed Ed25519 point strictly and reject identity / small-order
+ * torsion points (`[8]P == O`), matching `ed25519-dalek` `VerifyingKey::verify_strict`.
+ */
 function isEd25519Point(hex: string): boolean {
-  const y = BigInt(`0x${Buffer.from(hex, "hex").reverse().toString("hex")}`) & (2n ** 255n - 1n);
+  const le = BigInt(`0x${Buffer.from(hex, "hex").reverse().toString("hex")}`);
+  const y = le & ((1n << 255n) - 1n);
+  if (y >= ED25519_P) return false;
+  const signBit = Number((le >> 255n) & 1n);
+
   const y2 = (y * y) % ED25519_P;
-  // x^2 = u/v is a square exactly when u*v is (Euler's criterion)
-  let base = ((y2 - 1n + ED25519_P) * (ED25519_D * y2 + 1n)) % ED25519_P;
-  let result = 1n;
-  for (let exp = (ED25519_P - 1n) / 2n; exp > 0n; exp >>= 1n) {
-    if (exp & 1n) result = (result * base) % ED25519_P;
-    base = (base * base) % ED25519_P;
+  const u = modP(y2 - 1n);
+  const v = modP(ED25519_D * y2 + 1n);
+  const v3 = modP(v * v * v);
+  const v7 = modP(v3 * v3 * v);
+  let x = modP(u * v3 * modPowP(u * v7, (ED25519_P - 5n) / 8n));
+
+  const check = modP(v * x * x);
+  if (check !== u) {
+    if (check !== modP(-u)) return false;
+    x = modP(x * ED25519_SQRT_M1);
   }
-  return result === 1n || base === 0n;
+  if (x === 0n && signBit === 1) return false;
+  if (Number(x & 1n) !== signBit) x = modP(-x);
+
+  // Compute [8]P via 3 projective twisted-Edwards doublings (a = -1): reject if [8]P == (0 : Z : Z).
+  let X = x;
+  let Y = y;
+  let Z = 1n;
+  for (let i = 0; i < 3; i += 1) {
+    const B = modP((X + Y) * (X + Y));
+    const C = modP(X * X);
+    const D = modP(Y * Y);
+    const E = modP(-C);
+    const F = modP(E + D);
+    const H = modP(Z * Z);
+    const J = modP(F - 2n * H);
+    X = modP((B - C - D) * J);
+    Y = modP(F * (E - D));
+    Z = modP(F * J);
+  }
+  return !(X === 0n && Y === Z);
 }
 
 function trimTrailingSlashes(value: string): string {

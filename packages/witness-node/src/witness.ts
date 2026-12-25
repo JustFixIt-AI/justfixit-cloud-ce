@@ -311,16 +311,46 @@ async function inspectPrimaryEndpoint(
           message: "pointer.json Ed25519 signature verification failed",
         });
       } else {
-        snapshot.hasPointer = true;
-        const ptr = JSON.parse(ptrRes.body.toString("utf8")) as PointerDocument;
-        if (typeof ptr.catalog_base_url === "string") {
-          snapshot.pointerCatalogDir = extractCatalogDirFromUrl(
-            `${ptr.catalog_base_url.replace(/\/+$/, "")}/catalog.json`,
-          );
-          snapshot.catalogDir = snapshot.pointerCatalogDir;
+        let ptr: PointerDocument;
+        try {
+          ptr = JSON.parse(ptrRes.body.toString("utf8")) as PointerDocument;
+        } catch {
+          alerts.push({
+            code: "INVALID_POINTER_SIGNATURE",
+            severity: "critical",
+            endpoint: baseUrl,
+            message: "pointer.json is not valid JSON",
+          });
+          ptr = {};
+        }
+        const catalogBase =
+          ptr && typeof ptr === "object" && typeof ptr.catalog_base_url === "string"
+            ? ptr.catalog_base_url.trim()
+            : "";
+        let pointerCatalogDir: string | undefined;
+        if (catalogBase) {
+          try {
+            pointerCatalogDir = extractCatalogDirFromUrl(
+              `${catalogBase.replace(/\/+$/, "")}/catalog.json`,
+            );
+          } catch {
+            pointerCatalogDir = undefined;
+          }
+        }
+        if (!pointerCatalogDir) {
+          alerts.push({
+            code: "INVALID_POINTER_SIGNATURE",
+            severity: "critical",
+            endpoint: baseUrl,
+            message: "pointer.json has a missing or invalid catalog_base_url",
+          });
+        } else {
+          snapshot.hasPointer = true;
+          snapshot.pointerCatalogDir = pointerCatalogDir;
+          snapshot.catalogDir = pointerCatalogDir;
         }
         if (isPositiveSafeInt(ptr.sequence)) {
-          snapshot.pointerSequence = ptr.sequence;
+          if (pointerCatalogDir) snapshot.pointerSequence = ptr.sequence;
         } else {
           alerts.push({
             code: "INVALID_POINTER_SIGNATURE",

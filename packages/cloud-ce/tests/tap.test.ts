@@ -410,4 +410,27 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
     ).not.toBe(0);
     expect(err2.join("\n")).toMatch(/schema_version/);
   });
+
+  it("enforces fleet/agent catalog_url parity: rejects port 0, invalid host, encoded path segments, and >2048 chars", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    for (const badUrl of [
+      "https://taps.example.org:0/catalog",
+      "https://bad_host.example.org/catalog",
+      "https://taps.example.org/%2e%2e/secret",
+      "https://taps.example.org/a%5cb",
+      "https://taps.example.org/a%00b",
+      `https://taps.example.org/${"a".repeat(2040)}`,
+    ]) {
+      expect(
+        () => validateCommunityTapDescriptor({ ...base, catalog_url: badUrl }),
+        badUrl,
+      ).toThrow(/Invalid catalog_url/);
+    }
+  });
 });

@@ -1163,4 +1163,68 @@ describe("@justfixit/witness-node", () => {
       }
     });
   });
+
+  it("includes verified mirror-only sequences in maxSequence rollback detection", async () => {
+    await withTempDir(async (dir) => {
+      const kp = makeKeypair();
+      const logPath = join(dir, "witness-log.jsonl");
+      const primary = "https://updates.justfixit.ai";
+      const mirror = "https://mirror1.example.org";
+      const cat200 = makeCatalog(200, FUTURE_EXP, 1);
+      const cat150 = makeCatalog(150, FUTURE_EXP, 1);
+
+      appendWitnessLogEntry(logPath, { nextSeq: 1, prevHash: "0".repeat(64) }, {
+        checked_at: "2026-12-23T11:00:00.000Z",
+        primary_url: primary,
+        trusted_public_key_hex: kp.pubHex,
+        mirrors: [{
+          url: mirror,
+          reachable: true,
+          catalog_dir: "catalog-v200",
+          catalog_sequence: 200,
+          catalog_sha256: cat200.sha256,
+          signature_valid: true,
+        }],
+        alerts: [],
+      });
+
+      const fetchImpl = createMockFetch({
+        [`${primary}/manifest.json`]: { body: makeManifest(primary, "catalog-v150", cat150.sha256) },
+        [`${primary}/releases/catalog-v150/catalog.json`]: { body: cat150.body },
+        [`${primary}/releases/catalog-v150/catalog.json.sig`]: { body: kp.signV1(cat150.body) },
+      });
+      const res = await runWitnessCheck({
+        primaryUrl: primary, logPath, trustedPublicKeyHex: kp.pubHex, nowMs: NOW_MS, fetchImpl,
+      });
+      assert.ok(res.alerts.some((a) => a.code === "ROLLBACK_DETECTED" && a.severity === "critical"));
+    });
+  });
+
+  it("rejects signed pointer missing or invalid catalog_base_url without setting has_pointer", async () => {
+    await withTempDir(async (dir) => {
+      const kp = makeKeypair();
+      const primary = "https://updates.justfixit.ai";
+      const cat = makeCatalog(100, FUTURE_EXP, 1);
+      const base = `${primary}/releases/catalog-v100`;
+      const ptrUrl = `${primary}/catalog/current/pointer.json`;
+      for (const bad of [undefined, null, "", 123, "https://updates.justfixit.ai/invalid"]) {
+        const logPath = join(dir, `witness-${String(bad).replace(/[^a-z0-9]/gi, "_")}.jsonl`);
+        const ptrObj: Record<string, unknown> = { sequence: 100, expires_at: FUTURE_EXP };
+        if (bad !== undefined) ptrObj.catalog_base_url = bad;
+        const ptr = Buffer.from(JSON.stringify(ptrObj), "utf8");
+        const fetchImpl = createMockFetch({
+          [`${primary}/manifest.json`]: { body: makeManifest(primary, "catalog-v100", cat.sha256) },
+          [`${base}/catalog.json`]: { body: cat.body },
+          [`${base}/catalog.json.sig`]: { body: kp.signV1(cat.body) },
+          [ptrUrl]: { body: ptr },
+          [`${ptrUrl}.sig`]: { body: kp.signPtr(ptr) },
+        });
+        const res = await runWitnessCheck({
+          primaryUrl: primary, logPath, trustedPublicKeyHex: kp.pubHex, nowMs: NOW_MS, fetchImpl,
+        });
+        assert.equal(res.entry.has_pointer, undefined, `bad=${JSON.stringify(bad)}`);
+        assert.ok(res.alerts.some((a) => a.code === "INVALID_POINTER_SIGNATURE"), `bad=${JSON.stringify(bad)}`);
+      }
+    });
+  });
 });

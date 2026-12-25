@@ -182,13 +182,53 @@ export function parseHybridPublicKeyJson(raw: string): HybridCatalogPublicKeyV2 
 }
 
 /**
+ * Parse `CLOUD_CE_ADMIN_ACTORS` from comma-separated actor IDs (e.g. `bob,alice`)
+ * or a JSON string array (e.g. `["bob","alice"]`).
+ */
+export function parseAdminActorsEnv(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  let items: unknown[];
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error("CLOUD_CE_ADMIN_ACTORS must be a JSON array of actor IDs or comma-separated list", {
+        cause: err,
+      });
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error("CLOUD_CE_ADMIN_ACTORS JSON value must be an array of strings");
+    }
+    items = parsed;
+  } else {
+    items = trimmed.split(",");
+  }
+  const actors: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string") {
+      throw new Error("CLOUD_CE_ADMIN_ACTORS entries must be non-empty actor ID strings");
+    }
+    const clean = item.trim();
+    if (!clean) {
+      throw new Error("CLOUD_CE_ADMIN_ACTORS must not contain empty actor entries");
+    }
+    if (!actors.includes(clean)) actors.push(clean);
+  }
+  return actors;
+}
+
+/**
  * Build validated {@link CloudCeOptions} from process environment variables.
  */
 export function buildCloudCeOptionsFromEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): CloudCeOptions {
   const rawApiKeysJson = env.CLOUD_CE_API_KEYS_JSON?.trim();
+  const rawAdminActors = env.CLOUD_CE_ADMIN_ACTORS?.trim();
   const rawHybridPubJson = env.CLOUD_CE_CATALOG_HYBRID_PUBLIC_KEY_JSON?.trim();
+  const adminActors = rawAdminActors ? parseAdminActorsEnv(rawAdminActors) : undefined;
 
   return {
     catalogDir: env.CLOUD_CE_CATALOG_DIR,
@@ -199,6 +239,7 @@ export function buildCloudCeOptionsFromEnv(
     allowUnsignedCatalog: env.CLOUD_CE_ALLOW_UNSIGNED_CATALOG === "true",
     apiKey: env.CLOUD_CE_API_KEY,
     ...(rawApiKeysJson ? { apiKeys: parseApiKeysJson(rawApiKeysJson) } : {}),
+    ...(adminActors && adminActors.length > 0 ? { adminActors } : {}),
     allowAnonymous: env.CLOUD_CE_ALLOW_ANONYMOUS === "true",
     confirmationSecret: env.CLOUD_CE_CONFIRMATION_SECRET,
     dataDir: env.CLOUD_CE_DATA_DIR,

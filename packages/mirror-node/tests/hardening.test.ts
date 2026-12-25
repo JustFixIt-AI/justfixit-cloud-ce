@@ -745,3 +745,27 @@ test("signed pointer missing or invalid catalog_base_url fails closed without fa
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("readPreviousStatus rejects non-positive or non-integer catalog_sequence values", async () => {
+  const kp = keypair();
+  const st = baseState();
+  const { server, url } = await startUpstream(kp, st);
+  const dataDir = mkdtempSync(join(tmpdir(), "jfi-mirror-badseq-"));
+  const opts = { upstreamBaseUrl: url, dataDir, trustedPublicKeyHex: kp.pubKeyHex, allowInsecureLocalhost: true };
+  try {
+    for (const badSeq of [0, -1, 1.5, "1"]) {
+      writeFileSync(
+        join(dataDir, "mirror-status.json"),
+        JSON.stringify({ active_catalog_dir: "catalog-v2026.12.23.1", catalog_sequence: badSeq }),
+      );
+      await assert.rejects(
+        () => syncMirrorOnce(opts),
+        /invalid catalog_sequence/i,
+        `badSeq=${JSON.stringify(badSeq)}`,
+      );
+    }
+  } finally {
+    await close(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
