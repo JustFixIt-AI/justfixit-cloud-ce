@@ -16,6 +16,7 @@
  *     (`justfixit-catalog-v2\n`), checks every `.jfx` file's `sha384` hash on
  *     disk, and verifies each package's Ed25519 signature against `--public-key`.
  */
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -27,6 +28,8 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -37,12 +40,12 @@ import {
   verifyCatalogDirectory,
   type CatalogRolloutPolicy,
 } from "./catalog-tools.js";
+import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 import {
+  parseCommunityTapJson,
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
-  type CommunityTapDescriptor,
 } from "./tap.js";
-import { buildFleetPolicyBundle, writeFleetPolicyBundle } from "./fleet-policy.js";
 
 export interface CatalogCliIo {
   stdout: (line: string) => void;
@@ -51,9 +54,9 @@ export interface CatalogCliIo {
 
 const USAGE = `Usage:
   cloud-ce-catalog keygen --out-dir <dir> [--force]
-  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>] [--ring <canary|early|general>] [--rollout-pct <0..100>] [--revoke <id@ver>]...
+  cloud-ce-catalog build --source <dir> --out <dir> [--private-key <pem-file>] [--no-sign-packages] [--sequence <positive-int>] [--expires-in-days <positive-int>] [--ring <canary|early_access|production>] [--rollout-pct <0..100>] [--revoke <id@ver>]...
   cloud-ce-catalog verify --catalog <dir> --public-key <64-hex-or-file>
-  cloud-ce-catalog tap-init --tap-id <id> --name <label> --url <https://...> --public-key <64-hex-or-file> --namespace <prefix.> [--namespace ...] [--out <file>]
+  cloud-ce-catalog tap-init --tap-id <id> --name <label> --url <https://...> --public-key <64-hex-or-file> --namespace <prefix.> [--namespace ...] [--out <file>] [--force]
   cloud-ce-catalog tap-verify --tap <justfixit-tap.json> --catalog <dir>   (publisher self-check: trusts the key in the descriptor; NOT consumer trust verification)
   cloud-ce-catalog fleet-policy --url <https://...> --public-key <64-hex-or-file> [--out-dir <dir>] [--org <name>]
   cloud-ce-catalog --help`;
@@ -110,8 +113,8 @@ function parseFlags(args: string[]): {
       token === "--tap-id" ||
       token === "--name" ||
       token === "--url" ||
-      token === "--tap" ||
-      token === "--org"
+      token === "--org" ||
+      token === "--tap"
     ) {
       const value = args[i + 1];
       if (!value || value.startsWith("--")) {
@@ -135,6 +138,18 @@ function assertNotSymlinkPath(filePath: string): void {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       throw err;
     }
+  }
+}
+
+/** Replace a file through a temp file and rename, which never writes through a symlink or hard link at `filePath`. */
+function replaceFileAtomically(filePath: string, text: string): void {
+  const tmp = `${filePath}.tmp-${randomBytes(6).toString("hex")}`;
+  try {
+    writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
+    renameSync(tmp, filePath);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
   }
 }
 
@@ -294,10 +309,18 @@ export function runCatalogCli(
       let rollout: CatalogRolloutPolicy | undefined;
       const rawRing = flags.get("ring");
       if (rawRing !== undefined) {
-        if (typeof rawRing !== "string" || !["canary", "early", "general"].includes(rawRing.trim())) {
-          throw new Error("--ring must be one of: canary, early, general");
+        const ringAliases: Record<string, CatalogRolloutPolicy["ring"]> = {
+          canary: "canary",
+          early_access: "early_access",
+          early: "early_access",
+          production: "production",
+          general: "production",
+        };
+        const ring = typeof rawRing === "string" ? ringAliases[rawRing.trim()] : undefined;
+        if (!ring) {
+          throw new Error("--ring must be one of: canary, early_access (alias early), production (alias general)");
         }
-        rollout = { ...(rollout ?? {}), ring: rawRing.trim() as CatalogRolloutPolicy["ring"] };
+        rollout = { ...(rollout ?? {}), ring };
       }
       const rawPct = flags.get("rollout-pct");
       if (rawPct !== undefined) {
@@ -308,7 +331,7 @@ export function runCatalogCli(
         if (!Number.isSafeInteger(pct) || pct < 0 || pct > 100) {
           throw new Error("--rollout-pct must be an integer between 0 and 100");
         }
-        rollout = { ...(rollout ?? {}), rollout_pct: pct };
+        rollout = { ...(rollout ?? {}), percentage: pct };
       }
 
       const result = buildSignedCatalog(
@@ -426,9 +449,18 @@ export function runCatalogCli(
       const jsonText = `${JSON.stringify(descriptor, null, 2)}\n`;
       if (typeof outArg === "string" && outArg.trim()) {
         const outPath = resolve(outArg.trim());
-        assertNotSymlinkPath(outPath);
         mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, jsonText, "utf8");
+        if (flags.get("force") === true) {
+          assertNotSymlinkPath(outPath);
+          replaceFileAtomically(outPath, jsonText);
+        } else {
+          try {
+            writeFileSync(outPath, jsonText, { encoding: "utf8", flag: "wx" });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+            throw new Error(`Refusing to overwrite existing tap descriptor (use --force): ${outPath}`, { cause: err });
+          }
+        }
         io.stdout(`Wrote tap descriptor -> ${outPath}`);
       } else {
         io.stdout(jsonText.trimEnd());
@@ -443,7 +475,7 @@ export function runCatalogCli(
         throw new Error("tap-verify requires --tap <justfixit-tap.json> and --catalog <dir>");
       }
       const tapPath = resolve(tapArg.trim());
-      const descriptor = JSON.parse(readTapDescriptorFile(tapPath)) as CommunityTapDescriptor;
+      const descriptor = parseCommunityTapJson(readTapDescriptorFile(tapPath));
       const result = verifyTapCatalogCompliance(descriptor, catalogArg.trim());
       io.stdout(
         `Verified community tap '${result.descriptor.tap_id}' (${result.packageCount} package(s), namespaces: ${result.descriptor.allowed_namespace_prefixes.join(", ")})`,

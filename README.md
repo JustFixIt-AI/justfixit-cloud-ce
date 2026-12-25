@@ -441,7 +441,7 @@ Start at the **[OSS Ecosystem Guides Hub](docs/public/OSS_ECOSYSTEM_GUIDES.md)**
 | [Volunteer Signed Read-Only Mirror (`OSS-1`)](docs/public/VOLUNTEER_MIRROR.md) | Zero-trust CDN mirror (`@justfixit/mirror-node`, ~2.4 MB disk) | PR open (`cloud-ce#21`) |
 | [BYO-LLM Fix Drafting (`OSS-2`)](docs/public/BYO_LLM_FIX_DRAFTING.md) | Draft unsigned JFX 1.0 fixes with Ollama / OpenAI / Anthropic / Gemini (`jfx draft`) | PR open (`jfx#39`) |
 | [Small Business Private Repair Hub (`OSS-3`)](docs/public/SMALL_BUSINESS.md) | Fleet-only hub with canary rollouts, `0600` audit logs & MDM scripts | PR open (`cloud-ce#22`) |
-| [Community Catalog Taps (`OSS-4`)](docs/public/COMMUNITY_TAPS.md) | Homebrew-style opt-in niche catalogs (`tap-init` / `tap-verify`) | Phase 1 PR open (`cloud-ce#23`) |
+| [Community Catalog Taps (`OSS-4`)](docs/public/COMMUNITY_TAPS.md) | Homebrew-style opt-in niche catalogs (`tap-init` / `tap-verify`); not active in the agent yet | Phase 1 PR open (`cloud-ce#23`) |
 | [Independent Transparency Witness (`OSS-5`)](docs/public/TRANSPARENCY_WITNESS.md) | Hash-chained equivocation/rollback/parity watchdog (`@justfixit/witness-node`) | PR open (`cloud-ce#24`) |
 | [Ephemeral Sandbox PR Test Runners (`OSS-6`)](docs/public/SANDBOX_PR_RUNNERS_ROADMAP.md) | Open RFC / help-wanted 4-phase roadmap ([`cloud-ce#26`](https://github.com/JustFixIt-AI/justfixit-cloud-ce/issues/26)) | Help Wanted (RFC) |
 
@@ -472,7 +472,7 @@ Never open a public issue for a vulnerability. Use GitHub Private Vulnerability 
 
 ## Community Catalog Taps (OSS-4)
 
-Publish or opt into Homebrew-style third-party JFX 1.0 fix catalogs using your own Ed25519 key (zero official key sharing, namespace-scoped, never auto-fixed) — see [`docs/public/COMMUNITY_TAPS.md`](docs/public/COMMUNITY_TAPS.md) for `cloud-ce-catalog tap-init` / `tap-verify` and the 3-phase roadmap.
+Publish or opt into Homebrew-style third-party JFX 1.0 fix catalogs using your own Ed25519 key (zero official key sharing, namespace-scoped; not active yet: the agent validates tap settings but installs nothing from a tap) — see [`docs/public/COMMUNITY_TAPS.md`](docs/public/COMMUNITY_TAPS.md) for `cloud-ce-catalog tap-init` / `tap-verify` and the 3-phase roadmap.
 
 ## Small Business & Team Private Repair Hub (OSS-3)
 

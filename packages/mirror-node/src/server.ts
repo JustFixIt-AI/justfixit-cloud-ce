@@ -15,6 +15,7 @@ import {
   isSafeCatalogDirName,
   isSafePackSegment,
   isSafePackageId,
+  isNotExpired,
   isSafeVersion,
   sha256Hex,
 } from "./verify.js";
@@ -137,6 +138,14 @@ function readActiveStatus(rootReal: string): MirrorStatus | null {
   }
 }
 
+/** Data written by older versions may hold an unverified manifest; only one recorded by a verified sync is served. */
+function hasVerifiedManifest(rootReal: string): boolean {
+  const expected = readActiveStatus(rootReal)?.manifest_sha256;
+  if (!expected) return false;
+  const bytes = readContainedFile(rootReal, join(rootReal, "catalog", "current", "manifest.json"));
+  return bytes !== null && sha256Hex(bytes) === expected;
+}
+
 function hasUnsafeRawPath(rawUrl: string): boolean {
   const lower = rawUrl.toLowerCase();
   return (
@@ -194,6 +203,14 @@ export function createMirrorServer(options: MirrorServerOptions): Server {
         sendJson(res, 503, { ok: false, error: "Initial mirror sync not completed yet" });
         return;
       }
+      if (!isNotExpired(status.catalog_expires_at)) {
+        sendJson(res, 503, {
+          ok: false,
+          error: "Active catalog has expired; mirror is stale",
+          catalog_expires_at: status.catalog_expires_at,
+        });
+        return;
+      }
       sendJson(res, 200, {
         ok: true,
         active_catalog_dir: status.active_catalog_dir,
@@ -211,12 +228,16 @@ export function createMirrorServer(options: MirrorServerOptions): Server {
     }
 
     // 2. Manifest
+    if ((pathname === "/manifest.json" || pathname === "/manifest.json.sig") && !hasVerifiedManifest(rootReal)) {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
     if (pathname === "/manifest.json") {
-      serveFile(req, res, rootReal, join(rootReal, "manifest.json"), "application/json; charset=utf-8", MUTABLE_CACHE);
+      serveFile(req, res, rootReal, join(rootReal, "catalog", "current", "manifest.json"), "application/json; charset=utf-8", MUTABLE_CACHE);
       return;
     }
     if (pathname === "/manifest.json.sig") {
-      serveFile(req, res, rootReal, join(rootReal, "manifest.json.sig"), "text/plain; charset=utf-8", MUTABLE_CACHE);
+      serveFile(req, res, rootReal, join(rootReal, "catalog", "current", "manifest.json.sig"), "text/plain; charset=utf-8", MUTABLE_CACHE);
       return;
     }
 

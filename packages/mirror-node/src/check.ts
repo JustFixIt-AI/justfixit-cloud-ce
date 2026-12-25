@@ -7,14 +7,21 @@
 
 import {
   OFFICIAL_PUBLIC_KEY_HEX,
+  assertManifestFresh,
+  assertManifestMatchesCatalog,
   isNotExpired,
+  isSafeCatalogDirName,
   isSafePackageId,
   isSafeVersion,
   isValidBaseUrl,
   sha256Hex,
   verifyCatalogSignature,
+  verifyManifestSignature,
   verifyPackageDigest,
 } from "./verify.js";
+
+const MAX_DOC_BYTES = 16 * 1024 * 1024;
+const MAX_PACKAGE_BYTES = 16 * 1024 * 1024;
 
 export interface CheckMirrorOptions {
   url: string;
@@ -49,7 +56,7 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
     return { ok: false, url: baseUrl, errors: [`Invalid or insecure mirror URL: ${baseUrl}`] };
   }
 
-  async function get(path: string): Promise<{ status: number; body: Buffer }> {
+  async function get(path: string, maxBytes = MAX_DOC_BYTES): Promise<{ status: number; body: Buffer }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -58,8 +65,26 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
         signal: controller.signal,
         headers: { "user-agent": "justfixit-mirror-check/0.1" },
       });
-      const ab = await resp.arrayBuffer();
-      return { status: resp.status, body: Buffer.from(ab) };
+      const declared = Number(resp.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await resp.body?.cancel();
+        throw new Error(`Mirror response for ${path} exceeds ${maxBytes} byte cap`);
+      }
+      const reader = resp.body?.getReader();
+      if (!reader) return { status: resp.status, body: Buffer.alloc(0) };
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`Mirror response for ${path} exceeds ${maxBytes} byte cap`);
+        }
+        chunks.push(value);
+      }
+      return { status: resp.status, body: Buffer.concat(chunks, total) };
     } finally {
       clearTimeout(timer);
     }
@@ -102,13 +127,15 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
 
     const pkgIds = Object.keys(catalog.packages ?? {});
     report.package_count = pkgIds.length;
-    if (pkgIds.length > 0) {
+    if (pkgIds.length === 0) {
+      errors.push("Catalog contains zero packages; nothing to verify");
+    } else {
       const sampleId = pkgIds[0];
       const entry = catalog.packages?.[sampleId];
       const latestVer = entry?.latest;
       const expectedHash = latestVer ? entry?.versions?.[latestVer]?.hash : undefined;
       if (sampleId && latestVer && expectedHash && isSafePackageId(sampleId) && isSafeVersion(latestVer)) {
-        const pkgRes = await get(`/packages/${encodeURIComponent(sampleId)}/${encodeURIComponent(latestVer)}.jfx`);
+        const pkgRes = await get(`/packages/${encodeURIComponent(sampleId)}/${encodeURIComponent(latestVer)}.jfx`, MAX_PACKAGE_BYTES);
         if (pkgRes.status !== 200) {
           errors.push(`Sample package ${sampleId}@${latestVer} returned HTTP ${pkgRes.status}`);
         } else if (!verifyPackageDigest(pkgRes.body, expectedHash)) {
@@ -116,15 +143,55 @@ export async function checkMirrorHealth(options: CheckMirrorOptions): Promise<Mi
         } else {
           report.sample_package_checked = `${sampleId}@${latestVer}`;
         }
+      } else {
+        errors.push("Sample package check skipped: first catalog entry lacks a safe id, latest version, or digest");
       }
     }
 
     // Optional status consistency check
+    let catalogDir: string | undefined;
     const statusRes = await get("/mirror-status.json");
     if (statusRes.status === 200) {
-      const st = JSON.parse(statusRes.body.toString("utf8")) as { catalog_sha256?: string };
+      const st = JSON.parse(statusRes.body.toString("utf8")) as {
+        active_catalog_dir?: string;
+        catalog_sha256?: string;
+      };
+      catalogDir = st.active_catalog_dir;
       if (st.catalog_sha256 && st.catalog_sha256 !== report.catalog_sha256) {
         errors.push(`mirror-status.json catalog_sha256 does not match served catalog.json`);
+      }
+    }
+
+    // A manifest is optional, but a mirror must never serve one that is unverified, on any path.
+    const manifestPaths = ["/manifest.json", "/catalog/current/manifest.json"];
+    if (catalogDir !== undefined && isSafeCatalogDirName(catalogDir)) {
+      manifestPaths.push(`/releases/${catalogDir}/manifest.json`);
+    }
+    for (const path of manifestPaths) {
+      const manifestRes = await get(path);
+      if (manifestRes.status === 404) continue;
+      if (manifestRes.status !== 200) {
+        errors.push(`${path} returned HTTP ${manifestRes.status}`);
+        continue;
+      }
+      const manifestSigRes = await get(`${path}.sig`);
+      if (manifestSigRes.status !== 200) {
+        errors.push(`Mirror serves ${path} without a signature`);
+        continue;
+      }
+      if (!verifyManifestSignature(manifestRes.body, manifestSigRes.body.toString("utf8"), pubKeyHex)) {
+        errors.push(`${path} Ed25519 signature verification FAILED`);
+        continue;
+      }
+      assertManifestFresh(manifestRes.body, 0, nowMs);
+      const manifestDir = assertManifestMatchesCatalog(
+        manifestRes.body,
+        { catalogDir, sequence: catalog.sequence, sha256: report.catalog_sha256 },
+        allowInsecure,
+      );
+      const dirCatalogRes = await get(`/releases/${manifestDir}/catalog.json`);
+      if (dirCatalogRes.status !== 200 || !dirCatalogRes.body.equals(catRes.body)) {
+        errors.push(`${path} names ${manifestDir}, which does not hold the verified catalog`);
       }
     }
   } catch (err) {

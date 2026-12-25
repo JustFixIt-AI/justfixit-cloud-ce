@@ -1,9 +1,9 @@
 # Zero-dependency JustFixIt.AI volunteer signed read-only mirror node (ADR-029)
 FROM node:22-alpine AS build
 WORKDIR /app
-COPY package.json tsconfig.json ./
+COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
-RUN npm install -g typescript@5.7.3 && tsc
+RUN npm ci --no-audit --no-fund --ignore-scripts && npx tsc
 
 FROM node:22-alpine AS runtime
 RUN addgroup -S mirror && adduser -S -G mirror mirror

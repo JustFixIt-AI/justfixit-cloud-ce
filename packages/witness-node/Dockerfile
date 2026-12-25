@@ -3,7 +3,7 @@ FROM node:22-alpine AS build
 WORKDIR /app
 COPY package.json tsconfig.json ./
 COPY src ./src
-RUN npm install -g typescript@5.7.3 && tsc
+RUN npm install --no-save --no-audit --no-fund typescript@5.9.3 @types/node@22.19.15 && npx --no-install tsc
 
 FROM node:22-alpine AS runtime
 RUN addgroup -S witness && adduser -S -G witness witness

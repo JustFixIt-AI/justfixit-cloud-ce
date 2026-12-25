@@ -1,13 +1,18 @@
 /**
  * Opt-in community catalog tap descriptor & compliance checker (`OSS-4` / `ADR-032`).
  *
- * Exact TypeScript parity with Rust `justfixit-agent::cache::taps`:
+ * Taps are not active yet: the agent validates `community_taps` in
+ * `catalog-policy.json` but does not fetch or install anything from a tap.
+ *
+ * Same descriptor rules as Rust `justfixit-agent::cache::taps`:
+ * - `schema_version` 1 only; unknown fields refused
  * - Mandatory non-empty `allowed_namespace_prefixes` ending with `.`
  * - Hard-blocks reserved official prefix `com.justfixit.` (and parent overlap)
  * - Enforces HTTPS-only no-credentials catalog URLs & 64-hex Ed25519 public keys
  * - Verifies every package inside a signed tap catalog stays within declared prefixes
  */
 
+import { assertSafeJcsJsonText } from "@justfixit/jfx-lang/jcs-guard";
 import { verifyCatalogDirectory, type VerifiedCatalogResult } from "./catalog-tools.js";
 
 export const RESERVED_OFFICIAL_PREFIX = "com.justfixit.";
@@ -51,6 +56,16 @@ const BLOCKED_HOST_SUFFIXES = [".localhost", ".internal", ".local", ".localdomai
 const RESERVED_TAP_IDS = new Set(["official", "justfixit", "default", "core", "system"]);
 const ED25519_HEX_RE = /^[0-9a-f]{64}$/i;
 const TAP_ID_RE = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
+
+const TAP_FIELDS = new Set([
+  "schema_version",
+  "tap_id",
+  "display_name",
+  "catalog_url",
+  "public_key",
+  "allowed_namespace_prefixes",
+  "enabled",
+]);
 
 export interface CommunityTapDescriptor {
   schema_version: 1;
@@ -149,6 +164,27 @@ function assertPublicCatalogHost(tapId: string, hostname: string): void {
   }
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+// Rust `str::trim` and `to_ascii_lowercase`; the JS built-ins also strip U+FEFF and fold U+212A to "k".
+function trimLikeAgent(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && /\p{White_Space}/u.test(value[start])) start += 1;
+  while (end > start && /\p{White_Space}/u.test(value[end - 1])) end -= 1;
+  return value.slice(start, end);
+}
+
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
 function validateNamespacePrefix(prefix: string): void {
   if (prefix.length < 4 || prefix.length > 64) {
     throw new Error(`Invalid namespace prefix "${prefix}": length must be 4-64 chars`);
@@ -195,12 +231,31 @@ function trimTrailingSlashes(value: string): string {
 
 export function validateCommunityTapDescriptor(
   input: Omit<CommunityTapDescriptor, "schema_version" | "enabled"> & {
-    schema_version?: number;
-    enabled?: boolean;
+    schema_version?: unknown;
+    enabled?: unknown;
   },
   options: { allowDevHttpLoopback?: boolean } = {},
 ): CommunityTapDescriptor {
-  const tapId = String(input.tap_id ?? "").trim();
+  for (const field of Object.keys(input)) {
+    if (!TAP_FIELDS.has(field)) {
+      throw new Error(`Invalid tap descriptor: unknown field ${JSON.stringify(field)}`);
+    }
+  }
+  for (const field of ["tap_id", "display_name", "catalog_url", "public_key"] as const) {
+    if (typeof input[field] !== "string") {
+      throw new Error(`Invalid tap descriptor: ${field} must be a string`);
+    }
+    if (/\p{Surrogate}/u.test(input[field])) {
+      throw new Error(`Invalid tap descriptor: ${field} contains an unpaired surrogate`);
+    }
+  }
+  if (input.schema_version !== undefined && input.schema_version !== 1) {
+    throw new Error(`Unsupported tap schema_version ${JSON.stringify(input.schema_version)} (expected 1)`);
+  }
+  if (input.enabled !== undefined && typeof input.enabled !== "boolean") {
+    throw new Error("Invalid tap descriptor: enabled must be a boolean");
+  }
+  const tapId = trimLikeAgent(input.tap_id);
   if (!TAP_ID_RE.test(tapId)) {
     throw new Error(
       `Invalid tap_id "${tapId}": must be 3-48 lowercase ASCII letters, digits, or hyphens`,
@@ -210,19 +265,19 @@ export function validateCommunityTapDescriptor(
     throw new Error(`Reserved tap_id "${tapId}" cannot be used by a community tap`);
   }
 
-  const displayName = String(input.display_name ?? "").trim();
-  if (!displayName || displayName.length > 80 || /[\x00-\x1f\x7f]/.test(displayName)) {
+  const displayName = trimLikeAgent(input.display_name);
+  if (!displayName || [...displayName].length > 80 || hasControlChar(displayName)) {
     throw new Error(`Invalid display_name for tap "${tapId}"`);
   }
 
-  const rawUrl = trimTrailingSlashes(String(input.catalog_url ?? "").trim());
+  const rawUrl = trimTrailingSlashes(trimLikeAgent(input.catalog_url));
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid catalog_url for tap "${tapId}": ${rawUrl}`);
+    throw new Error(`Invalid catalog_url for tap "${tapId}"`);
   }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+  if (parsed.username || parsed.password || /[?#]/.test(rawUrl)) {
     throw new Error(
       `Invalid catalog_url for tap "${tapId}": credentials, query strings, and fragments are forbidden`,
     );
@@ -242,8 +297,20 @@ export function validateCommunityTapDescriptor(
   if (!devLoopbackException) {
     assertPublicCatalogHost(tapId, parsed.hostname);
   }
+  if (!parsed.hostname || !/^(\[[0-9a-f:.]+\]|[a-z0-9-]+(\.[a-z0-9-]+)*)$/.test(hostLower) || parsed.port === "0") {
+    throw new Error(`Invalid catalog_url for tap "${tapId}": invalid host or port`);
+  }
+  if (/%2e|%5c|%00/i.test(parsed.pathname) || /%2e|%5c|%00/i.test(rawUrl)) {
+    throw new Error(
+      `Invalid catalog_url for tap "${tapId}": encoded dots, backslashes, and NUL are forbidden`,
+    );
+  }
+  const canonicalUrl = `${parsed.origin}${trimTrailingSlashes(parsed.pathname)}`;
+  if (canonicalUrl.length > 2048) {
+    throw new Error(`Invalid catalog_url for tap "${tapId}": exceeds 2048 characters`);
+  }
 
-  const publicKey = String(input.public_key ?? "").trim().toLowerCase();
+  const publicKey = asciiLower(trimLikeAgent(input.public_key));
   if (!ED25519_HEX_RE.test(publicKey)) {
     throw new Error(`Invalid public_key for tap "${tapId}": expected 64 hex characters`);
   }
@@ -253,7 +320,10 @@ export function validateCommunityTapDescriptor(
   }
   const namespaces: string[] = [];
   for (const rawNs of input.allowed_namespace_prefixes) {
-    const ns = String(rawNs ?? "").trim().toLowerCase();
+    if (typeof rawNs !== "string") {
+      throw new Error(`Tap "${tapId}" allowed_namespace_prefixes entries must be strings`);
+    }
+    const ns = asciiLower(trimLikeAgent(rawNs));
     validateNamespacePrefix(ns);
     if (!namespaces.includes(ns)) namespaces.push(ns);
   }
@@ -262,11 +332,22 @@ export function validateCommunityTapDescriptor(
     schema_version: 1,
     tap_id: tapId,
     display_name: displayName,
-    catalog_url: rawUrl,
+    // Canonical form (lowercased host, default port stripped, no trailing slash) for dedup/hashing.
+    catalog_url: canonicalUrl,
     public_key: publicKey,
     allowed_namespace_prefixes: namespaces,
-    enabled: input.enabled ?? true,
+    enabled: input.enabled === undefined ? true : (input.enabled as boolean),
   };
+}
+
+/** Parse descriptor JSON, refusing text that `JSON.parse` accepts but the agent does not. */
+export function parseCommunityTapJson(text: string): CommunityTapDescriptor {
+  assertSafeJcsJsonText(text);
+  const descriptor = JSON.parse(text) as CommunityTapDescriptor;
+  if (!/"schema_version"\s*:\s*1\s*[,}]/.test(text)) {
+    throw new Error("Tap descriptor must declare schema_version as the integer 1");
+  }
+  return descriptor;
 }
 
 /**
@@ -278,6 +359,9 @@ export function verifyTapCatalogCompliance(
   catalogDir: string,
   options: { allowDevHttpLoopback?: boolean; allowExpired?: boolean; now?: () => number } = {},
 ): TapComplianceResult {
+  if ((rawDescriptor as { schema_version?: unknown }).schema_version !== 1) {
+    throw new Error("Tap descriptor must declare schema_version 1");
+  }
   const descriptor = validateCommunityTapDescriptor(rawDescriptor, {
     allowDevHttpLoopback: options.allowDevHttpLoopback,
   });

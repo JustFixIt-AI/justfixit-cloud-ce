@@ -8,6 +8,7 @@ import {
   RESERVED_VENDOR_LABELS,
   validateCommunityTapDescriptor,
   verifyTapCatalogCompliance,
+  type CommunityTapDescriptor,
 } from "../src/index.js";
 import { runCatalogCli } from "../src/catalog-cli.js";
 
@@ -278,6 +279,158 @@ describe("OSS-4 Opt-In Community Catalog Taps", () => {
       });
       expect(code).not.toBe(0);
       expect(err.join("\n")).toMatch(/Refusing to read tap descriptor/);
+    }
+  });
+
+  it("rejects unsupported schema_version, non-boolean enabled, and canonicalizes catalog_url", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      catalog_url: "https://Taps.Example.org:443/homelab/",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    expect(() => validateCommunityTapDescriptor({ ...base, schema_version: 2 })).toThrow(/schema_version/);
+    expect(() => validateCommunityTapDescriptor({ ...base, schema_version: "1" })).toThrow(/schema_version/);
+    expect(() => validateCommunityTapDescriptor({ ...base, enabled: "false" })).toThrow(/enabled/);
+    expect(() => validateCommunityTapDescriptor({ ...base, enabled: 0 })).toThrow(/enabled/);
+    expect(validateCommunityTapDescriptor({ ...base, enabled: false }).enabled).toBe(false);
+
+    const a = validateCommunityTapDescriptor(base);
+    const b = validateCommunityTapDescriptor({ ...base, catalog_url: "https://taps.example.org/homelab" });
+    expect(a.catalog_url).toBe("https://taps.example.org/homelab");
+    expect(a.catalog_url).toBe(b.catalog_url);
+
+    expect(() => validateCommunityTapDescriptor({ ...base, display_name: "bad\u0007name" })).toThrow(/display_name/);
+  });
+
+  it("refuses descriptors the agent would refuse: unknown fields, wrong types, bare '?' and '#', C1 controls", () => {
+    const base: Record<string, unknown> = {
+      schema_version: 1,
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      catalog_url: "https://taps.example.org/homelab",
+      public_key: generateSigningKeypair().publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    const validate = (over: Record<string, unknown>) =>
+      validateCommunityTapDescriptor({ ...base, ...over } as unknown as CommunityTapDescriptor);
+
+    expect(validate({}).enabled).toBe(true);
+    expect(() => validate({ enable: false })).toThrow(/unknown field "enable"/);
+    expect(() => validate({ enabled: null })).toThrow(/enabled/);
+    expect(() => validate({ tap_id: 12345 })).toThrow(/tap_id must be a string/);
+    expect(() => validate({ display_name: 5 })).toThrow(/display_name must be a string/);
+    expect(() => validate({ allowed_namespace_prefixes: [["org.homelab."]] })).toThrow(/allowed_namespace_prefixes/);
+    expect(() => validate({ catalog_url: "https://taps.example.org/x?" })).toThrow(/query strings/);
+    expect(() => validate({ catalog_url: "https://taps.example.org/x#" })).toThrow(/query strings/);
+    expect(() => validate({ display_name: "bad\u0085name" })).toThrow(/display_name/);
+    expect(validate({ display_name: "\u{1F527}".repeat(80) }).display_name).toHaveLength(160);
+    expect(() => validate({ display_name: "\u{1F527}".repeat(81) })).toThrow(/display_name/);
+  });
+
+  it("trims and lowercases like the agent: BOM, Kelvin sign, lone surrogates", () => {
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      catalog_url: "https://taps.example.org/homelab",
+      public_key: generateSigningKeypair().publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    expect(() => validateCommunityTapDescriptor({ ...base, tap_id: "\uFEFFhomelab-fixes" })).toThrow(/tap_id/);
+    expect(() => validateCommunityTapDescriptor({ ...base, public_key: `\uFEFF${base.public_key}` })).toThrow(/public_key/);
+    expect(() =>
+      validateCommunityTapDescriptor({ ...base, allowed_namespace_prefixes: ["org.\u212Aube."] }),
+    ).toThrow(/namespace prefix/);
+    expect(() => validateCommunityTapDescriptor({ ...base, display_name: "bad\uD800name" })).toThrow(/surrogate/);
+    const ok = validateCommunityTapDescriptor({
+      ...base,
+      tap_id: "\u3000homelab-fixes\n",
+      allowed_namespace_prefixes: [" ORG.Homelab. "],
+    });
+    expect(ok.tap_id).toBe("homelab-fixes");
+    expect(ok.allowed_namespace_prefixes).toEqual(["org.homelab."]);
+  });
+
+  it("tap-verify refuses JSON the agent refuses: duplicate keys and non-integer schema_version", () => {
+    const kp = generateSigningKeypair();
+    const src = makeTempDir("jfi-tap-src-");
+    const cat = makeTempDir("jfi-tap-cat-");
+    writeSamplePkg(src, "org.homelab.nas-check");
+    buildSignedCatalog(src, cat, kp.privateKeyPem);
+    const tapPath = join(makeTempDir("jfi-tap-cli-"), "justfixit-tap.json");
+    const good = JSON.stringify(
+      validateCommunityTapDescriptor({
+        tap_id: "homelab-fixes",
+        display_name: "Homelab",
+        catalog_url: "https://taps.example.org/homelab",
+        public_key: kp.publicKeyHex,
+        allowed_namespace_prefixes: ["org.homelab."],
+      }),
+    );
+    const verify = (text: string): string => {
+      writeFileSync(tapPath, text, "utf8");
+      const err: string[] = [];
+      const code = runCatalogCli(["tap-verify", "--tap", tapPath, "--catalog", cat], {
+        stdout: () => {},
+        stderr: (l) => err.push(l),
+      });
+      return code === 0 ? "ok" : err.join("\n");
+    };
+    expect(verify(good)).toBe("ok");
+    expect(verify(`{"schema_version":999,${good.slice(1)}`)).toMatch(/duplicate/);
+    expect(verify(good.replace('"schema_version":1', '"schema_version":1.0'))).toMatch(/schema_version/);
+    expect(verify(good.replace('"schema_version":1', '"schema_version":1e0'))).toMatch(/schema_version/);
+    expect(verify(good.replace('"Homelab"', '"Home\\ud800lab"'))).toMatch(/surrogate/);
+  });
+
+  it("tap-verify requires schema_version 1 and tap-init refuses to overwrite without --force", () => {
+    const dir = makeTempDir("jfi-tap-cli-");
+    const kp = generateSigningKeypair();
+    const tapPath = join(dir, "justfixit-tap.json");
+    const initArgs = [
+      "tap-init", "--tap-id", "homelab-fixes", "--name", "Homelab", "--url", "https://taps.example.org/x",
+      "--public-key", kp.publicKeyHex, "--namespace", "org.homelab.", "--out", tapPath,
+    ];
+    const err: string[] = [];
+    expect(runCatalogCli(initArgs, { stdout: () => {}, stderr: (l) => err.push(l) }), err.join("\n")).toBe(0);
+    const first = readFileSync(tapPath, "utf8");
+    expect(runCatalogCli(initArgs, { stdout: () => {}, stderr: (l) => err.push(l) })).not.toBe(0);
+    expect(err.join("\n")).toMatch(/--force/);
+    expect(readFileSync(tapPath, "utf8")).toBe(first);
+    expect(runCatalogCli([...initArgs, "--force"], { stdout: () => {}, stderr: () => {} })).toBe(0);
+
+    const bad = JSON.parse(first) as Record<string, unknown>;
+    delete bad.schema_version;
+    writeFileSync(tapPath, JSON.stringify(bad), "utf8");
+    const err2: string[] = [];
+    expect(
+      runCatalogCli(["tap-verify", "--tap", tapPath, "--catalog", dir], { stdout: () => {}, stderr: (l) => err2.push(l) }),
+    ).not.toBe(0);
+    expect(err2.join("\n")).toMatch(/schema_version/);
+  });
+
+  it("enforces fleet/agent catalog_url parity: rejects port 0, invalid host, encoded path segments, and >2048 chars", () => {
+    const kp = generateSigningKeypair();
+    const base = {
+      tap_id: "homelab-fixes",
+      display_name: "Homelab",
+      public_key: kp.publicKeyHex,
+      allowed_namespace_prefixes: ["org.homelab."],
+    };
+    for (const badUrl of [
+      "https://taps.example.org:0/catalog",
+      "https://bad_host.example.org/catalog",
+      "https://taps.example.org/%2e%2e/secret",
+      "https://taps.example.org/a%5cb",
+      "https://taps.example.org/a%00b",
+      `https://taps.example.org/${"a".repeat(2040)}`,
+    ]) {
+      expect(
+        () => validateCommunityTapDescriptor({ ...base, catalog_url: badUrl }),
+        badUrl,
+      ).toThrow(/Invalid catalog_url/);
     }
   });
 });

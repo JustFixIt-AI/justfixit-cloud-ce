@@ -20,6 +20,7 @@ export const CATALOG_SIG_DOMAIN_V1 = Buffer.from("justfixit-catalog-v1\n", "utf8
 export const CATALOG_SIG_DOMAIN_V2 = Buffer.from("justfixit-catalog-v2\n", "utf8");
 export const REVOCATIONS_SIG_DOMAIN_V1 = Buffer.from("justfixit-revocations-v1\n", "utf8");
 export const POINTER_SIG_DOMAIN_V1 = Buffer.from("justfixit-catalog-pointer-v1\n", "utf8");
+export const MANIFEST_SIG_DOMAIN_V1 = Buffer.from("justfixit-manifest-v1\n", "utf8");
 
 /** SPKI DER prefix for a raw 32-byte Ed25519 public key (RFC 8410). */
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -102,6 +103,96 @@ export function verifyPointerSignature(
   return verifyDomainEd25519(POINTER_SIG_DOMAIN_V1, pointerBytes, sigText, pubKeyHex);
 }
 
+/** Verify a detached Ed25519 signature over `manifest.json` (`justfixit-manifest-v1\n`). */
+export function verifyManifestSignature(
+  manifestBytes: Buffer,
+  sigText: string,
+  pubKeyHex: string = OFFICIAL_PUBLIC_KEY_HEX,
+): boolean {
+  return verifyDomainEd25519(MANIFEST_SIG_DOMAIN_V1, manifestBytes, sigText, pubKeyHex);
+}
+
+export interface ManifestCatalogInfo {
+  url?: string;
+  sha256?: string;
+  sequence?: number;
+}
+
+export function parseManifestCatalog(manifestBytes: Buffer): ManifestCatalogInfo | undefined {
+  const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
+    components?: { catalog?: ManifestCatalogInfo };
+  } | null;
+  return manifest?.components?.catalog;
+}
+
+/**
+ * Checks a signature-verified manifest's own optional `sequence` and `expires_at`, and returns the
+ * sequence to use as the next watermark. The manifest sequence is independent of the catalog sequence.
+ */
+export function assertManifestFresh(manifestBytes: Buffer, previousSequence: number, nowMs: number): number {
+  const manifest = JSON.parse(manifestBytes.toString("utf8")) as { sequence?: unknown; expires_at?: string } | null;
+  if (manifest?.expires_at !== undefined && !isNotExpired(manifest.expires_at, nowMs)) {
+    throw new Error(`Signed manifest.json expired at ${String(manifest.expires_at)}`);
+  }
+  const sequence = manifest?.sequence;
+  if (sequence !== undefined && (!Number.isSafeInteger(sequence) || (sequence as number) < 1)) {
+    throw new Error(`Signed manifest.json has an invalid sequence: ${String(sequence)}`);
+  }
+  const received = (sequence as number | undefined) ?? 0;
+  if (received < previousSequence) {
+    throw new Error(`Signed manifest.json rollback rejected: sequence ${received} < ${previousSequence}`);
+  }
+  return received;
+}
+
+/** Throws unless a signature-verified manifest names exactly the verified catalog (its `sequence` is optional). */
+export function assertManifestMatchesCatalog(
+  manifestBytes: Buffer,
+  catalog: { catalogDir?: string; sequence?: number; sha256: string },
+  allowInsecureLocalhost: boolean = false,
+): string {
+  const info = parseManifestCatalog(manifestBytes);
+  if (typeof info?.url !== "string") {
+    throw new Error("Signed manifest.json has no components.catalog.url");
+  }
+  const manifestDir = extractCatalogDirFromUrl(info.url);
+  if (
+    !isValidBaseUrl(info.url, allowInsecureLocalhost) ||
+    !new URL(info.url).pathname.endsWith(`/releases/${manifestDir}/catalog.json`)
+  ) {
+    throw new Error(`Signed manifest.json has an invalid catalog url: ${info.url}`);
+  }
+  if (catalog.catalogDir !== undefined && manifestDir !== catalog.catalogDir) {
+    throw new Error(`Signed manifest.json catalog directory ${manifestDir} does not match ${catalog.catalogDir}`);
+  }
+  if (typeof info.sha256 !== "string" || !HEX_64_RE.test(info.sha256)) {
+    throw new Error("Signed manifest.json has a missing or malformed catalog sha256");
+  }
+  if (!timingSafeHexEqual(info.sha256, catalog.sha256)) {
+    throw new Error(`Signed manifest.json catalog sha256 ${info.sha256} does not match ${catalog.sha256}`);
+  }
+  if (info.sequence !== undefined && info.sequence !== catalog.sequence) {
+    throw new Error(
+      `Signed manifest.json catalog sequence ${String(info.sequence)} does not match ${String(catalog.sequence)}`,
+    );
+  }
+  return manifestDir;
+}
+
+export function extractCatalogDirFromUrl(catalogUrl: string): string {
+  const parsed = new URL(catalogUrl);
+  const parts = parsed.pathname.split("/").filter(Boolean);
+  const idx = parts.indexOf("releases");
+  if (idx === -1 || idx + 1 >= parts.length) {
+    throw new Error(`Cannot determine immutable catalog directory from URL: ${catalogUrl}`);
+  }
+  const dirName = parts[idx + 1];
+  if (!isSafeCatalogDirName(dirName)) {
+    throw new Error(`Unsafe or invalid catalog directory name: ${dirName}`);
+  }
+  return dirName;
+}
+
 export function sha256Hex(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -137,7 +228,7 @@ export function verifyPackageDigest(bytes: Buffer, expectedHash: string): boolea
 }
 
 export function isSafeCatalogDirName(name: string): boolean {
-  return CATALOG_DIR_RE.test(name);
+  return CATALOG_DIR_RE.test(name) && !name.includes("..") && !name.endsWith(".");
 }
 
 export function isSafePackageId(id: string): boolean {

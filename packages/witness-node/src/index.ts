@@ -26,6 +26,8 @@ export {
 export {
   GENESIS_PREV_HASH,
   appendWitnessLogEntry,
+  WitnessLogIntegrityError,
+  withWitnessLogLock,
   computeEntryHash,
   verifyWitnessLogChain,
   type AlertSeverity,

@@ -78,6 +78,10 @@ test("signature and digest verification helpers enforce domains and constant-tim
   assert.equal(isSafeCatalogDirName("catalog-v2026.12.23.1535"), true);
   assert.equal(isSafeCatalogDirName("catalog-v2026.12.23b"), false);
   assert.equal(isSafeCatalogDirName("../evil"), false);
+  assert.equal(isSafeCatalogDirName("catalog-v2026.10.03"), true);
+  assert.equal(isSafeCatalogDirName("catalog-v1"), true);
+  assert.equal(isSafeCatalogDirName("catalog-v1..2"), false);
+  assert.equal(isSafeCatalogDirName("catalog-v1."), false);
 
   assert.equal(isValidBaseUrl("https://mirror.example.org"), true);
   assert.equal(isValidBaseUrl("http://mirror.example.org", true), false);
@@ -117,7 +121,7 @@ test("full E2E: mock upstream -> sync -> serve -> check -> rollback/expiry/tampe
   let activeCat = makeCatalog(10, "2028-01-01T00:00:00Z");
   let activeDir = "catalog-v2026.12.23.10";
   let servedPkg = pkgBytes;
-  const revRaw = Buffer.from('{"revoked":[]}', "utf8");
+  const revRaw = Buffer.from('{"schema_version":1,"sequence":1,"revoked_content_hashes":[],"revoked_packages":[]}', "utf8");
   const revSig = kp.signDomain(REVOCATIONS_SIG_DOMAIN_V1, revRaw);
 
   const upstream = createServer((req, res) => {
@@ -319,7 +323,7 @@ test("fail-closed: vanished revocations and same-sequence/different-hash catalog
     );
     return { raw, sig: kp.signDomain(CATALOG_SIG_DOMAIN_V1, raw), sha: sha256Hex(raw) };
   };
-  const revRaw = Buffer.from('{"revoked":[]}', "utf8");
+  const revRaw = Buffer.from('{"sequence":1,"revoked":[]}', "utf8");
   const revSig = kp.signDomain(REVOCATIONS_SIG_DOMAIN_V1, revRaw);
 
   let cat = makeCatalog(10, "a");
