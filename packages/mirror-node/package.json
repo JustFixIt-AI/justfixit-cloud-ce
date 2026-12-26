@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "build": "tsc",
-    "test": "node --experimental-strip-types --test tests/mirror-node.test.ts",
+    "test": "tsc && node --experimental-strip-types --test tests/mirror-node.test.ts tests/hardening.test.ts",
     "start": "node dist/cli.js serve"
   },
   "devDependencies": {

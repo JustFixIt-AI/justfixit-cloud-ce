@@ -10,7 +10,7 @@
  *               Exit codes: 0 = valid, 2 = tampered/invalid, 1 = missing/error
  */
 
-import { verifyWitnessLogChain } from "./log.js";
+import { verifyWitnessLogChain, WitnessLogIntegrityError } from "./log.js";
 import { OFFICIAL_PUBLIC_KEY_HEX } from "./verify.js";
 import { runWitnessCheck } from "./witness.js";
 
@@ -18,6 +18,8 @@ const DEFAULT_PRIMARY_URL = "https://updates.justfixit.ai";
 const DEFAULT_LOG_PATH = "./witness-log.jsonl";
 const DEFAULT_INTERVAL_SECONDS = 3600;
 const DEFAULT_EXPIRY_WARN_DAYS = 30;
+/** Node timers overflow past 2^31-1 ms and then fire immediately. */
+const MAX_INTERVAL_SECONDS = 2_147_483;
 
 interface ParsedArgs {
   command: string;
@@ -30,6 +32,16 @@ function parseArgs(argv: string[]): ParsedArgs {
   const flags = new Map<string, string[]>();
   const booleans = new Set<string>();
   const boolFlags = new Set(["allow-insecure-localhost", "webhook-on-warning", "help"]);
+  const valueFlags = new Set([
+    "primary",
+    "manifest-alias",
+    "mirror",
+    "log",
+    "pubkey",
+    "expiry-warn-days",
+    "interval-seconds",
+    "webhook-url",
+  ]);
 
   for (let i = 1; i < argv.length; i++) {
     const token = argv[i];
@@ -37,6 +49,9 @@ function parseArgs(argv: string[]): ParsedArgs {
       throw new Error(`Unexpected positional argument: ${token}`);
     }
     const name = token.slice(2);
+    if (!boolFlags.has(name) && !valueFlags.has(name)) {
+      throw new Error(`Unknown flag: --${name}`);
+    }
     if (boolFlags.has(name)) {
       booleans.add(name);
       continue;
@@ -159,6 +174,9 @@ async function runWatchCommand(parsed: ParsedArgs): Promise<number> {
     getString(parsed.flags, "interval-seconds", "WITNESS_INTERVAL_SECONDS", String(DEFAULT_INTERVAL_SECONDS)),
     "interval-seconds",
   );
+  if (intervalSeconds < 1 || intervalSeconds > MAX_INTERVAL_SECONDS) {
+    throw new Error(`Invalid interval-seconds: ${intervalSeconds} (must be between 1 and ${MAX_INTERVAL_SECONDS})`);
+  }
   let stopping = false;
   let timer: NodeJS.Timeout | undefined;
   let resolveSleep: (() => void) | undefined;
@@ -180,7 +198,7 @@ async function runWatchCommand(parsed: ParsedArgs): Promise<number> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`witness error: ${msg}\n`);
-      if (/integrity verification|symlink/i.test(msg)) {
+      if (err instanceof WitnessLogIntegrityError || /integrity verification|symlink|changed since it was verified|locked by another/i.test(msg)) {
         return 1;
       }
     }

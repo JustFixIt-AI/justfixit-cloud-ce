@@ -48,7 +48,7 @@ import {
 } from "node:http";
 import { join, resolve } from "node:path";
 import { getOperation } from "@justfixit/jfx-lang";
-import { OutcomeAuditStore, type StoredOutcomeRecord } from "./audit-store.js";
+import { OutcomeAuditStore, isAuditOutcomeValue, type StoredOutcomeRecord } from "./audit-store.js";
 import {
   computeArtifactSha384,
   isSafeCatalogSegment,
@@ -129,8 +129,8 @@ export interface CloudCeOptions {
   apiKeys?: Record<string, string>;
   /**
    * Actor ids (keys of `apiKeys`) allowed to read every actor's audit records.
-   * With per-actor keys, other actors only see their own records. Shared-key and
-   * explicit anonymous (single-tenant) deployments are treated as admin.
+   * With per-actor keys, other actors only see their own records. Shared-key
+   * (single-tenant) deployments are treated as admin; anonymous mode cannot export.
    */
   adminActors?: string[];
   /** Explicit opt-in for unauthenticated local/dev mode (default: false, fail-closed). */
@@ -1002,11 +1002,15 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
   function authenticate(
     req: IncomingMessage,
     res: ServerResponse,
-  ): { ok: true; actor: string } | { ok: false } {
+  ): { ok: true; actor: string; keyIdentity: string } | { ok: false } {
     if (actorKeyPairs.length === 0) {
       if (allowAnonymous) {
         const actor = resolveActor ? resolveActor(req, "anonymous") : "anonymous";
-        return { ok: true, actor };
+        if (typeof actor !== "string" || !actor.trim()) {
+          sendJson(res, 403, { error: "Invalid actor identity", code: "AUTH_BAD_ACTOR" });
+          return { ok: false };
+        }
+        return { ok: true, actor, keyIdentity: "anonymous" };
       }
       sendJson(res, 503, {
         error: "CLOUD_CE_API_KEY is not configured (fail-closed)",
@@ -1027,7 +1031,11 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
       return { ok: false };
     }
     const actor = resolveActor ? resolveActor(req, matchedActor) : matchedActor;
-    return { ok: true, actor };
+    if (typeof actor !== "string" || !actor.trim()) {
+      sendJson(res, 403, { error: "Invalid actor identity", code: "AUTH_BAD_ACTOR" });
+      return { ok: false };
+    }
+    return { ok: true, actor, keyIdentity: matchedActor };
   }
 
   function serveStaticCatalogFile(
@@ -1208,7 +1216,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
     <ul>
       <li>Loaded catalog packages: <strong>${escapeHtml(String(records.length))}</strong> (signature verified: <strong>${escapeHtml(String(catalogVerified))}</strong>)</li>
       <li>LLM mode: <strong>${escapeHtml(ollamaBaseUrl ? `ollama (${ollamaModel})` : "catalog-only")}</strong></li>
-      <li>Audit storage: <strong>${escapeHtml(auditStore.isPersistent ? "persistent (outcomes.jsonl)" : "in-memory")}</strong> (actors: <strong>${escapeHtml(String(auditStore.distinctActors()))}</strong>)</li>
+      <li>Audit storage: <strong>${escapeHtml(auditStore.isPersistent ? "persistent (outcomes.jsonl)" : "in-memory")}</strong></li>
       <li>Recorded outcomes: <strong>${escapeHtml(String(allOutcomes.length))}</strong> (${escapeHtml(String(successCount))} succeeded)</li>
     </ul>
     <h2>Recent Outcomes</h2>
@@ -1432,6 +1440,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
 
       // All other /api/v1/* routes require authentication (fail-closed)
       let authenticatedActor = "";
+      let authenticatedKeyIdentity = "";
       if (pathname.startsWith("/api/v1/")) {
         const auth = authenticate(req, res);
         if (!auth.ok) return;
@@ -1440,6 +1449,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           return;
         }
         authenticatedActor = auth.actor;
+        authenticatedKeyIdentity = auth.keyIdentity;
       }
 
       if (method === "GET" && pathname === "/api/v1/health") {
@@ -1811,8 +1821,24 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           }
           limit = Number(rawLimit.trim());
         }
+        const outcomeFilter = url.searchParams.get("outcome")?.trim() || undefined;
+        if (outcomeFilter !== undefined && !isAuditOutcomeValue(outcomeFilter)) {
+          sendJson(res, 400, {
+            error: "Invalid outcome filter",
+            code: "AUDIT_BAD_OUTCOME",
+          });
+          return;
+        }
+        if (actorKeyPairs.length === 0) {
+          sendJson(res, 403, {
+            error: "Audit export requires configured API keys",
+            code: "AUDIT_FORBIDDEN",
+          });
+          return;
+        }
         const perActor = Boolean(resolveActor) || adminActorSet.size > 0 || actorKeyPairs.some((p) => p.actor.startsWith("actor:"));
-        const isAdmin = !perActor || adminActorSet.has(authenticatedActor);
+        // Admin rights follow the matched key, never the resolver output, which can come from the request.
+        const isAdmin = !perActor || adminActorSet.has(authenticatedKeyIdentity);
         const requestedActor = url.searchParams.get("actor") ?? undefined;
         if (!isAdmin && requestedActor !== undefined && requestedActor !== authenticatedActor) {
           sendJson(res, 403, {
@@ -1825,7 +1851,7 @@ export function createCloudCeServer(options: CloudCeOptions = {}): Server {
           actor: isAdmin ? requestedActor : undefined,
           restrictToActor: isAdmin ? undefined : authenticatedActor,
           fixId: url.searchParams.get("fix_id") ?? undefined,
-          outcome: url.searchParams.get("outcome") ?? undefined,
+          outcome: outcomeFilter,
           limit,
         });
         if (format === "csv") {

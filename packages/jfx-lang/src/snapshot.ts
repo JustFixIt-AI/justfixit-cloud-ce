@@ -1383,7 +1383,8 @@ function captureDirectoryRecursive(
     const currentDir = stack.pop()!;
     assertSafeTargetPath(currentDir, currentDir);
 
-    const dirStats = lstatSync(currentDir);
+    // bigint: 64-bit NTFS file IDs lose precision as numbers, so distinct directories could collide.
+    const dirStats = lstatSync(currentDir, { bigint: true });
     if (dirStats.isSymbolicLink()) {
       throw new Error(
         `Refusing to capture symbolic link directory '${currentDir}' in pre-execution snapshot`,
@@ -1402,7 +1403,7 @@ function captureDirectoryRecursive(
     if (!ctx.seenDirPaths.has(currentDir)) {
       ctx.manifest.directories.push({
         originalPath: currentDir,
-        mode: dirStats.mode & 0o777,
+        mode: Number(dirStats.mode & 0o777n),
         existed: true,
       });
       ctx.seenDirPaths.add(currentDir);

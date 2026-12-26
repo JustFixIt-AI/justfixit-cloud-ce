@@ -62,7 +62,7 @@ cd packages/cloud-ce
 docker compose up -d
 ```
 
-Outcome audit logs persist across container restarts in the `cloud_ce_state` Docker volume (`outcomes.jsonl`, mode `0600`, controlled by `CLOUD_CE_DATA_DIR`).
+Outcome audit logs persist across container restarts in the `cloud_ce_state` Docker volume (`outcomes.jsonl`, mode `0600`, controlled by `CLOUD_CE_DATA_DIR`). When the file grows past twice the in-memory window or 32 MiB, it is archived as `outcomes-<timestamp>-<id>.jsonl`. Archives are never deleted automatically, so prune them under your own retention policy.
 
 ## 4. Pin Employee Endpoints via Intune, GPO, Jamf, or Ansible
 
@@ -80,10 +80,12 @@ Generated artifacts:
 
 | File | Target | Notes |
 | :--- | :--- | :--- |
-| `catalog-policy.json` | Cross-platform | Standard admin-owned policy pinning your HTTPS hub & public key |
+| `catalog-policy.json` | Cross-platform | Standard admin-owned policy pinning your HTTPS hub & public key (`self_hosted_catalog_url`, `self_hosted_public_key`) |
 | `install-policy-windows.ps1` | Intune / GPO | Writes `%ProgramData%\JustFixItPolicy\catalog-policy.json` with locked `icacls` |
 | `install-policy-macos.sh` | Jamf / MDM | Writes `/Library/Application Support/JustFixItPolicy/catalog-policy.json` (`root:wheel`, `0644`) |
 | `install-policy-linux.sh` | Ansible / MDM | Writes `/etc/justfixit/catalog-policy.json` (`root:root`, `0644`) |
+
+The agent refuses a `catalog-policy.json` that contains any field it does not know, and fails closed. If you generated the bundle with an earlier preview that wrote a top-level `schema_version`, generate and deploy it again.
 
 ## 5. Export Audit Logs (JSON or Spreadsheet-Safe CSV)
 
@@ -108,7 +110,7 @@ curl -H "Authorization: Bearer $CLOUD_CE_API_KEY" \
 ## See Also
 
 - [Self-Hosting Guide](SELF_HOSTING.md) — full environment variable reference & BYO-GCP Cloud Run Free Tier
-- [Community Catalog Taps](COMMUNITY_TAPS.md) — publish read-only niche catalogs for specific teams
+- [Community Catalog Taps](COMMUNITY_TAPS.md) — publish signed niche catalogs (the agent does not install from taps yet)
 - [Volunteer Signed Read-Only Mirrors](VOLUNTEER_MIRROR.md) — cache your catalog closer to branch offices
 
 ## License
@@ -117,4 +119,4 @@ Apache License 2.0.
 
 ## Audit access (per-actor keys)
 
-When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only actors listed in `adminActors` can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. `outcomes.jsonl` rotates at 32 MiB into timestamped files that are never deleted automatically; apply your own retention policy.
+When you configure per-actor API keys (`CLOUD_CE_API_KEYS_JSON`), only keys whose actor is listed in `adminActors` (set via `CLOUD_CE_ADMIN_ACTORS`, e.g. `bob,alice` or `["bob","alice"]`) can read other actors' records from `GET /api/v1/audit/outcomes`; every other actor sees only their own records and gets `403` when asking for someone else's. The unauthenticated console page shows counts and outcomes only, never actor names or fix ids. Anonymous mode cannot export audit records.
